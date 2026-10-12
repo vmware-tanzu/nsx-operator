@@ -292,3 +292,82 @@ func TestK8sConfig_SupportReusePortEnabled(t *testing.T) {
 	assert.False(t, (&NSXOperatorConfig{K8sConfig: &K8sConfig{SupportReusePort: false}}).SupportReusePortEnabled())
 	assert.True(t, (&NSXOperatorConfig{K8sConfig: &K8sConfig{SupportReusePort: true}}).SupportReusePortEnabled())
 }
+
+func TestConfig_AntreaNSXOnly(t *testing.T) {
+	var nilCfg *NSXOperatorConfig
+	assert.False(t, nilCfg.IsAntreaNSXOnly())
+	assert.False(t, (&NSXOperatorConfig{}).IsAntreaNSXOnly())
+
+	cfg := NewNSXOpertorConfig()
+	cfg.EnableVPCNetwork = true
+	assert.False(t, cfg.IsAntreaNSXOnly())
+	cfg.applyAntreaNSXOnly()
+	assert.True(t, cfg.EnableVPCNetwork)
+	assert.False(t, cfg.EnableAntreaNSXInterworking)
+
+	cfg.AntreaNSXOnly = true
+	cfg.applyAntreaNSXOnly()
+	assert.True(t, cfg.IsAntreaNSXOnly())
+	assert.False(t, cfg.EnableVPCNetwork)
+	assert.True(t, cfg.EnableAntreaNSXInterworking)
+}
+
+func TestConfig_AntreaNSXOnlyFromConfigFile(t *testing.T) {
+	// Only [DEFAULT] holds the standalone flag.
+	f1, err := os.CreateTemp("", "nsxop_coe_antrea_*.ini")
+	assert.Nil(t, err)
+	defer os.Remove(f1.Name())
+	_, err = f1.WriteString(`
+[DEFAULT]
+[coe]
+cluster = k8scl-one
+antrea_nsx_only = true
+[nsx_v3]
+nsx_api_managers = 127.0.0.1
+nsx_api_user = admin
+nsx_api_password = admin
+thumbprint = 81:49:DD:B7:E8:79:55:5D:9E:75:A9:FA:A6:7D:CB:EA:A4:CA:12:C6
+[vc]
+`)
+	assert.Nil(t, err)
+	f1.Close()
+
+	oldPath := configFilePath
+	defer func() { configFilePath = oldPath }()
+
+	configFilePath = f1.Name()
+	loadedCfg, err := NewNSXOperatorConfigFromFile()
+	assert.Nil(t, err)
+	assert.False(t, loadedCfg.IsAntreaNSXOnly())
+	assert.False(t, loadedCfg.CoeConfig.EnableVPCNetwork)
+	assert.False(t, loadedCfg.K8sConfig.EnableAntreaNSXInterworking)
+
+	// A true flag under [DEFAULT] enables standalone startup.
+	f2, err := os.CreateTemp("", "nsxop_default_antrea_*.ini")
+	assert.Nil(t, err)
+	defer os.Remove(f2.Name())
+	_, err = f2.WriteString(`
+[DEFAULT]
+antrea_nsx_only = true
+[coe]
+cluster = k8scl-one
+enable_vpc_network = true
+[k8s]
+enable_antrea_nsx_interworking = false
+[nsx_v3]
+nsx_api_managers = 127.0.0.1
+nsx_api_user = admin
+nsx_api_password = admin
+thumbprint = 81:49:DD:B7:E8:79:55:5D:9E:75:A9:FA:A6:7D:CB:EA:A4:CA:12:C6
+[vc]
+`)
+	assert.Nil(t, err)
+	f2.Close()
+
+	configFilePath = f2.Name()
+	loadedCfg2, err := NewNSXOperatorConfigFromFile()
+	assert.Nil(t, err)
+	assert.True(t, loadedCfg2.IsAntreaNSXOnly())
+	assert.True(t, loadedCfg2.EnableAntreaNSXInterworking)
+	assert.False(t, loadedCfg2.EnableVPCNetwork)
+}
