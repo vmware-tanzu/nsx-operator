@@ -3,7 +3,6 @@ package util
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strconv"
 	"testing"
 	"time"
@@ -100,11 +99,12 @@ func TestCompareNSXRestore(t *testing.T) {
 		{
 			name: "NSXNotRestore",
 			prepareFunc: func() *gomonkey.Patches {
-				k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Do(func(_ context.Context, _ client.ObjectKey, obj client.Object, option ...client.GetOption) error {
-					obj.SetAnnotations(map[string]string{})
+				// An existing restore object can have no metadata.annotations.
+				k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+				k8sClient.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, obj client.Object, _ ...client.UpdateOption) error {
+					assert.Equal(t, "-1", obj.GetAnnotations()[AnnotationRestoreEndTime])
 					return nil
 				})
-				k8sClient.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
 				patches := gomonkey.ApplyFunc((*fakeStatusClient).Get, func(c *fakeStatusClient, restoreComponentParam *string) (model.ClusterRestoreStatus, error) {
 					return model.ClusterRestoreStatus{
 						Status: &model.GlobalRestoreStatus{
@@ -195,6 +195,29 @@ func TestCompareNSXRestore(t *testing.T) {
 
 }
 
+func TestCompareNSXRestoreIncompleteResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		response  model.ClusterRestoreStatus
+		wantError string
+	}{
+		{"missing status", model.ClusterRestoreStatus{}, "missing the status value"},
+		{"missing value", model.ClusterRestoreStatus{Status: &model.GlobalRestoreStatus{}}, "missing the status value"},
+		{"missing successful end time", model.ClusterRestoreStatus{Status: &model.GlobalRestoreStatus{Value: &RestoreStatusSuccess}}, "missing the end time"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k8sClient := mock_client.NewMockClient(gomock.NewController(t))
+			k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+				obj.SetAnnotations(map[string]string{AnnotationRestoreEndTime: "-1"})
+				return nil
+			})
+			restore, err := CompareNSXRestore(k8sClient, &nsx.Client{StatusClient: &fakeStatusClient{response: tc.response}})
+			assert.False(t, restore)
+			assert.ErrorContains(t, err, tc.wantError)
+		})
+	}
+}
+
 func TestUpdateRestoreEndTime(t *testing.T) {
 	mockCtl := gomock.NewController(t)
 	k8sClient := mock_client.NewMockClient(mockCtl)
@@ -218,99 +241,55 @@ func TestUpdateRestoreEndTime(t *testing.T) {
 }
 
 func TestProcessRestore(t *testing.T) {
-	reconcilerList := []ReconcilerProvider{
-		&fakeReconcilerProvider{"VPC reconciler"},
-		&fakeReconcilerProvider{"Subnet reconciler"},
-		&fakeReconcilerProvider{"SubnetPort reconciler"},
-	}
-
 	tests := []struct {
-		name        string
-		prepareFunc func() *gomonkey.Patches
-		expectedErr string
+		name              string
+		gcErr, restoreErr error
+		expectedErr       string
 	}{
-		{
-			name: "Success",
-			prepareFunc: func() *gomonkey.Patches {
-				patches := gomonkey.ApplyFunc((*fakeReconcilerProvider).CollectGarbage, func(r *fakeReconcilerProvider, ctx context.Context) error {
-					return nil
-				})
-				patches.ApplyFunc((*fakeReconcilerProvider).RestoreReconcile, func(r *fakeReconcilerProvider) error {
-					return nil
-				})
-				patches.ApplyFunc(updateRestoreEndTime, func(k8sClient client.Client) error {
-					return nil
-				})
-				return patches
-			},
-		},
-		{
-			name: "GCError",
-			prepareFunc: func() *gomonkey.Patches {
-				patches := gomonkey.ApplyFunc((*fakeReconcilerProvider).CollectGarbage, func(r *fakeReconcilerProvider, ctx context.Context) error {
-					if r.Name == "Subnet reconciler" {
-						return fmt.Errorf("mocked gc error for Subnet")
-					}
-					return nil
-				})
-				return patches
-			},
-			expectedErr: "failed to collect garbage: [mocked gc error for Subnet]",
-		},
-		{
-			name: "RestoreError",
-			prepareFunc: func() *gomonkey.Patches {
-				patches := gomonkey.ApplyFunc((*fakeReconcilerProvider).CollectGarbage, func(r *fakeReconcilerProvider, ctx context.Context) error {
-					return nil
-				})
-				patches.ApplyFunc((*fakeReconcilerProvider).RestoreReconcile, func(r *fakeReconcilerProvider) error {
-					if r.Name == "SubnetPort reconciler" {
-						return fmt.Errorf("mocked restore error for SubnetPort")
-					}
-					return nil
-				})
-				patches.ApplyFunc(updateRestoreEndTime, func(k8sClient client.Client) error {
-					return nil
-				})
-				return patches
-			},
-			expectedErr: "failed to restore resources: [mocked restore error for SubnetPort]",
-		},
+		{name: "Success"},
+		{name: "GCError", gcErr: errors.New("mocked gc error for Subnet"), expectedErr: "failed to collect garbage: [mocked gc error for Subnet]"},
+		{name: "RestoreError", restoreErr: errors.New("mocked restore error for SubnetPort"), expectedErr: "failed to restore resources: [mocked restore error for SubnetPort]"},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			patches := tt.prepareFunc()
-			if patches != nil {
-				defer patches.Reset()
+			reconcilerList := []ReconcilerProvider{
+				&fakeReconcilerProvider{},
+				&fakeReconcilerProvider{gcErr: tt.gcErr},
+				&fakeReconcilerProvider{restoreErr: tt.restoreErr},
 			}
-			err := ProcessRestore(reconcilerList, nil)
+			k8sClient := mock_client.NewMockClient(gomock.NewController(t))
+			if tt.expectedErr == "" {
+				k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+				k8sClient.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+			}
+			err := ProcessRestore(reconcilerList, k8sClient)
 			if tt.expectedErr != "" {
-				assert.Contains(t, err.Error(), tt.expectedErr)
+				assert.EqualError(t, err, tt.expectedErr)
 			} else {
-				assert.Nil(t, err)
+				assert.NoError(t, err)
 			}
 		})
 	}
-
 }
 
-type fakeStatusClient struct{}
+type fakeStatusClient struct {
+	response model.ClusterRestoreStatus
+}
 
 func (c *fakeStatusClient) Get(restoreComponentParam *string) (model.ClusterRestoreStatus, error) {
-	return model.ClusterRestoreStatus{}, nil
+	return c.response, nil
 }
 
 type fakeReconcilerProvider struct {
-	Name string
+	gcErr, restoreErr error
 }
 
 func (r *fakeReconcilerProvider) RestoreReconcile() error {
-	return nil
+	return r.restoreErr
 }
 
 func (r *fakeReconcilerProvider) CollectGarbage(ctx context.Context) error {
-	return nil
+	return r.gcErr
 }
 
 func (r *fakeReconcilerProvider) StartController(mgr ctrl.Manager, hookServer webhook.Server) error {

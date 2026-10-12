@@ -284,6 +284,9 @@ func (s *NSXServiceAccountService) CreateOrUpdateNSXServiceAccount(ctx context.C
 	// TODO: Use WCPConfig.NSXTProject as project when WCPConfig.EnableWCPVPCNetwork is true
 	project := s.NSXConfig.CoeConfig.Cluster
 	vpcName := obj.Namespace + "-default-vpc"
+	// In antreaNSXOnly mode this VPC-shaped path serves as a synthetic NSX scope.
+	// The PI role binding and CCP registration use the same path, and restore
+	// reuses it from status.vpcPath.
 	vpcPath := fmt.Sprintf("/orgs/default/projects/%s/vpcs/%s", util.NormalizeId(project), vpcName)
 
 	// get proxy
