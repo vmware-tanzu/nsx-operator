@@ -96,7 +96,8 @@ type configCache struct {
 }
 
 type DefaultConfig struct {
-	Debug bool `ini:"debug"`
+	Debug         bool `ini:"debug"`
+	AntreaNSXOnly bool `ini:"antrea_nsx_only"`
 }
 
 type CoeConfig struct {
@@ -314,7 +315,25 @@ func NewNSXOpertorConfig() *NSXOperatorConfig {
 	return defaultNSXOperatorConfig
 }
 
+func (operatorConfig *NSXOperatorConfig) IsAntreaNSXOnly() bool {
+	return operatorConfig != nil && operatorConfig.DefaultConfig != nil && operatorConfig.AntreaNSXOnly
+}
+
+func (operatorConfig *NSXOperatorConfig) applyAntreaNSXOnly() {
+	if !operatorConfig.IsAntreaNSXOnly() {
+		return
+	}
+	if operatorConfig.CoeConfig != nil {
+		operatorConfig.CoeConfig.EnableVPCNetwork = false
+	}
+	if operatorConfig.K8sConfig == nil {
+		operatorConfig.K8sConfig = &K8sConfig{}
+	}
+	operatorConfig.K8sConfig.EnableAntreaNSXInterworking = true
+}
+
 func (operatorConfig *NSXOperatorConfig) validate() error {
+	operatorConfig.applyAntreaNSXOnly()
 	if err := operatorConfig.CoeConfig.validate(); err != nil {
 		return err
 	}
