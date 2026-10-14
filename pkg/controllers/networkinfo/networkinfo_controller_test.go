@@ -176,6 +176,7 @@ func createNetworkInfoReconciler(objs []client.Object) *NetworkInfoReconciler {
 
 	r := &NetworkInfoReconciler{
 		Client:           fakeClient,
+		APIReader:        fakeClient,
 		Scheme:           fake.NewClientBuilder().Build().Scheme(),
 		Service:          service,
 		DNSRecordService: dnsSvc,
@@ -347,7 +348,9 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 	// These cases exercise VPC reconciliation with successful status persistence.
 	// Persistence failures and recovery are covered by TestSystemAVIStatusWriteRetriesUntilRecovery.
 	statusPatches := gomonkey.ApplyFunc(setVPCNetworkConfigurationStatusWithLBS,
-		func(context.Context, client.Client, string, string, string, string, string) error { return nil })
+		func(context.Context, client.Reader, client.Client, string, string, string, string, string) error {
+			return nil
+		})
 	defer statusPatches.Reset()
 	type args struct {
 		req controllerruntime.Request
@@ -1201,7 +1204,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 					return v1alpha1.FullStackVPC, nil
 				})
 				patches.ApplyFunc(setVPCNetworkConfigurationStatusWithLBS,
-					func(ctx context.Context, client client.Client, ncName string, vpcName string, aviSubnetPath string, nsxLBSPath string, vpcPath string) error {
+					func(ctx context.Context, _ client.Reader, _ client.Client, ncName string, vpcName string, aviSubnetPath string, nsxLBSPath string, vpcPath string) error {
 						require.Equal(t, "", nsxLBSPath)
 						require.Equal(t, "vpc-name", vpcName)
 						return nil
@@ -1260,7 +1263,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 					}, nil
 				})
 				// GetAVISubnetInfo should be called even without connectivity profile
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetAVISubnetInfo", func(_ *vpc.VPCService, _ model.Vpc) (string, []string, error) {
+				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetAVISubnetInfo", func(_ *vpc.VPCService, _ context.Context, _ model.Vpc, _ bool) (string, []string, error) {
 					return "/orgs/default/projects/project-quality/vpcs/fake-vpc/subnets/avi-subnet", []string{"100.64.0.0/24"}, nil
 				})
 				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetNetworkStackFromNC", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration) (v1alpha1.NetworkStackType, error) {
@@ -1271,7 +1274,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						require.True(t, nsConditionEquals(*condition, *nsMsgVPCIsReady.getNSNetworkCondition()))
 					})
 				patches.ApplyFunc(setVPCNetworkConfigurationStatusWithLBS,
-					func(ctx context.Context, client client.Client, ncName string, vpcName string, aviSubnetPath string, nsxLBSPath string, vpcPath string) error {
+					func(ctx context.Context, _ client.Reader, _ client.Client, ncName string, vpcName string, aviSubnetPath string, nsxLBSPath string, vpcPath string) error {
 						// aviSubnetPath should be set even without connectivity profile
 						require.Equal(t, "/orgs/default/projects/project-quality/vpcs/fake-vpc/subnets/avi-subnet", aviSubnetPath)
 						require.Equal(t, "", nsxLBSPath)
@@ -1346,7 +1349,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						require.True(t, nsConditionEquals(*condition, *nsMsgVPCIsReady.getNSNetworkCondition()))
 					})
 				patches.ApplyFunc(setVPCNetworkConfigurationStatusWithLBS,
-					func(ctx context.Context, client client.Client, ncName string, vpcName string, aviSubnetPath string, nsxLBSPath string, vpcPath string) error {
+					func(ctx context.Context, _ client.Reader, _ client.Client, ncName string, vpcName string, aviSubnetPath string, nsxLBSPath string, vpcPath string) error {
 						// nsxLBSPath should be empty since GetLBSsFromNSXByVPC was not called
 						require.Equal(t, "", nsxLBSPath)
 						require.Equal(t, "vpc-name", vpcName)
@@ -1509,7 +1512,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 					return v1alpha1.FullStackVPC, nil
 				})
 				patches.ApplyFunc(setVPCNetworkConfigurationStatusWithLBS,
-					func(ctx context.Context, client client.Client, ncName string, vpcName string, aviSubnetPath string, nsxLBSPath string, vpcPath string) error {
+					func(ctx context.Context, _ client.Reader, _ client.Client, ncName string, vpcName string, aviSubnetPath string, nsxLBSPath string, vpcPath string) error {
 						return nil
 					})
 				patches.ApplyFunc(setNetworkInfoVPCStatus,
@@ -1751,7 +1754,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 				patches = tt.prepareFunc(t, r, ctx)
 			}
 			if !tt.customStatusWrite {
-				patches.ApplyFunc(setVPCNetworkConfigurationStatusWithLBS, func(context.Context, client.Client, string, string, string, string, string) error {
+				patches.ApplyFunc(setVPCNetworkConfigurationStatusWithLBS, func(context.Context, client.Reader, client.Client, string, string, string, string, string) error {
 					return nil
 				})
 			}
@@ -1774,7 +1777,9 @@ func TestNetworkInfoReconciler_Reconcile_ExternalIPBlockInSystemVPC(t *testing.T
 	// These cases exercise VPC reconciliation with successful status persistence.
 	// Persistence failures and recovery are covered by TestSystemAVIStatusWriteRetriesUntilRecovery.
 	statusPatches := gomonkey.ApplyFunc(setVPCNetworkConfigurationStatusWithLBS,
-		func(context.Context, client.Client, string, string, string, string, string) error { return nil })
+		func(context.Context, client.Reader, client.Client, string, string, string, string, string) error {
+			return nil
+		})
 	defer statusPatches.Reset()
 	req := controllerruntime.Request{
 		NamespacedName: types.NamespacedName{Namespace: "ns1", Name: "name"},
@@ -1809,7 +1814,7 @@ func TestNetworkInfoReconciler_Reconcile_ExternalIPBlockInSystemVPC(t *testing.T
 				return servicecommon.SystemVPCNetworkConfigurationName, nil
 			})
 			defer patches.Reset()
-			patches.ApplyFunc(setVPCNetworkConfigurationStatusWithLBS, func(context.Context, client.Client, string, string, string, string, string) error {
+			patches.ApplyFunc(setVPCNetworkConfigurationStatusWithLBS, func(context.Context, client.Reader, client.Client, string, string, string, string, string) error {
 				return nil
 			})
 
@@ -2421,7 +2426,7 @@ func TestNetworkInfoReconciler_StartController(t *testing.T) {
 			Client: fakeClient,
 		},
 	}
-	mockMgr := &MockManager{scheme: runtime.NewScheme()}
+	mockMgr := &MockManager{client: fakeClient, scheme: runtime.NewScheme()}
 	patches := gomonkey.ApplyFunc((*NetworkInfoReconciler).setupWithManager, func(r *NetworkInfoReconciler, mgr manager.Manager) error {
 		return nil
 	})
@@ -3054,6 +3059,10 @@ type MockManager struct {
 }
 
 func (m *MockManager) GetClient() client.Client {
+	return m.client
+}
+
+func (m *MockManager) GetAPIReader() client.Reader {
 	return m.client
 }
 
