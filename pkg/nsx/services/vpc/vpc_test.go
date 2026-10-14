@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/vmware/vsphere-automation-sdk-go/runtime/data"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/vpcs"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/vpcs/subnets"
 	"go.uber.org/mock/gomock"
 	v1 "k8s.io/api/core/v1"
 	k8sapierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -537,6 +539,114 @@ func TestGetVPCsByNamespace(t *testing.T) {
 	}
 }
 
+func TestGetLBProviderRetriesALBProbeAndCachesAVI(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		probeErr error
+		health   nsx.ClusterHealth
+	}{
+		{name: "HTTP common error", probeErr: nsxUtil.HttpCommonError, health: nsx.GREEN},
+		{name: "TCP connection refused", probeErr: &url.Error{Op: "Get", URL: albEndpointPath, Err: syscall.ECONNREFUSED}, health: nsx.GREEN},
+		{name: "connection timeout", probeErr: &url.Error{Op: "Get", URL: albEndpointPath, Err: context.DeadlineExceeded}, health: nsx.GREEN},
+		{name: "TLS failure", probeErr: &url.Error{Op: "Get", URL: albEndpointPath, Err: errors.New("TLS handshake failed")}, health: nsx.GREEN},
+		{name: "404 while cluster is down", probeErr: nsxUtil.HttpNotFoundError, health: nsx.RED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previousProvider := globalLbProvider
+			globalLbProvider = NoneLB
+			t.Cleanup(func() { globalLbProvider = previousProvider })
+
+			vpcService := &VPCService{
+				Service: common.Service{
+					NSXConfig: &config.NSXOperatorConfig{
+						NsxConfig: &config.NsxConfig{UseAVILoadBalancer: true},
+					},
+					NSXClient: &nsx.Client{Cluster: &nsx.Cluster{}},
+				},
+				LbsStore: &LBSStore{ResourceStore: common.ResourceStore{
+					Indexer:     cache.NewIndexer(keyFunc, cache.Indexers{}),
+					BindingType: model.LBServiceBindingType(),
+				}},
+			}
+			patches := gomonkey.ApplyMethod(reflect.TypeOf(vpcService), "GetVPCNetworkConfig", func(_ *VPCService, name string) (*v1alpha1.VPCNetworkConfiguration, bool, error) {
+				assert.Equal(t, common.SystemVPCNetworkConfigurationName, name)
+				return &v1alpha1.VPCNetworkConfiguration{}, true, nil
+			})
+			defer patches.Reset()
+			patches.ApplyMethod(reflect.TypeOf(vpcService), "GetVpcConnectivityProfileWithRetry", func(_ *VPCService, _ *v1alpha1.VPCNetworkConfiguration) (*model.VpcConnectivityProfile, error) {
+				return &model.VpcConnectivityProfile{
+					ServiceGateway: &model.VpcServiceGatewayConfig{Enable: common.Bool(true)},
+				}, nil
+			})
+			patches.ApplyMethod(reflect.TypeOf(vpcService.NSXClient.Cluster), "Health", func(_ *nsx.Cluster) nsx.ClusterHealth {
+				return tc.health
+			})
+			probeErr := tc.probeErr
+			probeCalls := 0
+			patches.ApplyMethod(reflect.TypeOf(vpcService.NSXClient.Cluster), "HttpGet", func(_ *nsx.Cluster, path string) (map[string]interface{}, error) {
+				assert.Equal(t, albEndpointPath, path)
+				probeCalls++
+				return nil, probeErr
+			})
+
+			provider, err := vpcService.GetLBProvider()
+			require.Error(t, err)
+			assert.Equal(t, NoneLB, provider)
+			assert.Equal(t, NoneLB, globalLbProvider)
+			assert.Equal(t, 1, probeCalls)
+
+			probeErr = nil
+			provider, err = vpcService.GetLBProvider()
+			require.NoError(t, err)
+			assert.Equal(t, AVILB, provider)
+			assert.Equal(t, AVILB, globalLbProvider)
+			assert.Equal(t, 2, probeCalls)
+
+			// A later probe failure must not affect the cached provider or cause another probe.
+			probeErr = errors.New("ALB endpoint unavailable again")
+			provider, err = vpcService.GetLBProvider()
+			require.NoError(t, err)
+			assert.Equal(t, AVILB, provider)
+			assert.Equal(t, 2, probeCalls)
+		})
+	}
+}
+
+func TestGetAVISubnetInfoEmptyStatusThenReady(t *testing.T) {
+	subnetsClient := vpcs.NewSubnetsClient(nil)
+	statusClient := subnets.NewStatusClient(nil)
+	service := &VPCService{Service: common.Service{NSXClient: &nsx.Client{
+		SubnetsClient: subnetsClient, SubnetStatusClient: statusClient,
+	}}}
+	vpcPath := "/orgs/default/projects/default/vpcs/system-vpc"
+	subnetPath := vpcPath + "/subnets/" + common.AVISubnetLBID
+	status := model.VpcSubnetStatusListResult{}
+	statusCalls := 0
+	patches := gomonkey.ApplyMethodFunc(reflect.TypeOf(subnetsClient), "Get", func(_, _, _, _ string) (model.VpcSubnet, error) {
+		return model.VpcSubnet{Path: common.String(subnetPath)}, nil
+	})
+	defer patches.Reset()
+	patches.ApplyMethodFunc(reflect.TypeOf(statusClient), "List", func(_, _, _, _ string) (model.VpcSubnetStatusListResult, error) {
+		statusCalls++
+		return status, nil
+	})
+	vpc := model.Vpc{Id: common.String("system-vpc"), Path: common.String(vpcPath)}
+
+	path, cidr, err := service.GetAVISubnetInfo(context.Background(), vpc, false)
+	require.Error(t, err)
+	assert.Empty(t, path)
+	assert.Empty(t, cidr)
+	assert.Equal(t, 1, statusCalls)
+
+	// The next reconcile can read the ready status without losing AVI history.
+	status.Results = []model.VpcSubnetStatus{{NetworkAddress: common.String("10.0.0.0/28")}}
+	path, cidr, err = service.GetAVISubnetInfo(context.Background(), vpc, false)
+	require.NoError(t, err)
+	assert.Equal(t, subnetPath, path)
+	assert.Equal(t, "10.0.0.0/28", cidr)
+	assert.Equal(t, 2, statusCalls)
+}
+
 func TestIsEnableAutoSNAT(t *testing.T) {
 	vpcConnProfile := &model.VpcConnectivityProfile{}
 	assert.False(t, IsEnableAutoSNAT(vpcConnProfile))
@@ -558,10 +668,11 @@ func TestIsEnableAutoSNAT(t *testing.T) {
 
 func TestGetLbProvider(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		useAVI         bool
-		edgeEnabled    bool
-		hasLBS         bool
+		name        string
+		useAVI      bool
+		edgeEnabled bool
+		hasLBS      bool
+
 		probeErr       error
 		health         nsx.ClusterHealth
 		wantProvider   LBProvider
