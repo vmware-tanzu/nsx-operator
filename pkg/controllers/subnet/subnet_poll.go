@@ -62,7 +62,9 @@ func (r *SubnetReconciler) pollAllSharedSubnets() {
 	}
 
 	for _, associatedResource := range r.SubnetService.GetNSXSubnetCacheKeys() {
-		r.removeUnsharedSubnetFromCache(ctx, associatedResource)
+		if !r.SubnetService.HasSharedSubnetResource(associatedResource) {
+			r.removeUnsharedSubnetFromCache(ctx, associatedResource)
+		}
 	}
 }
 
