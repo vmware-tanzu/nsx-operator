@@ -1,0 +1,243 @@
+package node
+
+import (
+	"fmt"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/sites/enforcement_points"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
+
+	servicecommon "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
+)
+
+type inventoryBackend struct {
+	enforcement_points.HostTransportNodesClient
+	mu    sync.Mutex
+	pages map[string]model.HostTransportNodeListResult
+	errs  map[string]error
+	calls []string
+}
+
+func (b *inventoryBackend) List(site, point string, cursor, _ *string, _ *bool, _, _, _ *string, _ *int64, _ *bool, _, _ *string) (model.HostTransportNodeListResult, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if site != "default" || point != "default" {
+		return model.HostTransportNodeListResult{}, fmt.Errorf("unexpected inventory scope %s/%s", site, point)
+	}
+	key := ""
+	if cursor != nil {
+		key = *cursor
+	}
+	b.calls = append(b.calls, key)
+	return b.pages[key], b.errs[key]
+}
+
+func inventoryHost(name, id string) model.HostTransportNode {
+	return model.HostTransportNode{UniqueId: servicecommon.String(id), NodeDeploymentInfo: &model.FabricHostNode{Fqdn: servicecommon.String(name)}}
+}
+
+func discoveryFixture() (*NodeService, *inventoryBackend) {
+	s := createMockNodeService()
+	b := &inventoryBackend{pages: map[string]model.HostTransportNodeListResult{}, errs: map[string]error{}}
+	s.NSXClient.HostTransPortNodesClient = b
+	return s, b
+}
+
+func TestDiscoveryColdHostPaginationAndLifecycle(t *testing.T) {
+	s, b := discoveryFixture()
+	b.pages[""] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{inventoryHost("unreferenced", "unused")}, Cursor: servicecommon.String("opaque:next")}
+	b.pages["opaque:next"] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{inventoryHost("ESX.EXAMPLE", "first-id")}}
+	n, err := s.ResolveNodeByName("esx.example")
+	require.NoError(t, err)
+	require.Equal(t, "first-id", *n.UniqueId)
+	require.Equal(t, []string{"", "opaque:next"}, b.calls)
+	require.Empty(t, s.GetNodeByName("unreferenced"), "discovery must not admit unrelated inventory")
+	_, err = s.ResolveNodeByName("ESX.EXAMPLE")
+	require.NoError(t, err)
+	require.Len(t, b.calls, 2, "case-insensitive cache hit should not query NSX")
+
+	// A physical Node deletion invalidates only its cached representation.
+	require.NoError(t, s.SyncNodeStore("esx.example", true))
+	require.Empty(t, s.GetNodeByName("esx.example"))
+	require.Nil(t, n.MarkedForDelete, "do not mutate an object held by a port reconciler")
+	n, err = s.ResolveNodeByName("esx.example")
+	require.NoError(t, err)
+	require.Equal(t, "first-id", *n.UniqueId)
+	require.Len(t, b.calls, 4)
+
+	// Refresh replaces a changed UUID rather than leaving two hostname entries.
+	b.pages["opaque:next"] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{inventoryHost("esx.example", "replacement-id")}}
+	require.NoError(t, s.syncAllNodes())
+	require.Len(t, s.GetNodeByName("esx.example"), 1)
+	require.Equal(t, "replacement-id", *s.GetNodeByName("esx.example")[0].UniqueId)
+
+	// A successful complete inventory can authoritatively remove the host.
+	b.pages["opaque:next"] = model.HostTransportNodeListResult{}
+	require.NoError(t, s.syncAllNodes())
+	require.Empty(t, s.GetNodeByName("esx.example"))
+
+	// No negative caching: a later retry and a fresh service both rediscover it.
+	n, err = s.ResolveNodeByName("esx.example")
+	require.NoError(t, err)
+	require.Nil(t, n)
+	b.pages["opaque:next"] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{inventoryHost("esx.example", "recovered-id")}}
+	n, err = s.ResolveNodeByName("esx.example")
+	require.NoError(t, err)
+	require.Equal(t, "recovered-id", *n.UniqueId)
+	restarted := createMockNodeService()
+	restarted.NSXClient.HostTransPortNodesClient = b
+	n, err = restarted.ResolveNodeByName("esx.example")
+	require.NoError(t, err)
+	require.Equal(t, "recovered-id", *n.UniqueId)
+}
+
+func TestDiscoveryIncompleteInventoryPreservesCache(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail func(*inventoryBackend)
+	}{
+		{"first-page-error", func(b *inventoryBackend) { b.errs[""] = fmt.Errorf("unavailable") }},
+		{"later-page-error", func(b *inventoryBackend) { b.errs["next"] = fmt.Errorf("later page unavailable") }},
+		{"repeated-cursor", func(b *inventoryBackend) {
+			b.pages["next"] = model.HostTransportNodeListResult{Cursor: servicecommon.String("next")}
+		}},
+		{"cursor-cycle", func(b *inventoryBackend) {
+			b.pages["next"] = model.HostTransportNodeListResult{Cursor: servicecommon.String("third")}
+			b.pages["third"] = model.HostTransportNodeListResult{Cursor: servicecommon.String("next")}
+		}},
+		{"invalid-cursor", func(b *inventoryBackend) {
+			b.pages["next"] = model.HostTransportNodeListResult{Cursor: servicecommon.String(" ")}
+		}},
+		{"truncated-result", func(b *inventoryBackend) {
+			n := int64(3)
+			page := b.pages[""]
+			page.ResultCount = &n
+			b.pages[""] = page
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, b := discoveryFixture()
+			b.pages[""] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{inventoryHost("retained", "retained-id")}}
+			n, err := s.ResolveNodeByName("retained")
+			require.NoError(t, err)
+			require.NotNil(t, n)
+			// Even a target on the first page cannot be accepted before later pages.
+			b.pages[""] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{inventoryHost("cold-target", "target-id")}, Cursor: servicecommon.String("next")}
+			b.pages["next"] = model.HostTransportNodeListResult{}
+			tc.fail(b)
+			require.Error(t, s.syncAllNodes())
+			require.Equal(t, "retained-id", *s.GetNodeByName("retained")[0].UniqueId)
+			n, err = s.ResolveNodeByName("cold-target")
+			require.Error(t, err)
+			require.Nil(t, n)
+			require.Empty(t, s.GetNodeByName("cold-target"))
+			require.LessOrEqual(t, len(b.calls), 7, "invalid pagination must terminate")
+			b.errs = map[string]error{}
+			b.pages[""] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{inventoryHost("cold-target", "target-id"), inventoryHost("retained", "retained-id")}}
+			n, err = s.ResolveNodeByName("cold-target")
+			require.NoError(t, err)
+			require.Equal(t, "target-id", *n.UniqueId)
+		})
+	}
+}
+
+func TestDiscoveryRejectsInvalidIdentityAndRecovers(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		nodes []model.HostTransportNode
+	}{
+		{"nil-id", []model.HostTransportNode{{NodeDeploymentInfo: &model.FabricHostNode{Fqdn: servicecommon.String("host")}}}},
+		{"empty-id", []model.HostTransportNode{inventoryHost("host", "")}},
+		{"blank-id", []model.HostTransportNode{inventoryHost("host", " ")}},
+		{"missing-hostname", []model.HostTransportNode{{UniqueId: servicecommon.String("id")}}},
+		{"empty-hostname", []model.HostTransportNode{inventoryHost("", "id")}},
+		{"duplicate-hostname", []model.HostTransportNode{inventoryHost("host", "id1"), inventoryHost("HOST", "id2")}},
+		{"duplicate-id", []model.HostTransportNode{inventoryHost("host", "id"), inventoryHost("other-host", "id")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, b := discoveryFixture()
+			b.pages[""] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{inventoryHost("host", "old-id")}}
+			_, err := s.ResolveNodeByName("host")
+			require.NoError(t, err)
+			b.pages[""] = model.HostTransportNodeListResult{Results: tc.nodes[:1], Cursor: servicecommon.String("next")}
+			b.pages["next"] = model.HostTransportNodeListResult{Results: tc.nodes[1:]}
+			require.Error(t, s.syncAllNodes())
+			require.Len(t, s.NodeStore.List(), 1, "keep the previous snapshot for a failed refresh")
+			n, err := s.ResolveNodeByName("host")
+			require.Error(t, err, "observed invalid inventory must not be hidden by a stale cache hit")
+			require.Nil(t, n)
+			b.pages[""] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{inventoryHost("host", "new-id")}}
+			n, err = s.ResolveNodeByName("host")
+			require.NoError(t, err)
+			require.Equal(t, "new-id", *n.UniqueId)
+			require.Len(t, s.NodeStore.List(), 1)
+		})
+	}
+}
+
+func TestDiscoveryIsolatesUnrelatedInvalidHosts(t *testing.T) {
+	s, b := discoveryFixture()
+	b.pages[""] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{inventoryHost("bad", "old-id")}}
+	_, err := s.ResolveNodeByName("bad")
+	require.NoError(t, err)
+	b.pages[""] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{
+		inventoryHost("bad", ""), inventoryHost("ready", "new-id"),
+	}}
+	require.Error(t, s.syncAllNodes())
+	require.Empty(t, s.GetNodeByName("bad"))
+	host, err := s.ResolveNodeByName("ready")
+	require.NoError(t, err)
+	require.Equal(t, "new-id", *host.UniqueId)
+	_, err = s.ResolveNodeByName("bad")
+	require.ErrorContains(t, err, "no unique ID")
+	b.pages[""] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{
+		inventoryHost("bad", "restored-id"), inventoryHost("ready", "new-id"),
+	}}
+	host, err = s.ResolveNodeByName("bad")
+	require.NoError(t, err)
+	require.Equal(t, "restored-id", *host.UniqueId)
+}
+
+func TestDiscoveryConcurrentRefreshLookupAndDeletion(t *testing.T) {
+	s, b := discoveryFixture()
+	b.pages[""] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{inventoryHost("host", "id")}}
+	var wg sync.WaitGroup
+	errs := make(chan error, 60)
+	for i := 0; i < 20; i++ {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			n, err := s.ResolveNodeByName("HOST")
+			if err == nil && (n == nil || *n.UniqueId != "id" || n.MarkedForDelete != nil) {
+				err = fmt.Errorf("invalid host snapshot: %v", n)
+			}
+			errs <- err
+		}()
+		go func() { defer wg.Done(); errs <- s.syncAllNodes() }()
+		go func() { defer wg.Done(); errs <- s.SyncNodeStore("host", true) }()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	n, err := s.ResolveNodeByName("host")
+	require.NoError(t, err)
+	require.Equal(t, "id", *n.UniqueId)
+	require.Len(t, s.NodeStore.List(), 1)
+}
+
+func TestDiscoveryRejectsEmptyHostAndInvalidStoreKeys(t *testing.T) {
+	s, b := discoveryFixture()
+	for _, name := range []string{"", " "} {
+		_, err := s.ResolveNodeByName(name)
+		require.Error(t, err)
+	}
+	require.Empty(t, b.calls)
+	for _, n := range []*model.HostTransportNode{nil, {}, {UniqueId: servicecommon.String("")}} {
+		_, err := keyFunc(n)
+		require.Error(t, err)
+	}
+}

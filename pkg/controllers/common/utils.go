@@ -1143,7 +1143,18 @@ func GetNodeByName(nodeServiceReader servicecommon.NodeServiceReader, nodeName s
 	if nodeServiceReader == nil {
 		return nil, fmt.Errorf("nodeServiceReader is nil")
 	}
-	nodes := nodeServiceReader.GetNodeByName(nodeName)
+	var nodes []*model.HostTransportNode
+	if resolver, ok := nodeServiceReader.(servicecommon.NodeServiceResolver); ok {
+		node, err := resolver.ResolveNodeByName(nodeName)
+		if err != nil {
+			return nil, err
+		}
+		if node != nil {
+			nodes = []*model.HostTransportNode{node}
+		}
+	} else {
+		nodes = nodeServiceReader.GetNodeByName(nodeName)
+	}
 	if len(nodes) == 0 {
 		return nil, &NodeNotFoundError{NodeName: nodeName}
 	}
@@ -1157,6 +1168,9 @@ func GetNodeByName(nodeServiceReader servicecommon.NodeServiceReader, nodeName s
 			nodeIDs = append(nodeIDs, *node.UniqueId)
 		}
 		return nil, fmt.Errorf("multiple node IDs found for node %s: %v", nodeName, nodeIDs)
+	}
+	if nodes[0] == nil || nodes[0].UniqueId == nil || strings.TrimSpace(*nodes[0].UniqueId) == "" {
+		return nil, fmt.Errorf("transport node %s has no unique ID", nodeName)
 	}
 	return nodes[0], nil
 }

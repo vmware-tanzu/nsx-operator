@@ -57,6 +57,9 @@ func (nodeStore *NodeStore) GetByIndex(key string, value string) []*model.HostTr
 func keyFunc(obj interface{}) (string, error) {
 	switch v := obj.(type) {
 	case *model.HostTransportNode:
+		if v == nil || v.UniqueId == nil || strings.TrimSpace(*v.UniqueId) == "" {
+			return "", errors.New("transport node has no unique ID")
+		}
 		return *v.UniqueId, nil
 	default:
 		return "", errors.New("keyFunc doesn't support unknown type")

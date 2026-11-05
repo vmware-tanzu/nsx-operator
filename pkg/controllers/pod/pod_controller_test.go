@@ -704,10 +704,11 @@ func TestPodReconciler_CollectGarbage_PodIsDeleted(t *testing.T) {
 	assert.False(t, deletedPorts.Has("port-active"), "active pod subnet port should not be collected by GC")
 }
 
+type podTestNodeReader []*model.HostTransportNode
+
+func (nodes podTestNodeReader) GetNodeByName(string) []*model.HostTransportNode { return nodes }
+
 func TestPodReconciler_GetNodeByName(t *testing.T) {
-	r := &PodReconciler{
-		NodeServiceReader: &node.NodeService{},
-	}
 	tests := []struct {
 		name           string
 		nodes          []*model.HostTransportNode
@@ -737,11 +738,7 @@ func TestPodReconciler_GetNodeByName(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			patches := gomonkey.ApplyFunc((*node.NodeService).GetNodeByName,
-				func(s *node.NodeService, nodeName string) []*model.HostTransportNode {
-					return tt.nodes
-				})
-			defer patches.Reset()
+			r := &PodReconciler{NodeServiceReader: podTestNodeReader(tt.nodes)}
 			node, err := r.GetNodeByName("node-1")
 			if tt.expectedErr != "" {
 				assert.Contains(t, err.Error(), tt.expectedErr)

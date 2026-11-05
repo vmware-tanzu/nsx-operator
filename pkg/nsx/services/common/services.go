@@ -57,6 +57,12 @@ type NodeServiceReader interface {
 	GetNodeByName(nodeName string) []*model.HostTransportNode
 }
 
+// NodeServiceResolver extends cache-only readers with on-demand discovery.
+// A nil result without an error denotes absence in a complete inventory.
+type NodeServiceResolver interface {
+	ResolveNodeByName(nodeName string) (*model.HostTransportNode, error)
+}
+
 type IPBlocksInfoServiceProvider interface {
 	SyncIPBlocksInfo(ctx context.Context) error
 	UpdateIPBlocksInfo(ctx context.Context, vpcConfigCR *v1alpha1.VPCNetworkConfiguration) error
