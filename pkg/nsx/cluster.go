@@ -61,6 +61,7 @@ type Cluster struct {
 	client           *http.Client
 	noBalancerClient *http.Client
 	sync.Mutex
+	versionMu          sync.Mutex
 	nsxVersion         *NsxVersion
 	lastTimeGetVersion time.Time
 	// onProductVersionChanged is invoked after a successful HTTP refresh when product_version changes (non-empty old and new, and different).
@@ -397,6 +398,14 @@ func (cluster *Cluster) SetOnProductVersionChanged(fn func(oldVersion, newVersio
 }
 
 func (cluster *Cluster) GetVersion() (*NsxVersion, error) {
+	var onChange func()
+	cluster.versionMu.Lock()
+	defer func() {
+		cluster.versionMu.Unlock()
+		if onChange != nil {
+			onChange()
+		}
+	}()
 	if cluster.nsxVersion != nil && len(cluster.nsxVersion.ProductVersion) > 0 && time.Since(cluster.lastTimeGetVersion) < GetNsxVersionInterval {
 		log.Debug("Get version from cache", "version", cluster.nsxVersion.ProductVersion)
 		return cluster.nsxVersion, nil
@@ -426,19 +435,19 @@ func (cluster *Cluster) GetVersion() (*NsxVersion, error) {
 		log.Error(err, "Failed to get NSX version")
 		return nil, err
 	}
-	err, _ = util.HandleHTTPResponse(resp, cluster.nsxVersion, true)
+	// Decode into a new snapshot so earlier callers can still read their version.
+	version := &NsxVersion{}
+	err, _ = util.HandleHTTPResponse(resp, version, true)
 	if err == nil {
+		cluster.nsxVersion = version
 		cluster.lastTimeGetVersion = time.Now()
-		newVersion := ""
-		if cluster.nsxVersion != nil {
-			newVersion = cluster.nsxVersion.ProductVersion
-		}
+		newVersion := version.ProductVersion
 		if oldVersion != "" && newVersion != "" && oldVersion != newVersion {
 			cluster.Mutex.Lock()
 			cb := cluster.onProductVersionChanged
 			cluster.Mutex.Unlock()
 			if cb != nil {
-				cb(oldVersion, newVersion)
+				onChange = func() { cb(oldVersion, newVersion) }
 			}
 		}
 	} else {
@@ -617,7 +626,7 @@ func (nsxVersion *NsxVersion) featureSupported(feature int) bool {
 	case NamespaceGroup:
 		minVersion = nsx920Version
 		validFeature = true
-	case SubnetPortSetting:
+	case SubnetPortSetting, VpcIngressEgressSeparation:
 		minVersion = nsx920Version
 		validFeature = true
 	case DNSRecord, DNSAutoRecord:
