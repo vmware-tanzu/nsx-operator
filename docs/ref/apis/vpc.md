@@ -351,9 +351,17 @@ _Appears in:_
 | `dnsHostName` _string_ | DNSHostName specifies the DNS host name used when auto-creating DNS records.<br />It must be a valid DNS label or domain, with labels up to 63 characters and a total length of at most 253 characters. |  | MaxLength: 253 <br />Pattern: `^[A-Za-z0-9]([-A-Za-z0-9]\{0,61\}[A-Za-z0-9])?(\.[A-Za-z0-9]([-A-Za-z0-9]\{0,61\}[A-Za-z0-9])?)*$` <br /> |
 
 
+Set `spec.usedFor: LB_FRONTEND` to request a VIP and select the configured
+load balancer VPC. On NSX 9.2 and later, the operator sends
+`"used_for": ["LB_FRONTEND"]` when creating the NSX allocation. Ownership by a
+LoadBalancer Service can also supply this NSX intent while keeping the default
+namespace VPC. Existing NSX allocations retain their original intent.
+
+The owning LoadBalancer Service reports `LoadBalancerIPAllocated` as `False`
+if any allocation failed, `Unknown` while any remaining allocation is pending,
+and `True` once all its allocations are ready.
+
 #### IPAddressAllocationStatus
-
-
 
 IPAddressAllocationStatus defines the observed state of IPAddressAllocation.
 

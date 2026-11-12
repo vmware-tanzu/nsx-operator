@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/agiledragon/gomonkey/v2"
@@ -282,6 +284,31 @@ func TestClient_resetNSXVersionFeatureCache(t *testing.T) {
 	for i := range client.NSXVerChecker.featureSupported {
 		assert.False(t, client.NSXVerChecker.featureSupported[i], "featureSupported[%d] should be false after reset", i)
 	}
+}
+
+func TestClientConcurrentVersionCheck(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_, _ = fmt.Fprint(w, `{"product_version":"9.2.0"}`)
+	}))
+	defer server.Close()
+	endpoint, err := NewEndpoint(server.URL, server.Client(), server.Client(), nil, nil)
+	require.NoError(t, err)
+	cluster := &Cluster{config: &Config{}, endpoints: []*Endpoint{endpoint}}
+	client := &Client{NSXVerChecker: NSXVersionChecker{cluster: cluster}}
+
+	var workers sync.WaitGroup
+	for range 12 {
+		workers.Go(func() {
+			supported, err := client.CheckVersion(VpcIngressEgressSeparation)
+			assert.NoError(t, err)
+			assert.True(t, supported)
+			assert.True(t, client.FeatureEnabled(VpcIngressEgressSeparation))
+		})
+	}
+	workers.Wait()
+	assert.EqualValues(t, 1, requests.Load())
 }
 
 func IsInstanceOf(objectPtr, typePtr interface{}) bool {
