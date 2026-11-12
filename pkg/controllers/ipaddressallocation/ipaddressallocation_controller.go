@@ -180,6 +180,9 @@ func (r *IPAddressAllocationReconciler) handleDeletion(req ctrl.Request, obj *v1
 }
 
 func (r *IPAddressAllocationReconciler) setupWithManager(mgr ctrl.Manager) error {
+	if err := registerServiceAllocationStatus(mgr); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.IPAddressAllocation{}).
 		WithEventFilter(common.VPCNamespacePredicate(r.Client)).

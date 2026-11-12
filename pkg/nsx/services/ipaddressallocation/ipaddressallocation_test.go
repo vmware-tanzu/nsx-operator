@@ -16,9 +16,11 @@ import (
 	"github.com/vmware/vsphere-automation-sdk-go/runtime/data"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"go.uber.org/mock/gomock"
+	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/config"
@@ -267,6 +269,24 @@ func TestIPAddressAllocationService_CreateOrUpdateIPAddressAllocation(t *testing
 		// no change, not update
 		_, err = returnservice.CreateOrUpdateIPAddressAllocation(ipa1, false)
 		assert.Nil(t, err)
+	})
+
+	t.Run("existing Service VIP keeps its original intent after upgrade", func(t *testing.T) {
+		cr := ipa1.DeepCopy()
+		svc := &corev1.Service{ObjectMeta: v1.ObjectMeta{Name: "lb", Namespace: namespace, UID: "svc-uid"}, Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer}}
+		cr.OwnerReferences = []v1.OwnerReference{{APIVersion: "v1", Kind: "Service", Name: svc.Name, UID: svc.UID}}
+		originalClient := returnservice.Client
+		returnservice.Client = fake.NewClientBuilder().WithObjects(svc).Build()
+		t.Cleanup(func() { returnservice.Client = originalClient })
+		patches := gomonkey.ApplyMethod(returnservice.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature == nsx.VpcIngressEgressSeparation })
+		defer patches.Reset()
+		patches.ApplyMethodReturn(returnservice.ipAddressAllocationStore, "GetByUID", &alloc, nil)
+		// No NSX PATCH expectation: only the CR status needs to be populated.
+		cr.Status.AllocationIPs = ""
+		changed, err := returnservice.CreateOrUpdateIPAddressAllocation(cr, false)
+		assert.NoError(t, err)
+		assert.True(t, changed)
+		assert.Equal(t, *alloc.AllocationIps, cr.Status.AllocationIPs)
 	})
 
 	t.Run("test update CR status when operator is restarted", func(t *testing.T) {
@@ -1079,6 +1099,14 @@ func TestIPAddressAllocationService_Apply_EdgeCases(t *testing.T) {
 
 		err := service.Apply(alloc, vpcInfo)
 		assert.EqualError(t, err, "get err")
+	})
+
+	t.Run("VIP patch error is not hidden by existing allocation", func(t *testing.T) {
+		vip := &model.VpcIpAddressAllocation{Id: String("vip"), UsedFor: []string{"LB_FRONTEND"}}
+		vpcInfo := []common.VPCResourceInfo{{OrgID: "o1", ProjectID: "p1", VPCID: "v1"}}
+		mockVPCClient.EXPECT().Patch("o1", "p1", "v1", "vip", *vip).Return(fmt.Errorf("frontend allocation rejected"))
+		mockVPCClient.EXPECT().Get("o1", "p1", "v1", "vip").Return(model.VpcIpAddressAllocation{AllocationIps: String("192.0.2.1")}, nil)
+		assert.EqualError(t, service.Apply(vip, vpcInfo), "frontend allocation rejected")
 	})
 
 	t.Run("Get returns AllocationIps nil", func(t *testing.T) {
