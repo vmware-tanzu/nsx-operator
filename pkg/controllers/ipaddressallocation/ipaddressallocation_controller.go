@@ -5,6 +5,7 @@ package ipaddressallocation
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	v1 "k8s.io/api/core/v1"
@@ -157,6 +158,13 @@ func (r *IPAddressAllocationReconciler) handleUpdate(ctx context.Context, obj *v
 	}
 	r.StatusUpdater.IncreaseUpdateTotal()
 	updated, err := r.Service.CreateOrUpdateIPAddressAllocation(obj, r.restoreMode)
+	if errors.Is(err, ipaddressallocation.ErrRealizationPending) {
+		updateIPAddressAllocationStatusConditions(r.Client, ctx, obj, []v1alpha1.Condition{{
+			Type: v1alpha1.Ready, Status: v1.ConditionUnknown, Reason: "IPAddressAllocationPending",
+			Message: "Waiting for NSX to realize the allocated IP", LastTransitionTime: metav1.Now(),
+		}})
+		return common.ResultRequeueAfter10sec, nil
+	}
 	if err != nil {
 		r.StatusUpdater.UpdateFail(ctx, obj, err, "", setReadyStatusFalse)
 		return resultRequeue, err
@@ -180,6 +188,9 @@ func (r *IPAddressAllocationReconciler) handleDeletion(req ctrl.Request, obj *v1
 }
 
 func (r *IPAddressAllocationReconciler) setupWithManager(mgr ctrl.Manager) error {
+	if err := registerServiceAllocationStatus(mgr); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.IPAddressAllocation{}).
 		WithEventFilter(common.VPCNamespacePredicate(r.Client)).
