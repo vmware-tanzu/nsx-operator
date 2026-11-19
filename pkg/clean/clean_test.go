@@ -13,6 +13,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/config"
@@ -29,6 +30,7 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/subnetipreservation"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/subnetport"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/vpc"
+	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
 )
 
 var (
@@ -144,6 +146,46 @@ func TestClean_CancelledDuringInit(t *testing.T) {
 	}, 1*time.Second, 10*time.Millisecond, "background init goroutine must exit without blocking on errChan")
 }
 
+func TestCleanGuestRegistrationsBeforeVPCDiscovery(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		vpcErr error
+	}{
+		{name: "VPC unavailable on VVF"},
+		{name: "VPC discovery fails", vpcErr: errors.New("authentication failed")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := *cf
+			cfg.CoeConfig = &config.CoeConfig{Cluster: "supervisor"}
+			log := logr.Discard()
+			guestCleanupCalled := false
+			cleaner := &MockCleanup{}
+			patches := gomonkey.ApplyFuncReturn(nsx.GetClient, &nsx.Client{})
+			defer patches.Reset()
+			patches.ApplyFunc(cleanGuestRegistrations, func(_ context.Context, service common.Service) error {
+				assert.Equal(t, "supervisor", service.NSXConfig.Cluster)
+				assert.Empty(t, service.NSXConfig.CleanupStateFile)
+				guestCleanupCalled = true
+				return nil
+			})
+			patches.ApplyFunc(InitializeCleanupService, func(_ *config.NSXOperatorConfig, _ *nsx.Client, _ *logr.Logger) (*CleanupService, error) {
+				assert.True(t, guestCleanupCalled)
+				return NewCleanupService().AddCleanupService(func() (interface{}, error) { return cleaner, nil }), test.vpcErr
+			})
+			err := Clean(context.Background(), &cfg, &log, false, 0)
+			assert.True(t, guestCleanupCalled)
+			assert.False(t, cleaner.vpcPreCleanupCalled)
+			assert.Equal(t, test.vpcErr == nil, cleaner.infraCleanupCalled)
+			assert.Equal(t, test.vpcErr == nil, cleaner.healthCleanupCalled)
+			if test.vpcErr == nil {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorIs(t, err, test.vpcErr)
+			}
+		})
+	}
+}
+
 func TestClean_Cleanup(t *testing.T) {
 	ctx := context.Background()
 
@@ -189,6 +231,7 @@ type MockCleanup struct {
 	vpcPreCleanupCalled      bool
 	vpcChildrenCleanupCalled bool
 	infraCleanupCalled       bool
+	healthCleanupCalled      bool
 
 	cleanedVPCs []string
 }
@@ -211,6 +254,43 @@ func (m *MockCleanup) CleanupVPCChildResources(ctx context.Context, vpcPath stri
 func (m *MockCleanup) CleanupInfraResources(ctx context.Context) error {
 	m.infraCleanupCalled = true
 	return nil
+}
+
+func (m *MockCleanup) CleanupHealthResources(context.Context) error {
+	m.healthCleanupCalled = true
+	return nil
+}
+
+func TestInitializeCleanupServiceWithoutVPCLicense(t *testing.T) {
+	cfg := config.NewNSXOpertorConfig()
+	cfg.Cluster = "supervisor"
+	client := &nsx.Client{NsxConfig: cfg}
+	log := logr.Discard()
+	code := int64(nsxutil.InvalidLicenseErrorCode)
+	licenseErr := &nsxutil.NSXApiError{ApiError: &model.ApiError{ErrorCode: &code}}
+	patches := gomonkey.ApplyFuncReturn(vpc.InitializeVPC, nil, licenseErr)
+	defer patches.Reset()
+	var queries []string
+	patches.ApplyMethod(&common.Service{}, "SearchResource", func(_ *common.Service, _, query string, _ common.Store, _ common.Filter) (uint64, error) {
+		queries = append(queries, query)
+		return 0, nil
+	})
+	patches.ApplyFunc(securitypolicy.InitializeSecurityPolicy, func(_ common.Service, provider common.VPCServiceProvider, mode, cleanup bool) (*securitypolicy.SecurityPolicyService, error) {
+		require.Nil(t, provider)
+		require.False(t, mode)
+		require.False(t, cleanup)
+		return &securitypolicy.SecurityPolicyService{}, nil
+	})
+	patches.ApplyFuncReturn(dns.InitializeDNSRecordService, &dns.DNSRecordService{}, nil)
+	svc, err := InitializeCleanupService(cfg, client, &log)
+	require.NoError(t, err)
+	require.Len(t, queries, 1)
+	require.Contains(t, queries[0], common.ResourceTypeSegmentPort)
+	require.Nil(t, svc.vpcService)
+	require.Empty(t, svc.vpcPreCleaners)
+	require.Empty(t, svc.vpcChildrenCleaners)
+	require.Len(t, svc.infraCleaners, 4)
+	require.Len(t, svc.healthCleaners, 1)
 }
 
 func TestInitializeCleanupService_Success(t *testing.T) {

@@ -76,7 +76,16 @@ type NSXServiceAccountService struct {
 
 // InitializeNSXServiceAccount sync NSX resources
 func InitializeNSXServiceAccount(service common.Service) (*NSXServiceAccountService, error) {
+	return InitializeNSXServiceAccountWithContext(context.Background(), service)
+}
+
+// InitializeNSXServiceAccountWithContext bounds the wait for NSX store discovery.
+func InitializeNSXServiceAccountWithContext(ctx context.Context, service common.Service) (*NSXServiceAccountService, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	wg := sync.WaitGroup{}
+	// Each store can report one failure after the caller has returned.
 	fatalErrors := make(chan error, 2)
 
 	wg.Add(2)
@@ -85,13 +94,17 @@ func InitializeNSXServiceAccount(service common.Service) (*NSXServiceAccountServ
 	nsxServiceAccountService.SetUpStore()
 	go nsxServiceAccountService.InitializeResourceStore(&wg, fatalErrors, common.ResourceTypePrincipalIdentity, nil, nsxServiceAccountService.PrincipalIdentityStore)
 	go nsxServiceAccountService.InitializeResourceStore(&wg, fatalErrors, common.ResourceTypeClusterControlPlane, nil, nsxServiceAccountService.ClusterControlPlaneStore)
-	wg.Wait()
-	close(fatalErrors)
-	for err := range fatalErrors {
+	go func() {
+		wg.Wait()
+		close(fatalErrors)
+	}()
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case err := <-fatalErrors:
 		return nsxServiceAccountService, err
 	}
-
-	return nsxServiceAccountService, nil
 }
 
 func (s *NSXServiceAccountService) SetUpStore() {
@@ -1482,7 +1495,7 @@ func (s *NSXServiceAccountService) UpdateConnectionInfoIfNeeded(ctx context.Cont
 }
 
 func (s *NSXServiceAccountService) CleanupBeforeVPCDeletion(ctx context.Context) error {
-	ccpList := s.ClusterControlPlaneStore.List()
+	ccpList := s.ownedControlPlanes()
 	log.Info("Starting cluster control plane cleanup", "count", len(ccpList), "status", "attempting")
 	if len(ccpList) == 0 {
 		log.Info("No cluster control plane found while cleanup", "count", 0)
@@ -1491,8 +1504,7 @@ func (s *NSXServiceAccountService) CleanupBeforeVPCDeletion(ctx context.Context)
 	// Delete ClusterControlPlanes sequentially.
 	// We cannot use PagingUpdateResources to delete ClusterControlPlanes in a batch because we need to pass a cascade=true request parameter.
 	successCount := 0
-	for i := range ccpList {
-		ccp := ccpList[i].(*model.ClusterControlPlane)
+	for i, ccp := range ccpList {
 		ccpID := *ccp.Id
 		ccpName := ""
 		if ccp.DisplayName != nil {
@@ -1500,7 +1512,7 @@ func (s *NSXServiceAccountService) CleanupBeforeVPCDeletion(ctx context.Context)
 		}
 		log.Info("Attempting to delete cluster control plane", "ccpID", ccpID, "ccpName", ccpName, "index", i+1, "total", len(ccpList))
 		err := s.DeleteClusterControlPlane(ctx, ccpID)
-		if err != nil {
+		if err != nil && !cleanupNotFound(err) {
 			log.Error(err, "Failed to delete cluster control plane from NSX", "ccpID", ccpID, "ccpName", ccpName, "status", "failed")
 			return err
 		}
