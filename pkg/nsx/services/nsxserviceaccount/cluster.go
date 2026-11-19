@@ -76,9 +76,17 @@ type NSXServiceAccountService struct {
 
 // InitializeNSXServiceAccount sync NSX resources
 func InitializeNSXServiceAccount(service common.Service) (*NSXServiceAccountService, error) {
+	return InitializeNSXServiceAccountWithContext(context.Background(), service)
+}
+
+// InitializeNSXServiceAccountWithContext bounds the wait for NSX store discovery.
+func InitializeNSXServiceAccountWithContext(ctx context.Context, service common.Service) (*NSXServiceAccountService, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	wg := sync.WaitGroup{}
-	wgDone := make(chan bool)
-	fatalErrors := make(chan error)
+	// Each store can report one failure after the caller has returned.
+	fatalErrors := make(chan error, 2)
 
 	wg.Add(2)
 	nsxServiceAccountService := &NSXServiceAccountService{Service: service}
@@ -88,17 +96,15 @@ func InitializeNSXServiceAccount(service common.Service) (*NSXServiceAccountServ
 	go nsxServiceAccountService.InitializeResourceStore(&wg, fatalErrors, common.ResourceTypeClusterControlPlane, nil, nsxServiceAccountService.ClusterControlPlaneStore)
 	go func() {
 		wg.Wait()
-		close(wgDone)
+		close(fatalErrors)
 	}()
 
 	select {
-	case <-wgDone:
-		break
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	case err := <-fatalErrors:
 		return nsxServiceAccountService, err
 	}
-
-	return nsxServiceAccountService, nil
 }
 
 func (s *NSXServiceAccountService) SetUpStore() {
@@ -1486,7 +1492,7 @@ func (s *NSXServiceAccountService) CleanupBeforeVPCDeletion(ctx context.Context)
 		}
 		log.Info("Attempting to delete cluster control plane", "ccpID", ccpID, "ccpName", ccpName, "index", i+1, "total", len(ccpList))
 		err := s.DeleteClusterControlPlane(ctx, ccpID)
-		if err != nil {
+		if err != nil && !cleanupNotFound(err) {
 			log.Error(err, "Failed to delete cluster control plane from NSX", "ccpID", ccpID, "ccpName", ccpName, "status", "failed")
 			return err
 		}
