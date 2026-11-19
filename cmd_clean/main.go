@@ -47,6 +47,7 @@ var (
 )
 
 func main() {
+	stateFile := flag.String("cleanup-state-file", "", "persistent guest cleanup state file (defaults to a per-cluster file in the working directory)")
 	flag.StringVar(&vcEndpoint, "vc-endpoint", "", "vc endpoint")
 	flag.StringVar(&vcSsoDomain, "vc-sso-domain", "", "vc sso domain")
 	flag.StringVar(&mgrIp, "mgr-ip", "", "nsx manager ip, it should be host name if want to verify cert")
@@ -75,6 +76,7 @@ func main() {
 	cf.Thumbprint = []string{thumbprint}
 	cf.CaFile = []string{caFile}
 	cf.Cluster = cluster
+	cf.CleanupStateFile = *stateFile
 	cf.EnvoyHost = envoyHost
 	cf.EnvoyPort = envoyPort
 

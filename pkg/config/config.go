@@ -52,8 +52,9 @@ type NSXOperatorConfig struct {
 	*K8sConfig
 	*VCConfig
 	*HAConfig
-	configCache configCache
-	LibMode     bool
+	configCache      configCache
+	LibMode          bool
+	CleanupStateFile string `ini:"-"`
 }
 
 func init() {
@@ -299,18 +300,16 @@ func NewNSXOperatorConfigFromFile() (*NSXOperatorConfig, error) {
 
 func NewNSXOpertorConfig() *NSXOperatorConfig {
 	defaultNSXOperatorConfig := &NSXOperatorConfig{
-		&DefaultConfig{},
-		&CoeConfig{EnableSha: true},
-		&NsxConfig{
+		DefaultConfig: &DefaultConfig{},
+		CoeConfig:     &CoeConfig{EnableSha: true},
+		NsxConfig: &NsxConfig{
 			InventoryBatchPeriod: 5,
 			InventoryBatchSize:   50,
 			TnIdCheckInterval:    300,
 		},
-		&K8sConfig{},
-		&VCConfig{},
-		&HAConfig{},
-		configCache{},
-		false,
+		K8sConfig: &K8sConfig{},
+		VCConfig:  &VCConfig{},
+		HAConfig:  &HAConfig{},
 	}
 	return defaultNSXOperatorConfig
 }

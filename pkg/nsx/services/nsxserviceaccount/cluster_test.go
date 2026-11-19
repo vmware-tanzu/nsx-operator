@@ -4562,6 +4562,10 @@ func TestUpdateConnectionInfoIfNeeded(t *testing.T) {
 }
 
 func TestCleanupBeforeVPCDeletion(t *testing.T) {
+	tags := []model.Tag{
+		{Scope: common.String(common.TagScopeCluster), Tag: common.String("supervisor")},
+		{Scope: common.String(common.TagScopeNSXServiceAccountCRUID), Tag: common.String("account")},
+	}
 	tests := []struct {
 		name        string
 		prepareFunc func(*testing.T, *NSXServiceAccountService, context.Context) *gomonkey.Patches
@@ -4575,8 +4579,8 @@ func TestCleanupBeforeVPCDeletion(t *testing.T) {
 			prepareFunc: func(t *testing.T, nsxsaService *NSXServiceAccountService, ctx context.Context) *gomonkey.Patches {
 				ccp1ID := "antreacluster"
 				ccp2ID := "kindcluster"
-				assert.NoError(t, nsxsaService.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{Id: &ccp1ID}))
-				assert.NoError(t, nsxsaService.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{Id: &ccp2ID}))
+				assert.NoError(t, nsxsaService.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{Id: &ccp1ID, Tags: tags}))
+				assert.NoError(t, nsxsaService.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{Id: &ccp2ID, Tags: tags}))
 				patches := gomonkey.ApplyMethodSeq(nsxsaService.NSXClient.ClusterControlPlanesClient, "Delete", []gomonkey.OutputCell{{
 					Values: gomonkey.Params{nil},
 					Times:  2,
@@ -4588,7 +4592,7 @@ func TestCleanupBeforeVPCDeletion(t *testing.T) {
 			name: "Cleanup with cluster control plane deletion error",
 			prepareFunc: func(t *testing.T, nsxsaService *NSXServiceAccountService, ctx context.Context) *gomonkey.Patches {
 				ccpID := "antreacluster"
-				assert.NoError(t, nsxsaService.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{Id: &ccpID}))
+				assert.NoError(t, nsxsaService.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{Id: &ccpID, Tags: tags}))
 				patches := gomonkey.ApplyMethodSeq(nsxsaService.NSXClient.ClusterControlPlanesClient, "Delete", []gomonkey.OutputCell{{
 					Values: gomonkey.Params{errors.New("ccp deletion error")},
 					Times:  1,
@@ -4601,6 +4605,7 @@ func TestCleanupBeforeVPCDeletion(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			commonService := newFakeCommonService()
+			commonService.NSXConfig.Cluster = "supervisor"
 			nsxsaService := &NSXServiceAccountService{Service: commonService}
 			nsxsaService.SetUpStore()
 			ctx := context.TODO()
@@ -4612,6 +4617,7 @@ func TestCleanupBeforeVPCDeletion(t *testing.T) {
 			err := nsxsaService.CleanupBeforeVPCDeletion(ctx)
 			if tt.expectedErr == "" {
 				assert.NoError(t, err)
+				assert.Empty(t, nsxsaService.ClusterControlPlaneStore.List())
 			} else {
 				assert.EqualError(t, err, tt.expectedErr)
 			}

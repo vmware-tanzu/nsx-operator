@@ -58,6 +58,9 @@ func Clean(ctx context.Context, cf *config.NSXOperatorConfig, log *logr.Logger, 
 	if err := cf.ValidateConfigFromCmd(); err != nil {
 		return errors.Join(nsxutil.ValidationFailed, err)
 	}
+	if cf.CleanupStateFile != "" && (cf.CoeConfig == nil || cf.Cluster == "") {
+		return errors.Join(nsxutil.ValidationFailed, errors.New("guest cleanup state requires the Supervisor cluster ID"))
+	}
 	cf.LibMode = true
 	clientChan := make(chan *nsx.Client, 1)
 	go func() {
@@ -72,6 +75,13 @@ func Clean(ctx context.Context, cf *config.NSXOperatorConfig, log *logr.Logger, 
 		}
 	case <-ctx.Done():
 		return errors.Join(nsxutil.TimeoutFailed, ctx.Err())
+	}
+	// Guest inventory uses the CCP node ID. Finish this before the existing
+	// pre-VPC cleaners can delete the CCP.
+	if cf.CoeConfig != nil && cf.Cluster != "" {
+		if err := cleanGuestRegistrations(ctx, common.Service{NSXClient: nsxClient, NSXConfig: cf}); err != nil {
+			return err
+		}
 	}
 	// add timeout for initialization
 	errChan := make(chan error, 1)
@@ -97,8 +107,10 @@ func Clean(ctx context.Context, cf *config.NSXOperatorConfig, log *logr.Logger, 
 
 	cleanupService.log = log
 
-	if err := cleanupService.cleanupVPCResources(ctx); err != nil {
-		return errors.Join(nsxutil.CleanupResourceFailed, err)
+	if cleanupService.vpcService != nil {
+		if err := cleanupService.cleanupVPCResources(ctx); err != nil {
+			return errors.Join(nsxutil.CleanupResourceFailed, err)
+		}
 	}
 
 	if err := cleanupService.cleanupInfraResources(ctx); err != nil {
@@ -122,6 +134,10 @@ func InitializeCleanupService(cf *config.NSXOperatorConfig, nsxClient *nsx.Clien
 		NSXConfig: cf,
 	}
 	vpcService, vpcErr := vpc.InitializeVPC(commonService)
+	if nsxutil.HasAnyErrorCode(nsxutil.TransNSXApiError(vpcErr), nsxutil.InvalidLicenseErrorCode) {
+		log.Info("Skipping VPC cleanup because the current NSX license does not support VPC discovery")
+		return initializeNonVPCCleanup(commonService, log)
+	}
 	ipAddressAllocationService, err := ipaddressallocation.InitializeIPAddressAllocation(commonService, vpcService, true)
 	if err != nil {
 		return nil, err
@@ -262,4 +278,40 @@ func InitializeCleanupService(cf *config.NSXOperatorConfig, nsxClient *nsx.Clien
 	}
 
 	return cleanupService, nil
+}
+
+// Register only infrastructure and health cleaners when VPC discovery is unlicensed.
+func initializeNonVPCCleanup(service common.Service, log *logr.Logger) (*CleanupService, error) {
+	ports, err := subnetport.InitializeSegmentPortCleanup(service)
+	if err != nil {
+		return nil, err
+	}
+	policies, err := securitypolicy.InitializeSecurityPolicy(service, nil, false, false)
+	if err != nil {
+		return nil, err
+	}
+	records, err := dns.InitializeDNSRecordService(service, nil)
+	if err != nil {
+		return nil, err
+	}
+	clusterID := util.GetClusterUUID(service.NSXConfig.Cluster).String()
+	return &CleanupService{
+		infraCleaners:  []infraCleaner{ports, &t1SecurityPolicyCleaner{service: policies}, records, &LBInfraCleaner{Service: service, log: log}},
+		healthCleaners: []healthCleaner{NewHealthCleaner(service, log, service.NSXClient, clusterID)},
+	}, nil
+}
+
+func cleanGuestRegistrations(ctx context.Context, service common.Service) error {
+	accounts, err := nsxserviceaccount.InitializeNSXServiceAccountWithContext(ctx, service)
+	if ctx.Err() != nil {
+		return errors.Join(nsxutil.TimeoutFailed, ctx.Err())
+	}
+	if err != nil {
+		return errors.Join(nsxutil.InitCleanupServiceFailed, err)
+	}
+	clusters := inventory.NewInventoryService(service)
+	if err := accounts.CleanupGuestRegistrations(ctx, service.NSXConfig.CleanupStateFile, clusters.DeleteContainerCluster); err != nil {
+		return errors.Join(nsxutil.CleanupResourceFailed, err)
+	}
+	return nil
 }
