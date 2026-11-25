@@ -56,6 +56,12 @@ rules:
   - get
   - list
 - apiGroups:
+  - iaas.vmware.com
+  resources:
+  - supervisornamespaces
+  verbs:
+  - get
+- apiGroups:
   - netoperator.vmware.com
   resources:
   - ippools
