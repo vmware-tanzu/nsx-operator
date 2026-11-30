@@ -116,3 +116,18 @@ func TestCompletedCheckpointCannotBypassActionScope(t *testing.T) {
 		require.Equal(t, "InvalidAction", meta.FindStatusCondition(status.Conditions, "Ready").Reason)
 	}
 }
+func TestIrreversibleCheckpointCannotMoveToNewGeneration(t *testing.T) {
+	for _, tc := range []Key{{Namespaces, api.ActionCommit}, {Infrastructure, api.ActionFinalize}} {
+		t.Run(string(tc.Action), func(t *testing.T) {
+			status := &api.TransitionStatus{LastAction: tc.Action, ActionState: api.ActionStateFailed, ActionGeneration: 2, IrreversibleAction: string(tc.Action)}
+			engine := Engine{Enabled: true, Handlers: map[Key]Handler{tc: handlerFunc(func(context.Context, Request) (Result, error) {
+				t.Fatal("dispatch with a stale irreversible checkpoint")
+				return Result{}, nil
+			})}}
+			_, err := engine.Reconcile(context.Background(), Request{Stage: tc.Stage, Action: tc.Action, Generation: 3, Status: status})
+			require.NoError(t, err)
+			require.EqualValues(t, 2, status.ActionGeneration)
+			require.Equal(t, "IrreversibleCheckpointMismatch", meta.FindStatusCondition(status.Conditions, "Ready").Reason)
+		})
+	}
+}

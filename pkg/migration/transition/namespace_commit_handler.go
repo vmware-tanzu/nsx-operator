@@ -6,17 +6,22 @@ package transition
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"sort"
+	"time"
 
+	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 )
 
-// WorkflowDeleter removes an NSX conversion workflow by its persisted identity.
-// Implementations must treat an already absent, previously recorded workflow as
-// success so a Commit can resume after a crash between DELETE and status update.
-type WorkflowDeleter interface {
+// WorkflowCleanup checks and removes NSX conversion workflows by their persisted identity.
+type WorkflowCleanup interface {
+	// CheckWorkflowForCommit returns false without error only when the workflow is absent.
+	CheckWorkflowForCommit(context.Context, string) (bool, error)
+	// DeleteWorkflow may also succeed if the checked workflow has since disappeared.
 	DeleteWorkflow(context.Context, string) error
 }
 
@@ -25,7 +30,7 @@ type WorkflowDeleter interface {
 // calls; this handler never sets or clears that checkpoint itself.
 type NamespaceCommitHandler struct {
 	Reader    client.Reader
-	Workflows WorkflowDeleter
+	Workflows WorkflowCleanup
 }
 
 func (h *NamespaceCommitHandler) Reconcile(ctx context.Context, req Request) (Result, error) {
@@ -44,61 +49,114 @@ func (h *NamespaceCommitHandler) Reconcile(ctx context.Context, req Request) (Re
 	if err != nil {
 		return Result{}, err
 	}
-	if req.Status.IrreversibleAction == "" {
-		if batch.Status == nil {
-			return Result{}, fmt.Errorf("namespace Commit requires per-Namespace execution status")
-		}
-		if err := h.validateCommit(ctx, batch, workflowIDs); err != nil {
-			return Result{}, err
-		}
-		return Result{Outcome: OutcomeCheckpointIrreversible}, nil
+	if batch.Status == nil {
+		return Result{}, fmt.Errorf("namespace Commit requires per-Namespace execution status")
 	}
-	if req.Status.IrreversibleAction != string(api.ActionCommit) {
+	if h.Reader == nil {
+		return Result{}, fmt.Errorf("namespace Commit requires a live reader for cleanup checks")
+	}
+	checkpointed := req.Status.IrreversibleAction == string(api.ActionCommit)
+	if req.Status.IrreversibleAction != "" && !checkpointed {
 		return Result{}, fmt.Errorf("namespace Commit cannot resume irreversible action %q", req.Status.IrreversibleAction)
 	}
-
+	scopeDigest := workflowCleanupScopeDigest(req)
+	commit := batch.Status.Commit
+	if !checkpointed {
+		if commit != nil {
+			return Result{}, fmt.Errorf("namespace Commit has workflow cleanup intent without an irreversible checkpoint")
+		}
+		if err := h.preflight(ctx, batch, workflowIDs); err != nil {
+			return Result{}, err
+		}
+		batch.Status.Commit = &api.NamespaceCommitStatus{WorkflowScopeDigest: scopeDigest}
+		return Result{Outcome: OutcomeCheckpointIrreversible}, nil
+	}
+	if commit == nil {
+		// Older Commit checkpoints used the recorded workflow identities directly.
+		// Bind those records before continuing any of the authorized deletes.
+		batch.Status.Commit = &api.NamespaceCommitStatus{WorkflowScopeDigest: scopeDigest}
+		return Result{Outcome: OutcomeInProgress, RequeueAfter: time.Second}, nil
+	}
+	if commit.WorkflowScopeDigest != scopeDigest {
+		return Result{}, fmt.Errorf("namespace Commit workflow identities differ from the persisted cleanup intent")
+	}
+	// On recovery, the same workflow records and action generation authorize the
+	// pending deletes. Persist progress after one workflow so a restart can skip it.
+	completed := sets.New(commit.CompletedWorkflowIDs...)
+	pending := make([]string, 0, len(workflowIDs))
 	for _, workflowID := range workflowIDs {
+		if !completed.Has(workflowID) {
+			pending = append(pending, workflowID)
+		}
+	}
+	if len(pending) == 0 {
+		return Result{Outcome: OutcomeSucceeded}, nil
+	}
+	workflowID := pending[0]
+	exists, err := h.Workflows.CheckWorkflowForCommit(ctx, workflowID)
+	if err != nil {
+		return Result{}, fmt.Errorf("checking workflow %q before commit: %w", workflowID, err)
+	}
+	if err := checkWorkflowConsumers(ctx, h.Reader, batch, []string{workflowID}); err != nil {
+		return Result{}, err
+	}
+	// The request may have changed during the workflow and consumer reads.
+	// Revalidate it at the delete boundary, after those reads finish.
+	if err := h.checkCurrentCommit(ctx, batch, req); err != nil {
+		return Result{}, err
+	}
+	if exists {
 		if err := h.Workflows.DeleteWorkflow(ctx, workflowID); err != nil {
 			return Result{}, fmt.Errorf("committing workflow %q: %w", workflowID, err)
 		}
 	}
+	commit.CompletedWorkflowIDs = append(commit.CompletedWorkflowIDs, workflowID)
+	if len(pending) > 1 {
+		return Result{Outcome: OutcomeInProgress, RequeueAfter: time.Second}, nil
+	}
 	return Result{Outcome: OutcomeSucceeded}, nil
 }
 
-func (h *NamespaceCommitHandler) validateCommit(ctx context.Context, batch *api.NamespaceNetworkTransition, workflowIDs []string) error {
+func (h *NamespaceCommitHandler) preflight(ctx context.Context, batch *api.NamespaceNetworkTransition, workflowIDs []string) error {
 	if len(batch.Spec.Namespaces) == 0 {
 		return fmt.Errorf("namespace Commit has an empty batch")
 	}
 	completed := make(map[string]bool, len(batch.Status.NamespaceStatuses))
 	for _, namespace := range batch.Status.NamespaceStatuses {
-		completed[namespace.Name] = namespace.Phase == "Completed"
+		completed[namespace.Name] = namespace.Phase == api.PhaseCompleted
 	}
 	for _, namespace := range batch.Spec.Namespaces {
 		if !completed[namespace] {
 			return fmt.Errorf("namespace %q has not completed verified network execution", namespace)
 		}
 	}
-	if h.Reader == nil {
-		return fmt.Errorf("namespace Commit requires a live reader for shared-workflow checks")
+	if err := checkWorkflowConsumers(ctx, h.Reader, batch, workflowIDs); err != nil {
+		return err
 	}
-	var batches api.NamespaceNetworkTransitionList
-	if err := h.Reader.List(ctx, &batches); err != nil {
-		return fmt.Errorf("listing namespace workflow consumers: %w", err)
+	for _, id := range workflowIDs {
+		exists, err := h.Workflows.CheckWorkflowForCommit(ctx, id)
+		if err != nil {
+			return fmt.Errorf("checking workflow %q before commit: %w", id, err)
+		}
+		if !exists {
+			return fmt.Errorf("workflow %q is missing before the Commit checkpoint; verify the recorded workflow ID and check whether it was deleted outside this Commit", id)
+		}
 	}
-	for i := range batches.Items {
-		other := &batches.Items[i]
-		if other.Name == batch.Name || other.Status == nil {
-			continue
-		}
-		for _, workflow := range other.Status.NSXWorkflows {
-			if !containsWorkflow(workflowIDs, workflow.WorkflowID) {
-				continue
-			}
-			if !namespaceBatchStillUsesWorkflow(other) {
-				continue
-			}
-			return fmt.Errorf("workflow %q is still referenced by namespace transition %q", workflow.WorkflowID, other.Name)
-		}
+	return nil
+}
+
+func (h *NamespaceCommitHandler) checkCurrentCommit(ctx context.Context, batch *api.NamespaceNetworkTransition, req Request) error {
+	var live api.NamespaceNetworkTransition
+	if err := h.Reader.Get(ctx, client.ObjectKeyFromObject(batch), &live); err != nil {
+		return fmt.Errorf("reading current namespace Commit request: %w", err)
+	}
+	if live.UID != batch.UID || live.ResourceVersion != batch.ResourceVersion || live.Generation != req.Generation ||
+		!live.DeletionTimestamp.IsZero() || live.Spec.Action != api.ActionCommit || live.Status == nil ||
+		live.Status.LastAction != api.ActionCommit || live.Status.ActionGeneration != req.Generation ||
+		live.Status.IrreversibleAction != req.Status.IrreversibleAction ||
+		!equality.Semantic.DeepEqual(live.Status.Commit, batch.Status.Commit) ||
+		!equality.Semantic.DeepEqual(live.Status.NSXWorkflows, req.Status.NSXWorkflows) {
+		return fmt.Errorf("namespace transition %q changed before workflow cleanup or lacks a current Commit checkpoint", batch.Name)
 	}
 	return nil
 }
@@ -114,7 +172,8 @@ func namespaceBatchStillUsesWorkflow(batch *api.NamespaceNetworkTransition) bool
 	}
 	status := batch.Status
 	if status.IrreversibleAction == string(api.ActionCommit) &&
-		status.Phase == api.PhaseCommitted && status.ActionState == api.ActionStateSucceeded {
+		batch.Spec.Action == api.ActionCommit && status.LastAction == api.ActionCommit &&
+		status.ActionGeneration == batch.Generation && status.Phase == api.PhaseCommitted && status.ActionState == api.ActionStateSucceeded {
 		return false
 	}
 	if status.RollbackComplete && batch.Spec.Action == api.ActionEvaluate {
@@ -144,6 +203,9 @@ func validateCommitWorkflowIDs(workflows []api.NSXWorkflowStatus) ([]string, err
 		if workflow.VDNName == "" || workflow.WorkflowID == "" {
 			return nil, fmt.Errorf("namespace Commit contains an incomplete workflow identity")
 		}
+		if id := workflow.WorkflowID; id == "." || id == ".." || url.PathEscape(id) != id {
+			return nil, fmt.Errorf("namespace Commit contains invalid workflow ID %q", id)
+		}
 		if _, exists := seen[workflow.WorkflowID]; exists {
 			return nil, fmt.Errorf("namespace Commit contains duplicate workflow ID %q", workflow.WorkflowID)
 		}
@@ -152,13 +214,4 @@ func validateCommitWorkflowIDs(workflows []api.NSXWorkflowStatus) ([]string, err
 	}
 	sort.Strings(ids)
 	return ids, nil
-}
-
-func containsWorkflow(ids []string, candidate string) bool {
-	for _, id := range ids {
-		if id == candidate {
-			return true
-		}
-	}
-	return false
 }

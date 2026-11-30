@@ -12,15 +12,23 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 )
 
-type workflowDeleterFunc func(context.Context, string) error
+type workflowCleanupStub struct {
+	check  func(string) (bool, error)
+	delete func(string) error
+}
 
-func (f workflowDeleterFunc) DeleteWorkflow(ctx context.Context, id string) error {
-	return f(ctx, id)
+func (s workflowCleanupStub) CheckWorkflowForCommit(_ context.Context, id string) (bool, error) {
+	return s.check(id)
+}
+
+func (s workflowCleanupStub) DeleteWorkflow(_ context.Context, id string) error {
+	return s.delete(id)
 }
 
 func TestValidateCommitWorkflowIDs(t *testing.T) {
@@ -83,138 +91,193 @@ func TestValidateCommitWorkflowIDs(t *testing.T) {
 }
 
 func TestNamespaceCommitRejectsEmptyWorkflowListDuringPreflightAndResume(t *testing.T) {
-	batch := &api.NamespaceNetworkTransition{
-		ObjectMeta: metav1.ObjectMeta{Name: "batch"},
-		Spec: api.NamespaceNetworkTransitionSpec{
-			TransitionSpec: api.TransitionSpec{Action: api.ActionCommit},
-			Namespaces:     []string{"tenant"},
-		},
-	}
-	deleted := false
-	handler := NamespaceCommitHandler{Workflows: workflowDeleterFunc(func(context.Context, string) error {
-		deleted = true
-		return nil
-	})}
-
+	handler := NamespaceCommitHandler{Workflows: workflowCleanupStub{}}
 	for _, irreversibleAction := range []string{"", string(api.ActionCommit)} {
 		t.Run("checkpoint="+irreversibleAction, func(t *testing.T) {
 			status := &api.TransitionStatus{IrreversibleAction: irreversibleAction}
-			req := Request{Stage: Namespaces, Object: batch, Action: api.ActionCommit, Status: status}
+			req := Request{Stage: Namespaces, Object: &api.NamespaceNetworkTransition{}, Action: api.ActionCommit, Status: status}
 			_, err := handler.Reconcile(context.Background(), req)
 			require.ErrorContains(t, err, "no recorded NSX workflows")
-			require.False(t, deleted, "must not report success or delete anything without recorded workflows")
 		})
 	}
 }
 
-func TestNamespaceCommitCheckpointsBeforeDeletingRecordedWorkflows(t *testing.T) {
-	ctx := context.Background()
+type commitFixture struct {
+	client  client.Client
+	batch   *api.NamespaceNetworkTransition
+	handler NamespaceCommitHandler
+}
+
+func newCommitFixture(t *testing.T, workflows WorkflowCleanup) commitFixture {
+	t.Helper()
 	scheme := runtime.NewScheme()
 	require.NoError(t, api.AddToScheme(scheme))
 	batch := &api.NamespaceNetworkTransition{
-		ObjectMeta: metav1.ObjectMeta{Name: "batch"},
+		ObjectMeta: metav1.ObjectMeta{Name: "batch", UID: "batch-uid", Generation: 2},
 		Spec: api.NamespaceNetworkTransitionSpec{
 			TransitionSpec: api.TransitionSpec{Action: api.ActionCommit},
-			Namespaces:     []string{"tenant-a", "tenant-b"},
+			Namespaces:     []string{"tenant"},
 		},
-		Status: &api.NamespaceNetworkTransitionStatus{NamespaceStatuses: []api.NamespaceStatus{{Name: "tenant-a", Phase: "Completed"}, {Name: "tenant-b", Phase: "Completed"}}},
+		Status: &api.NamespaceNetworkTransitionStatus{
+			TransitionStatus: api.TransitionStatus{
+				LastAction:       api.ActionCommit,
+				ActionState:      api.ActionStateRunning,
+				ActionGeneration: 2,
+				NSXWorkflows: []api.NSXWorkflowStatus{
+					{VDNName: "vdn-b", WorkflowID: "workflow-b"},
+					{VDNName: "vdn-a", WorkflowID: "workflow-a"},
+				},
+			},
+			NamespaceStatuses: []api.NamespaceStatus{{Name: "tenant", Phase: api.PhaseCompleted}},
+		},
 	}
-	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch).Build()
-	status := &api.TransitionStatus{
-		NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "vdn-b", WorkflowID: "workflow-b"}, {VDNName: "vdn-a", WorkflowID: "workflow-a"}},
-	}
-	var deleted []string
-	handler := NamespaceCommitHandler{Reader: reader, Workflows: workflowDeleterFunc(func(_ context.Context, id string) error {
-		deleted = append(deleted, id)
-		return nil
-	})}
-	req := Request{Stage: Namespaces, Object: batch, Action: api.ActionCommit, Generation: 2, Status: status}
-	result, err := handler.Reconcile(ctx, req)
+	reader := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(batch).WithObjects(batch).Build()
+	require.NoError(t, reader.Get(context.Background(), client.ObjectKeyFromObject(batch), batch))
+	return commitFixture{client: reader, batch: batch, handler: NamespaceCommitHandler{Reader: reader, Workflows: workflows}}
+}
+
+func (f commitFixture) reconcile(ctx context.Context) (Result, error) {
+	req := Request{Stage: Namespaces, Object: f.batch, Action: api.ActionCommit, Generation: f.batch.Generation, Status: &f.batch.Status.TransitionStatus}
+	return f.handler.Reconcile(ctx, req)
+}
+
+func (f commitFixture) checkpoint(t *testing.T, ctx context.Context) {
+	t.Helper()
+	result, err := f.reconcile(ctx)
 	require.NoError(t, err)
 	require.Equal(t, OutcomeCheckpointIrreversible, result.Outcome)
-	require.Empty(t, deleted, "preflight must return before the engine persists PONR")
-
-	status.IrreversibleAction = string(api.ActionCommit)
-	result, err = handler.Reconcile(ctx, req)
-	require.NoError(t, err)
-	require.Equal(t, OutcomeSucceeded, result.Outcome)
-	require.Equal(t, []string{"workflow-a", "workflow-b"}, deleted)
+	f.batch.Status.IrreversibleAction = string(api.ActionCommit)
+	require.NoError(t, f.client.Status().Update(ctx, f.batch))
 }
 
-func TestNamespaceCommitFailureResumesWithSameWorkflowIdentities(t *testing.T) {
+func TestNamespaceCommitCheckpointsAndResumesAfterLostDeleteResponse(t *testing.T) {
 	ctx := context.Background()
-	scheme := runtime.NewScheme()
-	require.NoError(t, api.AddToScheme(scheme))
-	batch := &api.NamespaceNetworkTransition{
-		ObjectMeta: metav1.ObjectMeta{Name: "batch"},
-		Spec: api.NamespaceNetworkTransitionSpec{
-			TransitionSpec: api.TransitionSpec{Action: api.ActionCommit},
-			Namespaces:     []string{"tenant"},
+	lostResponse := errors.New("lost delete response")
+	live := map[string]bool{"workflow-a": true, "workflow-b": true}
+	var deletes []string
+	f := newCommitFixture(t, workflowCleanupStub{
+		check: func(id string) (bool, error) { return live[id], nil },
+		delete: func(id string) error {
+			deletes = append(deletes, id)
+			delete(live, id)
+			if id == "workflow-b" {
+				return lostResponse
+			}
+			return nil
 		},
-		Status: &api.NamespaceNetworkTransitionStatus{NamespaceStatuses: []api.NamespaceStatus{{Name: "tenant", Phase: "Completed"}}},
-	}
-	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch).Build()
-	status := &api.TransitionStatus{
-		NSXWorkflows:       []api.NSXWorkflowStatus{{VDNName: "vdn-a", WorkflowID: "workflow-a"}, {VDNName: "vdn-b", WorkflowID: "workflow-b"}},
-		IrreversibleAction: string(api.ActionCommit),
-	}
-	failure := errors.New("NSX temporarily unavailable")
-	failSecond := true
-	var calls []string
-	handler := NamespaceCommitHandler{Reader: reader, Workflows: workflowDeleterFunc(func(_ context.Context, id string) error {
-		calls = append(calls, id)
-		if id == "workflow-b" && failSecond {
-			return failure
-		}
-		return nil
-	})}
-	req := Request{Stage: Namespaces, Object: batch, Action: api.ActionCommit, Generation: 2, Status: status}
-	_, err := handler.Reconcile(ctx, req)
-	require.ErrorIs(t, err, failure)
-	require.Equal(t, string(api.ActionCommit), status.IrreversibleAction, "handler cannot clear the persisted point of no return")
+	})
+	f.checkpoint(t, ctx)
+	require.NotEmpty(t, f.batch.Status.Commit.WorkflowScopeDigest)
+	require.Empty(t, deletes)
 
-	failSecond = false
-	result, err := handler.Reconcile(ctx, req)
+	result, err := f.reconcile(ctx)
+	require.NoError(t, err)
+	require.Equal(t, OutcomeInProgress, result.Outcome)
+	require.Contains(t, f.batch.Status.Commit.CompletedWorkflowIDs, "workflow-a")
+	require.NoError(t, f.client.Status().Update(ctx, f.batch))
+
+	_, err = f.reconcile(ctx)
+	require.ErrorIs(t, err, lostResponse)
+	require.NotContains(t, f.batch.Status.Commit.CompletedWorkflowIDs, "workflow-b")
+
+	require.NoError(t, f.client.Get(ctx, client.ObjectKeyFromObject(f.batch), f.batch))
+	result, err = f.reconcile(ctx)
 	require.NoError(t, err)
 	require.Equal(t, OutcomeSucceeded, result.Outcome)
-	require.Equal(t, []string{"workflow-a", "workflow-b", "workflow-a", "workflow-b"}, calls, "retry uses the same persisted identities")
+	require.Contains(t, f.batch.Status.Commit.CompletedWorkflowIDs, "workflow-b")
+	require.Equal(t, []string{"workflow-a", "workflow-b"}, deletes)
 }
 
-func TestNamespaceCommitRejectsSharedWorkflowAndIncompleteBatch(t *testing.T) {
+func TestNamespaceCommitRechecksConsumersAfterCheckpoint(t *testing.T) {
 	ctx := context.Background()
-	scheme := runtime.NewScheme()
-	require.NoError(t, api.AddToScheme(scheme))
-	batch := &api.NamespaceNetworkTransition{
-		ObjectMeta: metav1.ObjectMeta{Name: "batch"},
-		Spec: api.NamespaceNetworkTransitionSpec{
-			TransitionSpec: api.TransitionSpec{Action: api.ActionCommit},
-			Namespaces:     []string{"tenant"},
-		},
-		Status: &api.NamespaceNetworkTransitionStatus{NamespaceStatuses: []api.NamespaceStatus{{Name: "tenant", Phase: "Completed"}}},
-	}
-	shared := &api.NamespaceNetworkTransition{
-		ObjectMeta: metav1.ObjectMeta{Name: "other-batch"},
-		Spec:       api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"other"}},
-		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
-			NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "shared-vdn", WorkflowID: "workflow-a"}},
-		}},
-	}
-	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch, shared).Build()
-	deleted := 0
-	handler := NamespaceCommitHandler{Reader: reader, Workflows: workflowDeleterFunc(func(context.Context, string) error { deleted++; return nil })}
-	status := &api.TransitionStatus{NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "vdn-a", WorkflowID: "workflow-a"}}}
-	req := Request{Stage: Namespaces, Object: batch, Action: api.ActionCommit, Generation: 2, Status: status}
-	_, err := handler.Reconcile(ctx, req)
-	require.ErrorContains(t, err, "still referenced by namespace transition")
-	require.Empty(t, status.IrreversibleAction)
-	require.Zero(t, deleted)
+	for _, owner := range []string{"another namespace batch", "infrastructure"} {
+		t.Run(owner, func(t *testing.T) {
+			var deleted []string
+			f := newCommitFixture(t, workflowCleanupStub{
+				check:  func(string) (bool, error) { return true, nil },
+				delete: func(id string) error { deleted = append(deleted, id); return nil },
+			})
+			f.checkpoint(t, ctx)
+			result, err := f.reconcile(ctx)
+			require.NoError(t, err)
+			require.Equal(t, OutcomeInProgress, result.Outcome)
+			require.NoError(t, f.client.Status().Update(ctx, f.batch))
 
-	require.NoError(t, reader.Delete(ctx, shared))
-	batch.Status.NamespaceStatuses[0].Phase = "Failed"
-	_, err = handler.Reconcile(ctx, req)
+			status := api.TransitionStatus{
+				NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "shared-vdn", WorkflowID: "workflow-b"}},
+			}
+			var consumer client.Object
+			switch owner {
+			case "infrastructure":
+				consumer = &api.ControlPlaneNetworkTransition{
+					ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName},
+					Status:     &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: status},
+				}
+			default:
+				consumer = &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "other-batch", UID: "other-uid"}}
+			}
+			require.NoError(t, f.client.Create(ctx, consumer))
+			if batch, ok := consumer.(*api.NamespaceNetworkTransition); ok {
+				batch.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: status}
+				require.NoError(t, f.client.Status().Update(ctx, batch))
+			}
+			_, err = f.reconcile(ctx)
+			require.ErrorContains(t, err, "still referenced")
+			require.ErrorContains(t, err, consumer.GetName())
+			require.Equal(t, []string{"workflow-a"}, deleted)
+		})
+	}
+}
+
+func TestNamespaceCommitRejectsInvalidPreflight(t *testing.T) {
+	ctx := context.Background()
+	var deleted []string
+	f := newCommitFixture(t, workflowCleanupStub{
+		check:  func(id string) (bool, error) { return id == "workflow-a", nil },
+		delete: func(id string) error { deleted = append(deleted, id); return nil },
+	})
+	result, err := f.reconcile(ctx)
+	require.ErrorContains(t, err, `workflow "workflow-b" is missing before the Commit checkpoint`)
+	require.Empty(t, result.Outcome)
+	require.Empty(t, f.batch.Status.IrreversibleAction)
+	require.Nil(t, f.batch.Status.Commit)
+	require.Empty(t, deleted)
+
+	f.batch.Status.NamespaceStatuses[0].Phase = "Failed"
+	require.NoError(t, f.client.Status().Update(ctx, f.batch))
+	_, err = f.reconcile(ctx)
 	require.ErrorContains(t, err, "has not completed verified network execution")
-	require.Empty(t, status.IrreversibleAction)
-	require.Zero(t, deleted)
+}
+
+func TestNamespaceCommitRejectsChangedCleanupIntent(t *testing.T) {
+	ctx := context.Background()
+	f := newCommitFixture(t, workflowCleanupStub{check: func(string) (bool, error) { return true, nil }})
+	f.checkpoint(t, ctx)
+	f.batch.Status.NSXWorkflows[0].WorkflowID = "replaced-id"
+	require.NoError(t, f.client.Status().Update(ctx, f.batch))
+
+	_, err := f.reconcile(ctx)
+	require.ErrorContains(t, err, "workflow identities differ from the persisted cleanup intent")
+}
+
+func TestNamespaceCommitUpgradesLegacyCheckpointBeforeResuming(t *testing.T) {
+	ctx := context.Background()
+	f := newCommitFixture(t, workflowCleanupStub{check: func(string) (bool, error) { return false, nil }})
+	f.batch.Status.IrreversibleAction = string(api.ActionCommit)
+	require.NoError(t, f.client.Status().Update(ctx, f.batch))
+
+	result, err := f.reconcile(ctx)
+	require.NoError(t, err)
+	require.Equal(t, OutcomeInProgress, result.Outcome)
+	require.NotEmpty(t, f.batch.Status.Commit.WorkflowScopeDigest)
+	require.Empty(t, f.batch.Status.Commit.CompletedWorkflowIDs)
+	require.NoError(t, f.client.Status().Update(ctx, f.batch))
+
+	result, err = f.reconcile(ctx)
+	require.NoError(t, err)
+	require.Equal(t, OutcomeInProgress, result.Outcome)
+	require.Contains(t, f.batch.Status.Commit.CompletedWorkflowIDs, "workflow-a")
 }
 
 func TestNamespaceBatchStillUsesWorkflow(t *testing.T) {
@@ -240,6 +303,8 @@ func TestNamespaceBatchStillUsesWorkflow(t *testing.T) {
 	newExecute.Spec.Action = api.ActionExecute
 	newExecute.Generation++
 	completedCommit := base.DeepCopy()
+	completedCommit.Spec.Action = api.ActionCommit
+	completedCommit.Status.LastAction = api.ActionCommit
 	completedCommit.Status.IrreversibleAction = string(api.ActionCommit)
 	completedCommit.Status.ActionState = api.ActionStateSucceeded
 	completedCommit.Status.Phase = api.PhaseCommitted

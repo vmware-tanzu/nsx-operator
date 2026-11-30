@@ -383,6 +383,27 @@ func TestInputAdmission(t *testing.T) {
 				spec(o)["action"] = "Rollback"
 				o["status"] = map[string]any{"lastAction": checkpointAction, "actionState": "Running", "irreversibleAction": checkpointAction}
 			}, false)
+			if stage == "namespaces" {
+				withCommit := runtime.DeepCopyJSON(example)
+				spec(withCommit)["action"] = checkpointAction
+				withCommit["status"] = map[string]any{
+					"irreversibleAction": checkpointAction,
+					"commit":             map[string]any{"workflowScopeDigest": strings.Repeat("a", 64)},
+				}
+				check("record workflow cleanup outcome", withCommit, func(o map[string]any) {
+					o["status"].(map[string]any)["commit"].(map[string]any)["completedWorkflowIDs"] = []any{"workflow"}
+				}, true)
+				check("reject replacing workflow cleanup scope", withCommit, func(o map[string]any) {
+					o["status"].(map[string]any)["commit"].(map[string]any)["workflowScopeDigest"] = strings.Repeat("b", 64)
+				}, false)
+				check("reject clearing workflow cleanup scope", withCommit, func(o map[string]any) {
+					delete(o["status"].(map[string]any), "commit")
+				}, false)
+				check("reject commit status without irreversible checkpoint", nil, func(o map[string]any) {
+					spec(o)["action"] = checkpointAction
+					o["status"] = map[string]any{"commit": map[string]any{"workflowScopeDigest": strings.Repeat("a", 64)}}
+				}, false)
+			}
 			for _, state := range []ActionState{ActionStateRunning, ActionStateFailed, ActionStateSucceeded} {
 				checkpointed := runtime.DeepCopyJSON(example)
 				spec(checkpointed)["action"] = checkpointAction

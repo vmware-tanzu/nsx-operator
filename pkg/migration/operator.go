@@ -31,7 +31,7 @@ func setupWithManager(mgr ctrl.Manager, register func(*controllers.Reconciler) e
 	return registerControllers(mgr.GetClient(), reader, engine, register)
 }
 
-func newEngine(reader client.Reader, workflows transition.WorkflowDeleter) *transition.Engine {
+func newEngine(reader client.Reader, workflows transition.WorkflowCleanup) *transition.Engine {
 	return &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{
 		{Stage: transition.Infrastructure, Action: api.ActionEvaluate}: transition.EvaluateInputs{},
 		{Stage: transition.Namespaces, Action: api.ActionEvaluate}:     transition.EvaluateInputs{},
