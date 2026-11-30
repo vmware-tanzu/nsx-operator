@@ -781,7 +781,7 @@ ServiceEndpoint is the Schema for the serviceendpoints API.
 | `apiVersion` _string_ | `crd.nsx.vmware.com/v1alpha1` | | |
 | `kind` _string_ | `ServiceEndpoint` | | |
 | `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.24/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
-| `spec` _[ServiceEndpointSpec](#serviceendpointspec)_ |  |  |  |
+| `spec` _[ServiceEndpointSpec](#serviceendpointspec)_ |  |  | Required: \{\} <br /> |
 | `status` _[ServiceEndpointStatus](#serviceendpointstatus)_ |  |  |  |
 
 
@@ -798,7 +798,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `serviceEndpointIP` _string_ | ServiceEndpointIP is the IP address of the VPC service endpoint. |  | Required: \{\} <br /> |
+| `serviceEndpointIP` _string_ | ServiceEndpointIP is the IP address of the VPC service endpoint. It must be a valid IPv4 or IPv6 address. |  | Required: \{\} <br /> |
 
 
 #### ServiceEndpointStatus
@@ -1415,7 +1415,7 @@ VPCEndpoint is the Schema for the vpcendpoints API.
 | `apiVersion` _string_ | `crd.nsx.vmware.com/v1alpha1` | | |
 | `kind` _string_ | `VPCEndpoint` | | |
 | `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.24/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
-| `spec` _[VPCEndpointSpec](#vpcendpointspec)_ |  |  |  |
+| `spec` _[VPCEndpointSpec](#vpcendpointspec)_ |  |  | Required: \{\} <br /> |
 | `status` _[VPCEndpointStatus](#vpcendpointstatus)_ |  |  |  |
 
 
@@ -1433,7 +1433,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `serviceEndpointName` _string_ | ServiceEndpointName is the VPC service endpoint name being consumed. |  | Required: \{\} <br /> |
-| `ipAllocationName` _string_ | IPAllocationName defines the IPAddressAllocation CR name that supplies the IP of VPC endpoint. |  | Required: \{\} <br /> |
+| `ipAllocationName` _string_ | IPAllocationName defines the IPAddressAllocation CR name that supplies the IP of VPC endpoint. |  | MaxLength: 253 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` <br />Required: \{\} <br /> |
 
 
 #### VPCEndpointStatus

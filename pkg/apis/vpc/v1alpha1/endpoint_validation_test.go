@@ -1,0 +1,106 @@
+/* Copyright © 2026 Broadcom, Inc. All Rights Reserved.
+   SPDX-License-Identifier: Apache-2.0 */
+
+package v1alpha1
+
+import (
+	"context"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	apiextensions "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
+	extensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	crdvalidation "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/validation"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/cel"
+	validation "k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
+	"k8s.io/apimachinery/pkg/util/validation/field"
+	celconfig "k8s.io/apiserver/pkg/apis/cel"
+	"sigs.k8s.io/yaml"
+)
+
+func TestEndpointCRDAdmission(t *testing.T) {
+	type admissionCase struct {
+		name      string
+		spec, old map[string]any
+		valid     bool
+	}
+	tests := []struct {
+		resource string
+		cases    []admissionCase
+	}{
+		{"serviceendpoints", []admissionCase{
+			{"valid IPv4", map[string]any{"serviceEndpointIP": "192.0.2.1"}, nil, true},
+			{"valid IPv6", map[string]any{"serviceEndpointIP": "2001:db8::1"}, nil, true},
+			{"missing IP", map[string]any{}, nil, false},
+			{"empty IP", map[string]any{"serviceEndpointIP": ""}, nil, false},
+			{"not an IP", map[string]any{"serviceEndpointIP": "not-an-ip"}, nil, false},
+			{"invalid IPv4", map[string]any{"serviceEndpointIP": "300.1.1.1"}, nil, false},
+			{"unchanged IP", map[string]any{"serviceEndpointIP": "192.0.2.1"}, map[string]any{"serviceEndpointIP": "192.0.2.1"}, true},
+			{"changed IP", map[string]any{"serviceEndpointIP": "192.0.2.2"}, map[string]any{"serviceEndpointIP": "192.0.2.1"}, false},
+		}},
+		{"vpcendpoints", []admissionCase{
+			{"valid", map[string]any{"serviceEndpointName": "project:vpc:endpoint", "ipAllocationName": "allocation"}, nil, true},
+			{"missing service endpoint", map[string]any{"ipAllocationName": "allocation"}, nil, false},
+			{"missing allocation", map[string]any{"serviceEndpointName": "project:vpc:endpoint"}, nil, false},
+			{"empty allocation", map[string]any{"serviceEndpointName": "project:vpc:endpoint", "ipAllocationName": ""}, nil, false},
+			{"both empty", map[string]any{"serviceEndpointName": "", "ipAllocationName": ""}, nil, false},
+			{"unchanged", map[string]any{"serviceEndpointName": "project:vpc:endpoint", "ipAllocationName": "allocation"}, map[string]any{"serviceEndpointName": "project:vpc:endpoint", "ipAllocationName": "allocation"}, true},
+			{"changed endpoint", map[string]any{"serviceEndpointName": "project:vpc:other", "ipAllocationName": "allocation"}, map[string]any{"serviceEndpointName": "project:vpc:endpoint", "ipAllocationName": "allocation"}, false},
+			{"changed allocation", map[string]any{"serviceEndpointName": "project:vpc:endpoint", "ipAllocationName": "other"}, map[string]any{"serviceEndpointName": "project:vpc:endpoint", "ipAllocationName": "allocation"}, false},
+		}},
+	}
+	tests[0].cases = append(tests[0].cases,
+		admissionCase{"missing spec", nil, nil, false},
+		admissionCase{"whitespace IP", map[string]any{"serviceEndpointIP": " "}, nil, false},
+		admissionCase{"CIDR is not IP", map[string]any{"serviceEndpointIP": "192.0.2.1/24"}, nil, false},
+	)
+	tests[1].cases = append(tests[1].cases, admissionCase{"missing spec", nil, nil, false})
+	for _, name := range []string{" ", "Uppercase", "a_b", "a/b", "-allocation", "allocation.", strings.Repeat("a", 254)} {
+		tests[1].cases = append(tests[1].cases, admissionCase{"invalid allocation " + name, map[string]any{"serviceEndpointName": "project:vpc:endpoint", "ipAllocationName": name}, nil, false})
+	}
+	tests[1].cases = append(tests[1].cases, admissionCase{"valid DNS subdomain allocation", map[string]any{"serviceEndpointName": "project-1:vpc_1:endpoint.1", "ipAllocationName": "allocation.example"}, nil, true})
+
+	for _, tt := range tests {
+		t.Run(tt.resource, func(t *testing.T) {
+			data, err := os.ReadFile("../../../../build/yaml/crd/vpc/crd.nsx.vmware.com_" + tt.resource + ".yaml")
+			require.NoError(t, err)
+			var crd extensionsv1.CustomResourceDefinition
+			require.NoError(t, yaml.Unmarshal(data, &crd))
+			extensionsv1.SetDefaults_CustomResourceDefinition(&crd)
+			crd.Status.StoredVersions = []string{"v1alpha1"}
+			var internal apiextensions.CustomResourceDefinition
+			require.NoError(t, extensionsv1.Convert_v1_CustomResourceDefinition_To_apiextensions_CustomResourceDefinition(&crd, &internal, nil))
+			require.Empty(t, crdvalidation.ValidateCustomResourceDefinition(context.Background(), &internal))
+			var props apiextensions.JSONSchemaProps
+			require.NoError(t, extensionsv1.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(crd.Spec.Versions[0].Schema.OpenAPIV3Schema, &props, nil))
+			structural, err := schema.NewStructural(&props)
+			require.NoError(t, err)
+			celValidator := cel.NewValidator(structural, true, celconfig.PerCallLimit)
+			validator, _, err := validation.NewSchemaValidator(&props)
+			require.NoError(t, err)
+			for _, tc := range tt.cases {
+				t.Run(tc.name, func(t *testing.T) {
+					obj := map[string]any{}
+					if tc.spec != nil {
+						obj["spec"] = tc.spec
+					}
+					var old any
+					if tc.old != nil {
+						old = map[string]any{"spec": tc.old}
+					}
+					errs := validation.ValidateCustomResource(field.NewPath("resource"), obj, validator)
+					celErrs, _ := celValidator.Validate(context.Background(), field.NewPath("resource"), structural, obj, old, celconfig.RuntimeCELCostBudget)
+					errs = append(errs, celErrs...)
+					if tc.valid {
+						require.Empty(t, errs)
+					} else {
+						require.NotEmpty(t, errs)
+					}
+				})
+			}
+		})
+	}
+}
