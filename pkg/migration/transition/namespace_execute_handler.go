@@ -80,7 +80,11 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 		}
 		if len(blockers) != 0 {
 			first := blockers[0]
-			return reservationWait(req, "ReservationsPending", fmt.Sprintf("%d reservation blockers. First: %s (%s)", len(blockers), first.Resource, first.Reason)), nil
+			message := first.Reason
+			if first.Resource.Name != "" {
+				message = fmt.Sprintf("%s (%s)", first.Resource, first.Reason)
+			}
+			return reservationWait(req, "ReservationsPending", fmt.Sprintf("%d reservation blockers. First: %s", len(blockers), message)), nil
 		}
 		meta.SetStatusCondition(&req.Status.Conditions, metav1.Condition{Type: "StagedReservationsReady", Status: metav1.ConditionTrue,
 			Reason: "ReservationsVerified", Message: "All discovered source addresses have ready staged reservations", ObservedGeneration: req.Generation})

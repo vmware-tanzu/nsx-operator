@@ -157,6 +157,12 @@ func stagingOwnerMatches(obj client.Object, expected stagingSource) bool {
 	if json.Unmarshal([]byte(obj.GetAnnotations()[StagingSourceAnnotation]), &current) != nil {
 		return false
 	}
+	if current.VIP != "" && !sameVIP(current.VIP, expected.VIP) {
+		return false
+	}
+	// The VIP annotation is optional. The spec, status and NSX allocation
+	// must still independently identify the exact live Service address.
 	current.VIP = ""
+	expected.VIP = ""
 	return current == expected
 }

@@ -10,7 +10,8 @@ import (
 	"strings"
 
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
-	vmapi "github.com/vmware-tanzu/vm-operator/api/v1alpha1"
+	vmlegacy "github.com/vmware-tanzu/vm-operator/api/v1alpha1"
+	vmapi "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -52,7 +53,7 @@ func checkWorkloadCoverage(ctx context.Context, reader client.Reader, namespace 
 		for _, address := range pod.Status.PodIPs {
 			covered = covered && hasObservedIPv4(ips, address.IP)
 		}
-		if !covered || (pod.Status.Phase == corev1.PodRunning && len(owned[pod.UID]) == 0) {
+		if !covered || len(owned[pod.UID]) == 0 {
 			issue(&pod)
 		}
 	}
@@ -71,24 +72,57 @@ func checkWorkloadCoverage(ctx context.Context, reader client.Reader, namespace 
 
 func vmInterfacesCovered(vm *vmapi.VirtualMachine, nics []netop.NetworkInterface) bool {
 	byNetwork := map[string]int{}
-	for _, nic := range nics {
-		byNetwork[nic.Spec.NetworkName]++
+	networkByInterface := map[string]string{}
+	networkByMAC := map[string]string{}
+	ipsByNetwork := map[string]map[netip.Addr]bool{}
+	for i := range nics {
+		name := nics[i].Spec.NetworkName
+		byNetwork[name]++
+		if label := nics[i].Labels[vmapi.GroupName+"/vm-interface-name"]; label != "" {
+			if previous, exists := networkByInterface[label]; exists && previous != name {
+				return false
+			}
+			networkByInterface[label] = name
+		}
+		if mac := strings.ToLower(nics[i].Status.MacAddress); mac != "" {
+			if previous, exists := networkByMAC[mac]; exists && previous != name {
+				return false
+			}
+			networkByMAC[mac] = name
+		}
+		if ipsByNetwork[name] == nil {
+			ipsByNetwork[name] = map[netip.Addr]bool{}
+		}
+		addInterfaceIPs(ipsByNetwork[name], &nics[i])
+	}
+	network := vm.Spec.Network
+	if network == nil {
+		network = &vmapi.VirtualMachineNetworkSpec{}
 	}
 	implicit := 0
-	for _, iface := range vm.Spec.NetworkInterfaces {
-		if iface.NetworkType != "" && iface.NetworkType != string(netop.NetworkTypeVDS) {
+	interfaces := network.Interfaces
+	if network.Disabled {
+		interfaces = nil
+	}
+	for _, iface := range interfaces {
+		ref := iface.Network
+		if ref != nil && ref.Kind != "" && ref.Kind != "Network" {
 			continue
 		}
-		if iface.NetworkName == "" {
+		if ref == nil || ref.Name == "" {
 			implicit++
 			continue
 		}
-		if byNetwork[iface.NetworkName] == 0 {
+		if actual, exists := networkByInterface[iface.Name]; exists && actual != ref.Name {
 			return false
 		}
-		byNetwork[iface.NetworkName]--
+		networkByInterface[iface.Name] = ref.Name
+		if byNetwork[ref.Name] == 0 {
+			return false
+		}
+		byNetwork[ref.Name]--
 	}
-	if _, noDefault := vm.Annotations[vmapi.NoDefaultNicAnnotation]; len(vm.Spec.NetworkInterfaces) == 0 && !noDefault {
+	if _, noDefault := vm.Annotations[vmlegacy.NoDefaultNicAnnotation]; len(network.Interfaces) == 0 && !network.Disabled && !noDefault {
 		implicit = 1
 	}
 	for _, remaining := range byNetwork {
@@ -97,13 +131,32 @@ func vmInterfacesCovered(vm *vmapi.VirtualMachine, nics []netop.NetworkInterface
 	if implicit > 0 {
 		return false
 	}
+	if vm.Status.Network == nil {
+		return true
+	}
 	ips := workloadIPs(nics)
-	if !hasObservedIPv4(ips, vm.Status.VmIp) {
+	if !hasObservedIPv4(ips, vm.Status.Network.PrimaryIP4) {
 		return false
 	}
-	for _, iface := range vm.Status.NetworkInterfaces {
-		for _, address := range iface.IpAddresses {
-			if !hasObservedIPv4(ips, address) {
+	for _, iface := range vm.Status.Network.Interfaces {
+		if iface.IP == nil {
+			continue
+		}
+		observed := ips
+		name := networkByInterface[iface.Name]
+		if macNetwork := networkByMAC[strings.ToLower(iface.IP.MACAddr)]; macNetwork != "" {
+			if name != "" && name != macNetwork {
+				return false
+			}
+			name = macNetwork
+		}
+		if name != "" || len(ipsByNetwork) > 1 {
+			// With multiple possible networks, an unidentified guest interface
+			// cannot prove which Subnet must hold its IPv4 addresses.
+			observed = ipsByNetwork[name]
+		}
+		for _, address := range iface.IP.Addresses {
+			if !hasObservedIPv4(observed, address.Address) {
 				return false
 			}
 		}
@@ -113,14 +166,18 @@ func vmInterfacesCovered(vm *vmapi.VirtualMachine, nics []netop.NetworkInterface
 
 func workloadIPs(nics []netop.NetworkInterface) map[netip.Addr]bool {
 	ips := map[netip.Addr]bool{}
-	for _, nic := range nics {
-		for _, config := range nic.Status.IPConfigs {
-			if ip, err := netip.ParseAddr(config.IP); err == nil && ip.Is4() {
-				ips[ip] = true
-			}
-		}
+	for i := range nics {
+		addInterfaceIPs(ips, &nics[i])
 	}
 	return ips
+}
+
+func addInterfaceIPs(ips map[netip.Addr]bool, nic *netop.NetworkInterface) {
+	for _, config := range nic.Status.IPConfigs {
+		if ip, err := netip.ParseAddr(config.IP); err == nil && ip.Is4() {
+			ips[ip] = true
+		}
+	}
 }
 
 func hasObservedIPv4(observed map[netip.Addr]bool, address string) bool {

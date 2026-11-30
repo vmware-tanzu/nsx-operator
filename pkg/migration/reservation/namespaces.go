@@ -6,6 +6,7 @@ package reservation
 import (
 	"context"
 	"fmt"
+	"reflect"
 
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -65,7 +66,7 @@ func CheckNamespaces(ctx context.Context, reader client.Reader, namespaces []str
 			continue
 		}
 		inventory.VIPs = append(inventory.VIPs, VIP{Allocation: staged.Resource, UID: staged.UID, Frontend: staged.Frontend, IP: vip.IP,
-			owner: stagingSource{Kind: "Service", Namespace: vip.Service.Namespace, Name: vip.Service.Name, UID: vip.UID}})
+			owner: stagingSource{Kind: "Service", Namespace: vip.Service.Namespace, Name: vip.Service.Name, UID: vip.UID, VIP: vip.IP}})
 	}
 	if len(blockers) != 0 {
 		return blockers, nil
@@ -81,5 +82,18 @@ func CheckNamespaces(ctx context.Context, reader client.Reader, namespaces []str
 			return nil, err
 		}
 	}
-	return Check(ctx, reader, inventory)
+	blockers, err = Check(ctx, reader, inventory)
+	if err != nil || len(blockers) != 0 {
+		return blockers, err
+	}
+	// Admission protects workload mutations, but controllers can still publish
+	// addresses while we are checking staging objects and paging through NSX.
+	current, err := DiscoverNamespaces(ctx, reader, namespaces)
+	if err != nil || len(current.Issues) != 0 {
+		return current.Issues, err
+	}
+	if !reflect.DeepEqual(source, current) {
+		return []Blocker{{Reason: "SourceInventoryChanged"}}, nil
+	}
+	return nil, nil
 }

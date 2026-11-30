@@ -68,6 +68,7 @@ func DiscoverNamespaces(ctx context.Context, reader client.Reader, namespaces []
 	if reader == nil || len(namespaces) == 0 {
 		return result, fmt.Errorf("reader and namespace batch are required")
 	}
+	networks := sourceNetworkCache{}
 	seen := map[string]bool{}
 	for _, ns := range namespaces {
 		if len(validation.IsDNS1123Label(ns)) != 0 || seen[ns] {
@@ -104,18 +105,18 @@ func DiscoverNamespaces(ctx context.Context, reader client.Reader, namespaces []
 				continue
 			}
 			networkRef := types.NamespacedName{Namespace: ns, Name: ni.Spec.NetworkName}
-			network, vdn, reason, err := readSourceNetwork(ctx, reader, networkRef)
+			network, err := networks.resolve(ctx, reader, networkRef)
 			if err != nil {
 				return SourceInventory{}, err
 			}
-			if reason != "" {
-				issue(ref, reason)
+			if network.reason != "" {
+				issue(ref, network.reason)
 				continue
 			}
 			ips := make([]string, 0, len(ni.Status.IPConfigs))
 			ipv4Mode := ni.Status.IPAssignmentMode
 			if ipv4Mode == "" {
-				ipv4Mode = netop.NetworkInterfaceIPAssignmentMode(vdn.Spec.IPAssignmentMode)
+				ipv4Mode = network.ipv4Mode
 			}
 			switch ipv4Mode {
 			case "", netop.NetworkInterfaceIPAssignmentModeStaticPool,
@@ -152,7 +153,7 @@ func DiscoverNamespaces(ctx context.Context, reader client.Reader, namespaces []
 				issue(ref, "SourceInterfaceNotReady")
 			}
 			sort.Strings(ips)
-			result.Interfaces = append(result.Interfaces, SourceInterface{Interface: ref, UID: ni.UID, SourceNetwork: network, IPs: ips})
+			result.Interfaces = append(result.Interfaces, SourceInterface{Interface: ref, UID: ni.UID, SourceNetwork: network.source, IPs: ips})
 		}
 		var allocations netop.IPAddressAllocationList
 		if err := reader.List(ctx, &allocations, client.InNamespace(ns)); err != nil {
@@ -169,12 +170,12 @@ func DiscoverNamespaces(ctx context.Context, reader client.Reader, namespaces []
 				issue(ref, "SourceAllocationNetworkUnresolved")
 				continue
 			}
-			network, _, reason, err := readSourceNetwork(ctx, reader, types.NamespacedName{Namespace: ns, Name: pool.Name})
+			network, err := networks.resolve(ctx, reader, types.NamespacedName{Namespace: ns, Name: pool.Name})
 			if err != nil {
 				return SourceInventory{}, err
 			}
-			if reason != "" {
-				issue(ref, reason)
+			if network.reason != "" {
+				issue(ref, network.reason)
 				continue
 			}
 			ip := allocation.Status.IPAddress
@@ -194,7 +195,7 @@ func DiscoverNamespaces(ctx context.Context, reader client.Reader, namespaces []
 			if !isReady {
 				issue(ref, "SourceAllocationNotReady")
 			}
-			result.Allocations = append(result.Allocations, SourceAllocation{Allocation: ref, UID: allocation.UID, SourceNetwork: network, IP: ip})
+			result.Allocations = append(result.Allocations, SourceAllocation{Allocation: ref, UID: allocation.UID, SourceNetwork: network.source, IP: ip})
 		}
 		var services corev1.ServiceList
 		if err := reader.List(ctx, &services, client.InNamespace(ns)); err != nil {
@@ -254,21 +255,37 @@ func DiscoverNamespaces(ctx context.Context, reader client.Reader, namespaces []
 	return result, nil
 }
 
-func readSourceNetwork(ctx context.Context, reader client.Reader, ref types.NamespacedName) (SourceNetwork, *netop.VSphereDistributedNetwork, string, error) {
+type resolvedNetwork struct {
+	source   SourceNetwork
+	ipv4Mode netop.NetworkInterfaceIPAssignmentMode
+	reason   string
+}
+
+// Each discovery pass resolves a shared Network once, including on a fresh check before cutover.
+type sourceNetworkCache map[types.NamespacedName]resolvedNetwork
+
+func (c sourceNetworkCache) resolve(ctx context.Context, reader client.Reader, ref types.NamespacedName) (resolvedNetwork, error) {
+	if cached, ok := c[ref]; ok {
+		return cached, nil
+	}
 	var network netop.Network
 	if err := reader.Get(ctx, ref, &network); err != nil {
-		return SourceNetwork{}, nil, "", fmt.Errorf("reading source Network %s: %w", ref, err)
+		return resolvedNetwork{}, fmt.Errorf("reading source Network %s: %w", ref, err)
 	}
 	p := network.Spec.ProviderRef
 	if network.Spec.Type != netop.NetworkTypeVDS || p.APIGroup != netop.GroupName || p.Kind != "VSphereDistributedNetwork" || p.Name == "" || p.Namespace != "" || (p.APIVersion != "" && p.APIVersion != "v1alpha1" && p.APIVersion != netop.SchemeGroupVersion.String()) || network.UID == "" || !network.DeletionTimestamp.IsZero() {
-		return SourceNetwork{}, nil, "SourceNetworkUnresolved", nil
+		c[ref] = resolvedNetwork{reason: "SourceNetworkUnresolved"}
+		return c[ref], nil
 	}
 	var vdn netop.VSphereDistributedNetwork
 	if err := reader.Get(ctx, types.NamespacedName{Name: p.Name}, &vdn); err != nil {
-		return SourceNetwork{}, nil, "", fmt.Errorf("reading source VDN %s: %w", p.Name, err)
+		return resolvedNetwork{}, fmt.Errorf("reading source VDN %s: %w", p.Name, err)
 	}
 	if vdn.UID == "" || !vdn.DeletionTimestamp.IsZero() {
-		return SourceNetwork{}, nil, "SourceVDNUnresolved", nil
+		c[ref] = resolvedNetwork{reason: "SourceVDNUnresolved"}
+		return c[ref], nil
 	}
-	return SourceNetwork{Network: ref, NetworkUID: network.UID, VDN: vdn.Name, VDNUID: vdn.UID}, &vdn, "", nil
+	c[ref] = resolvedNetwork{source: SourceNetwork{Network: ref, NetworkUID: network.UID, VDN: vdn.Name, VDNUID: vdn.UID},
+		ipv4Mode: netop.NetworkInterfaceIPAssignmentMode(vdn.Spec.IPAssignmentMode)}
+	return c[ref], nil
 }

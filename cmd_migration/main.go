@@ -21,7 +21,7 @@ import (
 	webhookadmission "sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
-	vmapi "github.com/vmware-tanzu/vm-operator/api/v1alpha1"
+	vmapi "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
