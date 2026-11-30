@@ -1,0 +1,72 @@
+/* Copyright © 2026 Broadcom, Inc. All Rights Reserved.
+   SPDX-License-Identifier: Apache-2.0 */
+
+package transfer
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	netapi "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
+	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
+	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+func TestAggregateCutoversForTwoDVPGs(t *testing.T) {
+	subnet := "/orgs/default/projects/project/vpcs/vpc/subnets/subnet"
+	a, b := subnet+"/port-settings/a", subnet+"/port-settings/b"
+	mapping := LinkMapping{SubnetPath: subnet, DVPGMappings: map[string]string{"dvpg-a": a, "dvpg-b": b}}
+	source := &netapi.VSphereDistributedNetwork{ObjectMeta: metav1.ObjectMeta{Name: "vdn", UID: "vdn-uid"}}
+	link := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": vdnSubnetLinkAPIVersion, "kind": vdnSubnetLinkKind,
+		"metadata": map[string]interface{}{"name": "link", "generation": int64(1), "ownerReferences": []interface{}{map[string]interface{}{"apiVersion": vdnSubnetLinkAPIVersion, "kind": "VSphereDistributedNetwork", "name": "vdn", "uid": "vdn-uid"}}},
+		"spec":     map[string]interface{}{"sourceVDN": map[string]interface{}{"name": "vdn"}, "subnetPath": subnet, "dvpgMappings": []interface{}{map[string]interface{}{"dvpgID": "dvpg-a", "portSettingPath": a}, map[string]interface{}{"dvpgID": "dvpg-b", "portSettingPath": b}}},
+		"status":   map[string]interface{}{"conditions": []interface{}{map[string]interface{}{"type": "Ready", "status": "True", "observedGeneration": int64(1)}}},
+	}}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "namespace"}}
+	var expected []Operation
+	var evidence []CutoverEvidence
+	child := &api.NetworkResourceTransition{ObjectMeta: metav1.ObjectMeta{Name: "child", UID: "child-uid", Generation: 1}, Status: api.NetworkResourceTransitionStatus{ObservedGeneration: 1}}
+	for i, data := range []struct{ id, setting, ip string }{{"a", a, "192.0.2.1"}, {"b", b, "192.0.2.2"}} {
+		src := api.NamespacedName{Namespace: "staging", Name: "reservation-" + data.id}
+		dst := api.NamespacedName{Namespace: "tenant", Name: "port-" + data.id}
+		op := Operation{Type: SubnetPortCutover, Source: src, Target: dst, IPs: []string{data.ip}}
+		port := &vpc.SubnetPort{ObjectMeta: metav1.ObjectMeta{Name: dst.Name, Namespace: dst.Namespace, UID: types.UID("port-" + data.id)}, Spec: vpc.SubnetPortSpec{PortSettingName: "network-" + data.id}, Status: vpc.SubnetPortStatus{Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}}, Attachment: vpc.PortAttachment{ID: "vif-" + data.id}, NetworkInterfaceConfig: vpc.NetworkInterfaceConfig{LogicalSwitchUUID: "switch", IPAddresses: []vpc.NetworkInterfaceIPAddress{{IPAddress: data.ip}}}}}
+		expected = append(expected, op)
+		evidence = append(evidence, CutoverEvidence{Operation: op, SourceVDN: source, SourceDVPGID: "dvpg-" + data.id, OriginalNetworkName: "network-" + data.id, Link: link, Mapping: mapping, PortBinding: IdentityBinding{Ref: dst, NamespaceUID: ns.UID, ObjectUID: port.UID}, PortNamespace: ns, Port: port, LogicalSwitchUUID: "switch", RealizedPortSettingPath: data.setting})
+		child.Spec.SubnetPortCutovers = append(child.Spec.SubnetPortCutovers, api.SubnetPortCutoverSpec{SubnetIPReservation: src, SubnetPort: dst})
+		// An omitted status IP is allowed when the target independently proves it.
+		status := api.SubnetPortCutoverStatus{SubnetIPReservation: src, SubnetPort: dst, Phase: api.TransitionPhaseSucceeded}
+		if i == 0 {
+			status.IPAddresses = []string{data.ip}
+		}
+		child.Status.SubnetPortCutovers = append(child.Status.SubnetPortCutovers, status)
+	}
+	children := []Observation{{Child: child}}
+	result := AggregateWithCutoverEvidence(true, expected, children, evidence)
+	require.True(t, result.Ready)
+	child.Status.SubnetPortCutovers[1].Phase = api.TransitionPhaseInProgress
+	result = AggregateWithCutoverEvidence(true, expected, children, evidence)
+	require.False(t, result.Ready)
+	require.NotEmpty(t, result.Pending)
+	child.Status.SubnetPortCutovers[1].Phase = api.TransitionPhaseSucceeded
+	evidence[1].RealizedPortSettingPath = a
+	result = AggregateWithCutoverEvidence(true, expected, children, evidence)
+	require.False(t, result.Ready)
+	require.True(t, result.Failed())
+	require.Contains(t, result.Failures[0], "PortSetting path mismatch")
+	evidence[1].RealizedPortSettingPath = b
+	evidence[1].Port.Status.Attachment.ID = ""
+	result = AggregateWithCutoverEvidence(true, expected, children, evidence)
+	require.False(t, result.Ready)
+	require.NotEmpty(t, result.Pending)
+	evidence[1].Port.Status.Attachment.ID = "vif-b"
+	child.Status.SubnetPortCutovers[1].IPAddresses = []string{"192.0.2.99"}
+	result = AggregateWithCutoverEvidence(true, expected, children, evidence)
+	require.True(t, result.Failed())
+	require.Contains(t, result.Failures[0], "incorrect addresses")
+}

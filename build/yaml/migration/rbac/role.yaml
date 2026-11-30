@@ -41,6 +41,7 @@ rules:
   - namespaces
   verbs:
   - list
+  - watch
 - apiGroups:
   - migration.network.vmware.com
   resources:
@@ -49,6 +50,32 @@ rules:
   - get
   - list
   - patch
+  - watch
+- apiGroups:
+  - migration.network.vmware.com
+  resources:
+  - networkresourcetransitions
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - crd.nsx.vmware.com
+  resources:
+  - subnetipreservations
+  - subnetports
+  - ipaddressallocations
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - netoperator.vmware.com
+  resources:
+  - vdnsubnetlinks
+  verbs:
+  - get
+  - list
   - watch
 - apiGroups:
   - migration.network.vmware.com
