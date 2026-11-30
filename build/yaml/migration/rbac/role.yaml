@@ -14,6 +14,26 @@ rules:
   - create
   - patch
 - apiGroups:
+  - ""
+  resources:
+  - namespaces
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
+  - services
+  verbs:
+  - list
+- apiGroups:
+  - crd.nsx.vmware.com
+  resources:
+  - ipaddressallocations
+  - subnetipreservations
+  - subnets
+  verbs:
+  - get
+- apiGroups:
   - migration.network.vmware.com
   resources:
   - controlplanenetworktransitions
@@ -31,6 +51,14 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - netoperator.vmware.com
+  resources:
+  - ipaddressallocations
+  - networkinterfaces
+  - vdnsubnetlinks
+  verbs:
+  - list
 - apiGroups:
   - netoperator.vmware.com
   resources:

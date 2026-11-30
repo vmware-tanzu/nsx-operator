@@ -1,0 +1,70 @@
+// Copyright © 2026 Broadcom, Inc. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package reservation
+
+import (
+	"context"
+
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+// StagedReservation identifies a reservation already correlated to its source
+// through Net Operator ownership metadata.
+type StagedReservation struct {
+	Resource types.NamespacedName
+	UID      types.UID
+}
+
+type StagedVIP struct {
+	StagedReservation
+	IPBlock string
+}
+
+// StagingReferences supplies the observed reservations for source interfaces,
+// legacy standalone allocations and exact Service VIPs. VIP entries use the
+// frontend IPBlock from the verified shared LB configuration.
+type StagingReferences struct {
+	Workloads map[types.UID]StagedReservation
+	VIPs      map[SourceVIP]StagedVIP
+}
+
+// CheckNamespaces re-reads the source inventory and verifies that it is covered
+// by Net Operator staging. Call with a direct API reader under cutover protection
+// immediately before switching the provider. Retry with fresh staging references
+// as addresses or ownership change.
+func CheckNamespaces(ctx context.Context, reader client.Reader, namespaces []string, staging StagingReferences) ([]Blocker, error) {
+	source, err := DiscoverNamespaces(ctx, reader, namespaces)
+	if err != nil {
+		return nil, err
+	}
+	blockers := source.Issues
+	var inventory Inventory
+	addWorkload := func(ref types.NamespacedName, uid types.UID, network SourceNetwork, ips []string) {
+		staged, found := staging.Workloads[uid]
+		if !found {
+			blockers = append(blockers, Blocker{ref, "ReservationMissing"})
+			return
+		}
+		inventory.Workloads = append(inventory.Workloads, Workload{Reservation: staged.Resource, UID: staged.UID, Source: network, IPs: ips})
+	}
+	for _, iface := range source.Interfaces {
+		addWorkload(iface.Interface, iface.UID, iface.SourceNetwork, iface.IPs)
+	}
+	for _, allocation := range source.Allocations {
+		addWorkload(allocation.Allocation, allocation.UID, allocation.SourceNetwork, []string{allocation.IP})
+	}
+	for _, vip := range source.VIPs {
+		staged, found := staging.VIPs[vip]
+		if !found {
+			blockers = append(blockers, Blocker{vip.Service, "VIPAllocationMissing"})
+			continue
+		}
+		inventory.VIPs = append(inventory.VIPs, VIP{Allocation: staged.Resource, UID: staged.UID, IPBlock: staged.IPBlock, IP: vip.IP})
+	}
+	if len(blockers) != 0 {
+		return blockers, nil
+	}
+	return Check(ctx, reader, inventory)
+}
