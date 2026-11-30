@@ -111,7 +111,15 @@ func buildLoadBalancerServiceDNSBatch(svc *v1.Service, w dns.DNSRecordProvider) 
 	return dns.NewOwnerScopedAggregatedRouteDNS(owner, rows), err
 }
 
-func buildServiceDNSReadyCondition(err error) metav1.Condition {
+// serviceDNSHostnameAnnotation returns the raw value used to build the DNS batch.
+func serviceDNSHostnameAnnotation(svc *v1.Service) string {
+	if value, ok := svc.Annotations[extannotations.HostnameKey]; ok {
+		return value
+	}
+	return svc.Annotations[extannotations.LegacyHostnameKey]
+}
+
+func buildServiceDNSReadyCondition(hostnames string, err error) metav1.Condition {
 	cond := metav1.Condition{
 		Type:               serviceDNSReadyConditionType,
 		LastTransitionTime: metav1.Now(),
@@ -123,21 +131,28 @@ func buildServiceDNSReadyCondition(err error) metav1.Condition {
 	} else {
 		cond.Status = metav1.ConditionTrue
 		cond.Reason = reasonServiceDNSRecordConfigured
+		cond.Message = hostnames
 	}
 	return cond
 }
 
 // updateServiceDNSReadyCondition sets Service status condition type Ready from DNS reconcile outcome (True when err is nil).
-func (r *ServiceLbReconciler) updateServiceDNSReadyCondition(ctx context.Context, ownerKey types.NamespacedName, err error) error {
-	cond := buildServiceDNSReadyCondition(err)
+func (r *ServiceLbReconciler) updateServiceDNSReadyCondition(ctx context.Context, reconciled *v1.Service, err error) error {
+	ownerKey := client.ObjectKeyFromObject(reconciled)
+	hostnames := serviceDNSHostnameAnnotation(reconciled)
+	cond := buildServiceDNSReadyCondition(hostnames, err)
+	cond.ObservedGeneration = reconciled.Generation
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		svc := &v1.Service{}
 		if getErr := r.Client.Get(ctx, ownerKey, svc); getErr != nil {
 			return client.IgnoreNotFound(getErr)
 		}
-		c := cond
-		c.ObservedGeneration = svc.GetGeneration()
-		if !meta.SetStatusCondition(&svc.Status.Conditions, c) {
+		// Skip an obsolete result if the Service changed while we were applying DNS.
+		if svc.UID != reconciled.UID || svc.Generation != reconciled.Generation ||
+			serviceDNSHostnameAnnotation(svc) != hostnames {
+			return nil
+		}
+		if !meta.SetStatusCondition(&svc.Status.Conditions, cond) {
 			return nil
 		}
 		return r.Client.Status().Update(ctx, svc)
@@ -167,7 +182,7 @@ func (r *ServiceLbReconciler) reconcileLoadBalancerServiceDNS(ctx context.Contex
 		var zoneValErr *dns.DNSZoneValidationError
 		if errors.As(err, &zoneValErr) {
 			log.Error(err, "Failed to validate DNS records for Service with the allowed DNS zones", "Service", svcNN)
-			if uerr := r.updateServiceDNSReadyCondition(ctx, svcNN, err); uerr != nil {
+			if uerr := r.updateServiceDNSReadyCondition(ctx, svc, err); uerr != nil {
 				log.Error(uerr, "Failed to update DNS conditions", "Service", svcNN)
 				return uerr
 			}
@@ -188,7 +203,7 @@ func (r *ServiceLbReconciler) reconcileLoadBalancerServiceDNS(ctx context.Contex
 			return nil
 		}
 		log.Error(err, "Failed to build DNS endpoints for Service", "Service", svcNN)
-		if uerr := r.updateServiceDNSReadyCondition(ctx, svcNN, err); uerr != nil {
+		if uerr := r.updateServiceDNSReadyCondition(ctx, svc, err); uerr != nil {
 			log.Error(uerr, "Failed to update DNS conditions", "Service", svcNN)
 			return uerr
 		}
@@ -203,7 +218,7 @@ func (r *ServiceLbReconciler) reconcileLoadBalancerServiceDNS(ctx context.Contex
 	if uErr != nil {
 		log.Error(uErr, "Failed to reconcile DNS records", "Service", svcNN)
 	}
-	if condErr := r.updateServiceDNSReadyCondition(ctx, svcNN, uErr); condErr != nil {
+	if condErr := r.updateServiceDNSReadyCondition(ctx, svc, uErr); condErr != nil {
 		log.Error(condErr, "Failed to update DNS ready condition", "Service", svcNN)
 		if uErr != nil {
 			return fmt.Errorf("updating condition: %v, reconciling DNS: %w", condErr, uErr)
