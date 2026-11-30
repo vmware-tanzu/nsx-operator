@@ -396,7 +396,8 @@ func (s *VPCService) getAVISubnetCIDR(ctx context.Context, info common.VPCResour
 	backoff := wait.Backoff{Steps: 1}
 	if restoreMode {
 		// Restore runs synchronously. Wait for status without re-reading the subnet.
-		backoff = wait.Backoff{Duration: 250 * time.Millisecond, Factor: 2, Steps: 5}
+		// Five queries allow 15 seconds of backoff between successful empty reads.
+		backoff = wait.Backoff{Duration: time.Second, Factor: 2, Steps: 5}
 	}
 	var cidr string
 	err := wait.ExponentialBackoffWithContext(ctx, backoff, func(context.Context) (bool, error) {
