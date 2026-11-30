@@ -7,9 +7,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
-	"strings"
 
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -99,18 +99,11 @@ func newLink(mapping Mapping) (*unstructured.Unstructured, error) {
 	if len(mapping.PortSettings) == 0 || len(mapping.PortSettings) > 64 {
 		return nil, fmt.Errorf("VDN %s requires 1 to 64 DVPG mappings", mapping.SourceName)
 	}
-	ids := make([]string, 0, len(mapping.PortSettings))
-	for id := range mapping.PortSettings {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-	mappings := make([]any, 0, len(ids))
-	paths := make(map[string]string, len(ids))
-	prefix := mapping.SubnetPath + "/port-settings/"
-	for _, id := range ids {
+	mappings := make([]any, 0, len(mapping.PortSettings))
+	paths := make(map[string]string, len(mapping.PortSettings))
+	for _, id := range slices.Sorted(maps.Keys(mapping.PortSettings)) {
 		path := mapping.PortSettings[id]
-		settingID, child := strings.CutPrefix(path, prefix)
-		if !dvpgIDPattern.MatchString(id) || !child || !portSettingID.MatchString(settingID) || settingID == "default" || len(path) > 1024 {
+		if !dvpgIDPattern.MatchString(id) || !isPortSettingChild(path, mapping.SubnetPath) {
 			return nil, fmt.Errorf("invalid DVPG mapping %q to %q for VDN %s", id, path, mapping.SourceName)
 		}
 		if previous, ok := paths[path]; ok {
@@ -135,15 +128,33 @@ func newLink(mapping Mapping) (*unstructured.Unstructured, error) {
 }
 
 func (p Publisher) checkSource(ctx context.Context, mapping Mapping) error {
-	var source netop.VSphereDistributedNetwork
+	// The pinned API predates the multi-DVPG spec.portGroupIDs field.
+	var source unstructured.Unstructured
+	source.SetGroupVersionKind(netop.SchemeGroupVersion.WithKind(sourceKind))
 	if err := p.Reader.Get(ctx, client.ObjectKey{Name: mapping.SourceName}, &source); err != nil {
 		return fmt.Errorf("reading source VDN %s: %w", mapping.SourceName, err)
 	}
-	if source.UID != mapping.SourceUID || !source.DeletionTimestamp.IsZero() {
+	if source.GetUID() != mapping.SourceUID || !source.GetDeletionTimestamp().IsZero() {
 		return fmt.Errorf("source VDN %s was replaced or is being deleted", mapping.SourceName)
 	}
-	if _, ok := mapping.PortSettings[source.Spec.PortGroupID]; !ok {
-		return fmt.Errorf("mapping for VDN %s omits its current DVPG %q", mapping.SourceName, source.Spec.PortGroupID)
+	ids, _, err := unstructured.NestedStringSlice(source.Object, "spec", "portGroupIDs")
+	if err != nil {
+		return fmt.Errorf("reading DVPGs for VDN %s: %w", mapping.SourceName, err)
+	}
+	if len(ids) == 0 {
+		id, _, err := unstructured.NestedString(source.Object, "spec", "portGroupID")
+		if err != nil || id == "" {
+			return fmt.Errorf("source VDN %s has no valid DVPG identity", mapping.SourceName)
+		}
+		ids = []string{id}
+	}
+	if len(ids) != len(mapping.PortSettings) {
+		return fmt.Errorf("VDN %s requires mappings for all %d backing DVPGs", mapping.SourceName, len(ids))
+	}
+	for _, id := range ids {
+		if _, ok := mapping.PortSettings[id]; !ok {
+			return fmt.Errorf("mapping for VDN %s omits its current DVPG %q", mapping.SourceName, id)
+		}
 	}
 	return nil
 }
@@ -158,50 +169,46 @@ func (p Publisher) findLink(ctx context.Context, desired *unstructured.Unstructu
 	var current *unstructured.Unstructured
 	for i := range links.Items {
 		link := &links.Items[i]
-		if !slices.ContainsFunc(link.GetOwnerReferences(), func(ref metav1.OwnerReference) bool {
-			return ref.APIVersion == owner.APIVersion && ref.Kind == owner.Kind && ref.Name == owner.Name && ref.UID == owner.UID
-		}) {
-			if link.GetName() == desired.GetName() {
-				return nil, fmt.Errorf("VDNSubnetLink %s has unexpected ownership", link.GetName())
-			}
+		owned := hasOwner(link, owner)
+		if !owned && link.GetName() != desired.GetName() {
 			continue
 		}
-		if current != nil || !link.GetDeletionTimestamp().IsZero() || !matchesMapping(link, mapping) {
+		if !owned || current != nil || !matchesMapping(link, mapping) {
 			return nil, fmt.Errorf("VDNSubnetLink %s conflicts with the mapping for VDN %s", link.GetName(), mapping.SourceName)
 		}
 		current = link
 	}
-	if current == nil {
-		// A name collision can be outside the source-name selector.
-		var other unstructured.Unstructured
-		other.SetGroupVersionKind(desired.GroupVersionKind())
-		if err := p.Reader.Get(ctx, client.ObjectKeyFromObject(desired), &other); err == nil {
-			if ownsMapping(&other, owner, mapping) {
-				return &other, nil
-			}
-			return nil, fmt.Errorf("VDNSubnetLink %s conflicts with the mapping for VDN %s", other.GetName(), mapping.SourceName)
-		} else if !apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("reading VDNSubnetLink %s: %w", desired.GetName(), err)
-		}
+	if current != nil {
+		return current, nil
 	}
-	return current, nil
+	// A name collision can be outside the source-name selector.
+	var other unstructured.Unstructured
+	other.SetGroupVersionKind(desired.GroupVersionKind())
+	if err := p.Reader.Get(ctx, client.ObjectKeyFromObject(desired), &other); apierrors.IsNotFound(err) {
+		return nil, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("reading VDNSubnetLink %s: %w", desired.GetName(), err)
+	}
+	if !hasOwner(&other, owner) || !matchesMapping(&other, mapping) {
+		return nil, fmt.Errorf("VDNSubnetLink %s conflicts with the mapping for VDN %s", other.GetName(), mapping.SourceName)
+	}
+	return &other, nil
 }
 
-func ownsMapping(link *unstructured.Unstructured, owner metav1.OwnerReference, mapping Mapping) bool {
-	sourceName, _, _ := unstructured.NestedString(link.Object, "spec", "sourceVDN", "name")
-	return link.GetDeletionTimestamp().IsZero() && sourceName == mapping.SourceName &&
-		slices.ContainsFunc(link.GetOwnerReferences(), func(ref metav1.OwnerReference) bool {
-			return ref.APIVersion == owner.APIVersion && ref.Kind == owner.Kind && ref.Name == owner.Name && ref.UID == owner.UID
-		}) && matchesMapping(link, mapping)
+func hasOwner(link *unstructured.Unstructured, owner metav1.OwnerReference) bool {
+	return slices.ContainsFunc(link.GetOwnerReferences(), func(ref metav1.OwnerReference) bool {
+		return ref.APIVersion == owner.APIVersion && ref.Kind == owner.Kind && ref.Name == owner.Name && ref.UID == owner.UID
+	})
 }
 
 func matchesMapping(link *unstructured.Unstructured, mapping Mapping) bool {
+	sourceName, _, _ := unstructured.NestedString(link.Object, "spec", "sourceVDN", "name")
 	path, _, _ := unstructured.NestedString(link.Object, "spec", "subnetPath")
 	entries, _, _ := unstructured.NestedSlice(link.Object, "spec", "dvpgMappings")
-	if path != mapping.SubnetPath || len(entries) != len(mapping.PortSettings) {
+	if !link.GetDeletionTimestamp().IsZero() || sourceName != mapping.SourceName || path != mapping.SubnetPath || len(entries) != len(mapping.PortSettings) {
 		return false
 	}
-	seen := make(map[string]bool, len(entries))
+	actual := make(map[string]string, len(entries))
 	for _, value := range entries {
 		entry, ok := value.(map[string]any)
 		if !ok {
@@ -209,10 +216,7 @@ func matchesMapping(link *unstructured.Unstructured, mapping Mapping) bool {
 		}
 		id, _, _ := unstructured.NestedString(entry, "dvpgID")
 		setting, _, _ := unstructured.NestedString(entry, "portSettingPath")
-		if setting == "" || setting != mapping.PortSettings[id] || seen[id] {
-			return false
-		}
-		seen[id] = true
+		actual[id] = setting
 	}
-	return true
+	return maps.Equal(actual, mapping.PortSettings)
 }

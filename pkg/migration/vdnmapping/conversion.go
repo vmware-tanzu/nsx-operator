@@ -108,20 +108,15 @@ func (c *Converter) Reconcile(ctx context.Context, conversion DVPGConversion) (C
 		request.ConversionPayload = nil
 		return result, c.Workflows.Put(ctx, request)
 	}
-	if workflow.WorkflowState == nil {
-		return result, nil
+	phase := ptr.Deref(workflow.DesiredState, "")
+	if phase != nsxworkflow.DesiredStatePlan && phase != nsxworkflow.DesiredStateConversion {
+		return result, fmt.Errorf("NSX workflow %s is in an unexpected phase", id)
 	}
-	switch strings.ToUpper(ptr.Deref(workflow.WorkflowState.Status, "")) {
-	case "FAILED", "ERROR":
-		return result, fmt.Errorf("NSX workflow %s failed", id)
-	case "", "PENDING", "IN_PROGRESS", "RUNNING":
-		return result, nil
-	case "SUCCESS":
-	default:
-		return result, fmt.Errorf("NSX workflow %s returned an unsupported execution state", id)
+	complete, err := nsxworkflow.PhaseComplete(workflow, phase)
+	if err != nil || !complete {
+		return result, err
 	}
-	switch ptr.Deref(workflow.DesiredState, "") {
-	case nsxworkflow.DesiredStatePlan:
+	if phase == nsxworkflow.DesiredStatePlan {
 		if workflow.Revision == nil || workflow.ConversionPayload == nil {
 			return result, fmt.Errorf("NSX workflow %s completed PLAN without a revision and conversion payload", id)
 		}
@@ -129,15 +124,12 @@ func (c *Converter) Reconcile(ctx context.Context, conversion DVPGConversion) (C
 		request.Revision = workflow.Revision
 		request.ConversionPayload = workflow.ConversionPayload
 		return result, c.Workflows.Put(ctx, request)
-	case nsxworkflow.DesiredStateConversion:
-		path, err := convertedSettingPath(workflow, conversion.SubnetPath)
-		if err != nil || path == "" {
-			return result, err
-		}
-		return c.confirmSetting(ctx, conversion, tag, result, path, true)
-	default:
-		return result, fmt.Errorf("NSX workflow %s is in an unexpected phase", id)
 	}
+	path, err := convertedSettingPath(workflow.WorkflowState.MigrationStatus.NsxObject, conversion.SubnetPath)
+	if err != nil {
+		return result, err
+	}
+	return c.confirmSetting(ctx, conversion, tag, result, path, true)
 }
 
 func (conversion DVPGConversion) validate() error {
@@ -191,19 +183,9 @@ func matchesRequested(want, got *string) bool {
 	return want == nil || *want == ptr.Deref(got, "")
 }
 
-func convertedSettingPath(workflow model.DvpgToSubnetWorkflow, subnet string) (string, error) {
-	if workflow.WorkflowState.MigrationStatus == nil || len(workflow.WorkflowState.MigrationStatus.NsxObject) == 0 {
-		return "", nil
-	}
+func convertedSettingPath(objects []model.DvpgToSubnetNsxObjectMigrationStatus, subnet string) (string, error) {
 	var path string
-	for _, object := range workflow.WorkflowState.MigrationStatus.NsxObject {
-		switch strings.ToUpper(ptr.Deref(object.State, "")) {
-		case "COMPLETED":
-		case "PENDING", "IN_PROGRESS", "RUNNING":
-			return "", nil
-		default:
-			return "", fmt.Errorf("workflow did not realize NSX resource %q", ptr.Deref(object.PolicyPath, ""))
-		}
+	for _, object := range objects {
 		if ptr.Deref(object.ResourceType, "") != "PortConfig" {
 			continue
 		}

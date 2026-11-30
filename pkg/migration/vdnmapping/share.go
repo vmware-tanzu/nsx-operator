@@ -9,6 +9,8 @@ import (
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -18,52 +20,68 @@ import (
 
 const StagingNamespace = "vmware-system-net-staging"
 
-// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list
-// +kubebuilder:rbac:groups=crd.nsx.vmware.com,resources=vpcnetworkconfigurations,verbs=get;patch
+// The SupervisorNamespace API caps vpcNetworkConfig.sharedSubnets at 32.
+const maxStagingShares = 32
 
+var (
+	supervisorNamespaceGVK = schema.GroupVersionKind{Group: "iaas.vmware.com", Version: "v1alpha1", Kind: "SupervisorNamespace"}
+	stagingVPCConfig       = []string{"spec", "networking", "vpcNetworkConfig"}
+)
+
+// +kubebuilder:rbac:groups=iaas.vmware.com,resources=supervisornamespaces,resourceNames=vmware-system-net-staging,verbs=get;patch
+
+// ensureShare writes the desired share to the staging SupervisorNamespace.
+// Namespace Operator and Net Operator propagate it to VPCNetworkConfiguration.
 func (p Publisher) ensureShare(ctx context.Context, path string) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var ns corev1.Namespace
-		if err := p.Reader.Get(ctx, client.ObjectKey{Name: StagingNamespace}, &ns); err != nil {
-			return fmt.Errorf("reading staging Namespace: %w", err)
+		ns, cfg, err := p.stagingShare(ctx, path)
+		if err != nil || cfg == nil {
+			return err
 		}
-		name := ns.Annotations[nsx.AnnotationVPCNetworkConfig]
-		if name == "" || !ns.DeletionTimestamp.IsZero() {
-			return fmt.Errorf("staging Namespace requires a live, explicitly configured VPCNetworkConfiguration")
+		before := ns.DeepCopy()
+		if err := unstructured.SetNestedMap(ns.Object, cfg, stagingVPCConfig...); err != nil {
+			return fmt.Errorf("updating staging SupervisorNamespace sharedSubnets: %w", err)
 		}
-		var cfg vpc.VPCNetworkConfiguration
-		if err := p.Reader.Get(ctx, client.ObjectKey{Name: name}, &cfg); err != nil {
-			return fmt.Errorf("reading staging VPCNetworkConfiguration %s: %w", name, err)
-		}
-		if nsx.IsDefaultNetworkConfigCR(&cfg) || !cfg.DeletionTimestamp.IsZero() {
-			return fmt.Errorf("staging VPCNetworkConfiguration %s is default or being deleted", name)
-		}
-		// NSX Operator reconciles a share into every namespace that references
-		// this config. A non-default config can still be shared by tenants.
-		var namespaces corev1.NamespaceList
-		if err := p.Reader.List(ctx, &namespaces); err != nil {
-			return fmt.Errorf("checking consumers of staging VPCNetworkConfiguration %s: %w", name, err)
-		}
-		boundToStaging := false
-		for _, candidate := range namespaces.Items {
-			if candidate.Annotations[nsx.AnnotationVPCNetworkConfig] != name {
-				continue
-			}
-			if candidate.Name != StagingNamespace {
-				return fmt.Errorf("staging VPCNetworkConfiguration %s is also used by namespace %s", name, candidate.Name)
-			}
-			boundToStaging = candidate.UID == ns.UID && candidate.DeletionTimestamp.IsZero()
-		}
-		if !boundToStaging {
-			return fmt.Errorf("staging namespace binding changed while checking VPCNetworkConfiguration %s", name)
-		}
-		if slices.ContainsFunc(cfg.Spec.Subnets, func(subnet vpc.SharedSubnet) bool { return subnet.Path == path }) {
-			return nil
-		}
-		before := cfg.DeepCopy()
-		cfg.Spec.Subnets = append(cfg.Spec.Subnets, vpc.SharedSubnet{Path: path})
-		return p.Writer.Patch(ctx, &cfg, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+		return p.Writer.Patch(ctx, ns, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 	})
+}
+
+// stagingShare checks whether staging can accept a share before NSX conversion.
+// A nil configuration means the path is already present.
+func (p Publisher) stagingShare(ctx context.Context, path string) (*unstructured.Unstructured, map[string]any, error) {
+	ns := &unstructured.Unstructured{}
+	ns.SetGroupVersionKind(supervisorNamespaceGVK)
+	if err := p.Reader.Get(ctx, client.ObjectKey{Name: StagingNamespace}, ns); err != nil {
+		return nil, nil, fmt.Errorf("reading staging SupervisorNamespace: %w", err)
+	}
+	if !ns.GetDeletionTimestamp().IsZero() {
+		return nil, nil, fmt.Errorf("staging SupervisorNamespace %s is being deleted", ns.GetName())
+	}
+	cfg, found, err := unstructured.NestedMap(ns.Object, stagingVPCConfig...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("reading staging SupervisorNamespace VPC configuration: %w", err)
+	}
+	if !found || cfg == nil {
+		return nil, nil, fmt.Errorf("staging SupervisorNamespace %s requires an existing spec.networking.vpcNetworkConfig", ns.GetName())
+	}
+	shares, _, err := unstructured.NestedSlice(cfg, "sharedSubnets")
+	if err != nil {
+		return nil, nil, fmt.Errorf("reading staging SupervisorNamespace sharedSubnets: %w", err)
+	}
+	for _, share := range shares {
+		entry, ok := share.(map[string]any)
+		if !ok {
+			return nil, nil, fmt.Errorf("staging SupervisorNamespace has an invalid sharedSubnet entry")
+		}
+		if entry["path"] == path {
+			return ns, nil, nil
+		}
+	}
+	if len(shares) >= maxStagingShares {
+		return nil, nil, fmt.Errorf("staging SupervisorNamespace is at the sharedSubnets limit of %d", maxStagingShares)
+	}
+	cfg["sharedSubnets"] = append(shares, map[string]any{"path": path})
+	return ns, cfg, nil
 }
 
 func (p Publisher) stagingSubnetReady(ctx context.Context, path string) (bool, error) {

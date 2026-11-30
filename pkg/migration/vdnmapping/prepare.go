@@ -50,6 +50,9 @@ func (p Preparer) Reconcile(ctx context.Context, plan VDNPlan) (Preparation, err
 	if err := p.Publisher.checkSource(ctx, mapping); err != nil {
 		return Preparation{}, err
 	}
+	if _, _, err := p.Publisher.stagingShare(ctx, mapping.SubnetPath); err != nil {
+		return Preparation{}, err
+	}
 	result := Preparation{}
 	for _, conversion := range plan.DVPGs {
 		converted, err := p.Converter.Reconcile(ctx, conversion)

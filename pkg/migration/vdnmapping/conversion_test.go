@@ -6,10 +6,10 @@ package vdnmapping
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	vapierrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	corev1 "k8s.io/api/core/v1"
@@ -131,8 +131,7 @@ func TestConverterRejectsTaggedSettingOnAnotherSubnet(t *testing.T) {
 func TestPreparerWaitsForCurrentLinkReadiness(t *testing.T) {
 	ctx := context.Background()
 	dvpg := conversionRequest()
-	source := &netop.VSphereDistributedNetwork{ObjectMeta: metav1.ObjectMeta{Name: "source", UID: "source-uid"}}
-	source.Spec.PortGroupID = dvpg.DVPGID
+	source := testSourceVDN(t, "source", "source-uid", dvpg.DVPGID)
 	subnet := &vpc.Subnet{
 		ObjectMeta: metav1.ObjectMeta{Name: "staging-alias", Namespace: StagingNamespace,
 			Annotations: map[string]string{nsx.AnnotationAssociatedResource: "workload:target:vlan-120"}},
@@ -141,12 +140,12 @@ func TestPreparerWaitsForCurrentLinkReadiness(t *testing.T) {
 	publisher, kube, _ := testPublisher(t, source, subnet)
 	settings := &conversionSettings{tagged: true, path: targetPath + "/port-settings/dvpg-1"}
 	preparer := Preparer{Publisher: publisher, Converter: &Converter{Workflows: &conversionWorkflows{}, PortSettings: settings}}
-	plan := VDNPlan{SourceName: source.Name, SourceUID: source.UID, DVPGs: []DVPGConversion{dvpg}}
+	plan := VDNPlan{SourceName: source.GetName(), SourceUID: source.GetUID(), DVPGs: []DVPGConversion{dvpg}}
 	pending, err := preparer.Reconcile(ctx, plan)
 	require.NoError(t, err)
 	require.False(t, pending.Ready)
 
-	link, err := newLink(Mapping{SourceName: source.Name, SourceUID: source.UID, SubnetPath: targetPath,
+	link, err := newLink(Mapping{SourceName: source.GetName(), SourceUID: source.GetUID(), SubnetPath: targetPath,
 		PortSettings: map[string]string{dvpg.DVPGID: settings.path}})
 	require.NoError(t, err)
 	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(link), link))
@@ -163,4 +162,29 @@ func TestPreparerWaitsForCurrentLinkReadiness(t *testing.T) {
 	ready, err := preparer.Reconcile(ctx, plan)
 	require.NoError(t, err)
 	require.True(t, ready.Ready)
+}
+
+func TestPreparerChecksStagingCapacityBeforeConversion(t *testing.T) {
+	ctx := context.Background()
+	dvpg := conversionRequest()
+	source := testSourceVDN(t, "source", "source-uid", dvpg.DVPGID)
+	publisher, kube, staging := testPublisher(t, source)
+	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(staging), staging))
+	shares := make([]any, maxStagingShares)
+	for i := range shares {
+		shares[i] = map[string]any{"path": fmt.Sprintf("%s-%d", targetPath, i)}
+	}
+	require.NoError(t, unstructured.SetNestedSlice(staging.Object, shares, "spec", "networking", "vpcNetworkConfig", "sharedSubnets"))
+	require.NoError(t, kube.Update(ctx, staging))
+
+	workflows := &conversionWorkflows{}
+	preparer := Preparer{Publisher: publisher, Converter: &Converter{Workflows: workflows, PortSettings: &conversionSettings{}}}
+	plan := VDNPlan{SourceName: source.GetName(), SourceUID: source.GetUID(), DVPGs: []DVPGConversion{dvpg}}
+	_, err := preparer.Reconcile(ctx, plan)
+	require.ErrorContains(t, err, "sharedSubnets limit")
+	require.Empty(t, workflows.puts)
+
+	require.NoError(t, publisher.ensureShare(ctx, targetPath+"-0"), "existing shares can be reused at capacity")
+	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(staging), staging))
+	require.Equal(t, shares, subnetShares(t, staging))
 }

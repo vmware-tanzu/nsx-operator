@@ -705,6 +705,9 @@ patch, not a standalone Deployment. The packaging owner must:
    Once `vmware-system-net-staging` exists, install `build/yaml/migration/rbac-staging`
    before running the staging share and reservation steps. Its RoleBinding uses
    the same ServiceAccount and scopes the staging inventory reads to that namespace.
+   Create its `SupervisorNamespace` with VPC networking configured. WBS 1.4.4
+   appends converted Subnet paths to `spec.networking.vpcNetworkConfig.sharedSubnets`
+   and publishes the `VDNSubnetLink` after NSX Operator reflects the ready Subnet.
 2. Merge the container patch into the actual NCP Pod template and replace its
    image placeholder with the pinned image containing the migration binary.
 3. Mount the existing NSX operator config at `/etc/nsx-operator/nsxop.ini`, along

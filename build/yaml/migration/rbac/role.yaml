@@ -14,16 +14,11 @@ rules:
   - create
   - patch
 - apiGroups:
-  - ""
+  - iaas.vmware.com
+  resourceNames:
+  - vmware-system-net-staging
   resources:
-  - namespaces
-  verbs:
-  - get
-  - list
-- apiGroups:
-  - crd.nsx.vmware.com
-  resources:
-  - vpcnetworkconfigurations
+  - supervisornamespaces
   verbs:
   - get
   - patch
