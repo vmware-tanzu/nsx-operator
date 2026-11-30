@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
+	vmapi "github.com/vmware-tanzu/vm-operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -25,6 +26,7 @@ func TestDiscoverNamespaceInventory(t *testing.T) {
 	if err := netop.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
+	require.NoError(t, vmapi.AddToScheme(scheme))
 	objects := []client.Object{
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}},
 		&netop.Network{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "original-network", UID: "network"}, Spec: netop.NetworkSpec{Type: netop.NetworkTypeVDS, ProviderRef: netop.NetworkProviderReference{APIGroup: netop.GroupName, Kind: "VSphereDistributedNetwork", Name: "vdn"}}},
@@ -116,6 +118,7 @@ func TestDiscoverLegacyAllocation(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, netop.AddToScheme(scheme))
+	require.NoError(t, vmapi.AddToScheme(scheme))
 	ref := types.NamespacedName{Namespace: "tenant", Name: "standalone"}
 	networkRef := types.NamespacedName{Namespace: ref.Namespace, Name: "original-network"}
 	group := netop.GroupName

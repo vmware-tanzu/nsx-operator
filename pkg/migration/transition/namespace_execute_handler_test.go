@@ -1,0 +1,77 @@
+// Copyright © 2026 Broadcom, Inc. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package transition
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
+	vmapi "github.com/vmware-tanzu/vm-operator/api/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
+	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/reservation"
+)
+
+func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, api.AddToScheme, vpc.AddToScheme, netop.AddToScheme, vmapi.AddToScheme} {
+		require.NoError(t, add(scheme))
+	}
+	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", UID: "batch-uid", Generation: 2}}
+	batch.Spec.Action = api.ActionExecute
+	batch.Spec.Namespaces = []string{"tenant", "second-tenant"}
+	status := &api.TransitionStatus{LastAction: api.ActionExecute, ActionGeneration: 2, ActionState: api.ActionStateRunning}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "tenant", UID: "pod-uid"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.10"}}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch, pod,
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "second-tenant"}}).Build()
+	handoffs := 0
+	state := NamespaceCutoverState{Prepared: true, AdmissionProtected: true}
+	handler := NamespaceExecuteHandler{
+		Staging: reservation.StagingObserver{Reader: kube},
+		ReadState: func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error) {
+			return state, nil
+		},
+		Cutover: handlerFunc(func(context.Context, Request) (Result, error) {
+			handoffs++
+			return Result{Outcome: OutcomeInProgress}, nil
+		}),
+	}
+	engine := Engine{Enabled: true, Handlers: map[Key]Handler{{Namespaces, api.ActionExecute}: handler}}
+	req := Request{Stage: Namespaces, Object: batch, Action: api.ActionExecute, Generation: batch.Generation, Status: status}
+	result, err := engine.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, OutcomeInProgress, result.Outcome)
+	require.Equal(t, 0, handoffs)
+	require.Equal(t, "ReservationsPending", meta.FindStatusCondition(status.Conditions, "StagedReservationsReady").Reason)
+
+	require.NoError(t, kube.Delete(ctx, pod))
+	_, err = engine.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, 1, handoffs)
+	require.True(t, meta.IsStatusConditionTrue(status.Conditions, "StagedReservationsReady"))
+
+	state.SwitchingNamespaces = []string{"tenant"}
+	require.NoError(t, kube.Create(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "post-switch", Namespace: "tenant", UID: "new-pod-uid"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.11"}}))
+	_, err = engine.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, 2, handoffs, "resume follows observed switch state")
+
+	require.NoError(t, kube.Create(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "before-switch", Namespace: "second-tenant", UID: "pending-pod-uid"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.12"}}))
+	_, err = engine.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, 2, handoffs, "a started switch never bypasses the gate for another namespace")
+}

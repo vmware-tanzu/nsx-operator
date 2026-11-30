@@ -206,9 +206,11 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 	require.True(t, statusPatches)
 	require.Equal(t, []string{"get"}, corePermissions["namespaces"])
 	require.Equal(t, []string{"list"}, corePermissions["services"])
+	require.Equal(t, []string{"list"}, corePermissions["pods"])
 	require.Equal(t, map[string][]string{
-		"ipaddressallocations": {"get"},
-		"subnetipreservations": {"get"},
-		"subnets":              {"get"},
+		"ipaddressallocations":     {"get"},
+		"subnetipreservations":     {"get"},
+		"subnets":                  {"get"},
+		"vpcnetworkconfigurations": {"get"},
 	}, stagingPermissions)
 }

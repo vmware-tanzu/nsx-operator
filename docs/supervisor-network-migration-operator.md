@@ -702,6 +702,9 @@ patch, not a standalone Deployment. The packaging owner must:
    new container. The TB1 NCP Deployment uses `ncp-svc-account`; the migration
    container shares that Pod identity. Match both bindings to the ServiceAccount
    configured on the downstream NCP Deployment.
+   Once `vmware-system-net-staging` exists, install `build/yaml/migration/rbac-staging`
+   before running the staging share and reservation steps. Its RoleBinding uses
+   the same ServiceAccount and scopes the staging inventory reads to that namespace.
 2. Merge the container patch into the actual NCP Pod template and replace its
    image placeholder with the pinned image containing the migration binary.
 3. Mount the existing NSX operator config at `/etc/nsx-operator/nsxop.ini`, along

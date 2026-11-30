@@ -61,8 +61,8 @@ type SourceInventory struct {
 // DiscoverNamespaces reads live Net Operator interfaces, legacy allocations and
 // Service VIPs across the requested namespace batch. Use a direct API reader and
 // retain workload admission protection through discovery, verification and cutover.
-// This inventory covers observed IPv4 addresses on managed interfaces. Execute
-// must verify that those interfaces cover all in-scope workloads.
+// This inventory covers tenant Pods and VMs. Infrastructure Execute must also
+// verify CPVM interface coverage against the WCP inventory.
 func DiscoverNamespaces(ctx context.Context, reader client.Reader, namespaces []string) (SourceInventory, error) {
 	var result SourceInventory
 	if reader == nil || len(namespaces) == 0 {
@@ -89,6 +89,9 @@ func DiscoverNamespaces(ctx context.Context, reader client.Reader, namespaces []
 		var interfaces netop.NetworkInterfaceList
 		if err := reader.List(ctx, &interfaces, client.InNamespace(ns)); err != nil {
 			return SourceInventory{}, fmt.Errorf("listing interfaces in %s: %w", ns, err)
+		}
+		if err := checkWorkloadCoverage(ctx, reader, ns, interfaces.Items, &result); err != nil {
+			return SourceInventory{}, err
 		}
 		for _, ni := range interfaces.Items {
 			ref := types.NamespacedName{Namespace: ns, Name: ni.Name}

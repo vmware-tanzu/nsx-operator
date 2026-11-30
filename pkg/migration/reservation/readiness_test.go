@@ -9,11 +9,14 @@ import (
 
 	"github.com/stretchr/testify/require"
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
+	vmapi "github.com/vmware-tanzu/vm-operator/api/v1alpha1"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -22,12 +25,33 @@ import (
 )
 
 const targetPath = "/orgs/default/projects/project/vpcs/vpc/subnets/target"
+const lbVPCPath = "/orgs/default/projects/project/vpcs/lb"
+
+type fakeVIPAllocations []model.VpcIpAddressAllocation
+
+func (f fakeVIPAllocations) ListVIPAllocations(context.Context, string) ([]model.VpcIpAddressAllocation, error) {
+	return f, nil
+}
+
+func realizedVIP(vip VIP) model.VpcIpAddressAllocation {
+	return model.VpcIpAddressAllocation{
+		Path: ptr.To(vip.Frontend.VPCPath + "/ip-address-allocations/vip"), AllocationIps: ptr.To(vip.IP),
+		IpBlock: ptr.To("/orgs/default/projects/project/infra/ip-blocks/frontend"),
+		UsedFor: []string{model.VpcIpAddressAllocation_USED_FOR_FRONTEND},
+		Tags: []model.Tag{
+			{Scope: ptr.To(nsx.TagScopeIPAddressAllocationCRUID), Tag: ptr.To(string(vip.UID))},
+			{Scope: ptr.To(nsx.TagScopeNamespace), Tag: ptr.To(vip.Allocation.Namespace)},
+			{Scope: ptr.To(nsx.TagScopeIPAddressAllocationCRName), Tag: ptr.To(vip.Allocation.Name)},
+		},
+	}
+}
 
 func reservationClient(t *testing.T, objects ...client.Object) *fake.ClientBuilder {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, netop.AddToScheme(scheme))
+	require.NoError(t, vmapi.AddToScheme(scheme))
 	require.NoError(t, vpc.AddToScheme(scheme))
 	link := &unstructured.Unstructured{}
 	link.SetGroupVersionKind(netop.SchemeGroupVersion.WithKind("VDNSubnetLink"))
@@ -167,10 +191,10 @@ func TestVDNSubnetLinkReadiness(t *testing.T) {
 func TestVIPReservation(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, vpc.AddToScheme(scheme))
-	vip := VIP{Allocation: types.NamespacedName{Namespace: StagingNamespace, Name: "vip"}, UID: "allocation-uid", IPBlock: "frontend", IP: "192.0.2.20"}
+	vip := VIP{Allocation: types.NamespacedName{Namespace: StagingNamespace, Name: "vip"}, UID: "allocation-uid", Frontend: VIPFrontend{VPCPath: lbVPCPath, IPBlock: "project:frontend"}, IP: "192.0.2.20"}
 	obj := &vpc.IPAddressAllocation{
 		ObjectMeta: metav1.ObjectMeta{Namespace: vip.Allocation.Namespace, Name: vip.Allocation.Name, UID: vip.UID},
-		Spec:       vpc.IPAddressAllocationSpec{IPBlockName: vip.IPBlock, UsedFor: vpc.UsedForLBFrontend, AllocationIPs: vip.IP},
+		Spec:       vpc.IPAddressAllocationSpec{IPBlockName: vip.Frontend.IPBlock, UsedFor: vpc.UsedForLBFrontend, AllocationIPs: vip.IP},
 		Status: vpc.IPAddressAllocationStatus{
 			AllocationIPs: "192.0.2.20/32",
 			Conditions:    []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}},
@@ -198,7 +222,7 @@ func TestVIPReservation(t *testing.T) {
 			o := obj.DeepCopy()
 			tc.change(o)
 			reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(o).Build()
-			blockers, err := Check(context.Background(), reader, Inventory{VIPs: []VIP{vip}})
+			blockers, err := Check(context.Background(), reader, Inventory{VIPs: []VIP{vip}, VIPAllocations: fakeVIPAllocations{realizedVIP(vip)}})
 			require.NoError(t, err)
 			if tc.reason == "" {
 				require.Empty(t, blockers)
@@ -207,6 +231,12 @@ func TestVIPReservation(t *testing.T) {
 			require.Equal(t, []Blocker{{Resource: vip.Allocation, Reason: tc.reason}}, blockers)
 		})
 	}
+	wrong := realizedVIP(vip)
+	wrong.Path = ptr.To(lbVPCPath + "-other/ip-address-allocations/vip")
+	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(obj).Build()
+	blockers, err := Check(context.Background(), reader, Inventory{VIPs: []VIP{vip}, VIPAllocations: fakeVIPAllocations{wrong}})
+	require.NoError(t, err)
+	require.Equal(t, []Blocker{{Resource: vip.Allocation, Reason: "VIPAllocationBackingMismatch"}}, blockers)
 }
 
 func TestConflictingReservations(t *testing.T) {
@@ -223,8 +253,8 @@ func TestConflictingReservations(t *testing.T) {
 	require.ErrorContains(t, err, "first and vmware-system-net-staging/second both claim 192.0.2.10 on Subnet "+targetPath)
 
 	vips := []VIP{
-		{Allocation: workloads[0].Reservation, UID: "first", IPBlock: "frontend-a", IP: "192.0.2.20"},
-		{Allocation: workloads[1].Reservation, UID: "second", IPBlock: "frontend-b", IP: "192.0.2.20"},
+		{Allocation: workloads[0].Reservation, UID: "first", Frontend: VIPFrontend{VPCPath: lbVPCPath, IPBlock: "project:frontend-a"}, IP: "192.0.2.20"},
+		{Allocation: workloads[1].Reservation, UID: "second", Frontend: VIPFrontend{VPCPath: lbVPCPath, IPBlock: "project:frontend-b"}, IP: "192.0.2.20"},
 	}
 	_, err = Check(context.Background(), reader, Inventory{VIPs: vips})
 	require.ErrorContains(t, err, "first and vmware-system-net-staging/second both claim 192.0.2.20 on the shared LB VPC")

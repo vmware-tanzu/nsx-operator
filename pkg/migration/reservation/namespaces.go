@@ -5,6 +5,7 @@ package reservation
 
 import (
 	"context"
+	"fmt"
 
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -19,15 +20,16 @@ type StagedReservation struct {
 
 type StagedVIP struct {
 	StagedReservation
-	IPBlock string
+	Frontend VIPFrontend
 }
 
 // StagingReferences supplies the observed reservations for source interfaces,
 // legacy standalone allocations and exact Service VIPs. VIP entries use the
 // frontend IPBlock from the verified shared LB configuration.
 type StagingReferences struct {
-	Workloads map[types.UID]StagedReservation
-	VIPs      map[SourceVIP]StagedVIP
+	Workloads      map[types.UID]StagedReservation
+	VIPs           map[SourceVIP]StagedVIP
+	VIPAllocations VIPAllocationReader
 }
 
 // CheckNamespaces re-reads the source inventory and verifies that it is covered
@@ -40,20 +42,21 @@ func CheckNamespaces(ctx context.Context, reader client.Reader, namespaces []str
 		return nil, err
 	}
 	blockers := source.Issues
-	var inventory Inventory
-	addWorkload := func(ref types.NamespacedName, uid types.UID, network SourceNetwork, ips []string) {
+	inventory := Inventory{VIPAllocations: staging.VIPAllocations}
+	addWorkload := func(kind string, ref types.NamespacedName, uid types.UID, network SourceNetwork, ips []string) {
 		staged, found := staging.Workloads[uid]
 		if !found {
 			blockers = append(blockers, Blocker{ref, "ReservationMissing"})
 			return
 		}
-		inventory.Workloads = append(inventory.Workloads, Workload{Reservation: staged.Resource, UID: staged.UID, Source: network, IPs: ips})
+		inventory.Workloads = append(inventory.Workloads, Workload{Reservation: staged.Resource, UID: staged.UID, Source: network, IPs: ips,
+			owner: stagingSource{Kind: kind, Namespace: ref.Namespace, Name: ref.Name, UID: uid}})
 	}
 	for _, iface := range source.Interfaces {
-		addWorkload(iface.Interface, iface.UID, iface.SourceNetwork, iface.IPs)
+		addWorkload("NetworkInterface", iface.Interface, iface.UID, iface.SourceNetwork, iface.IPs)
 	}
 	for _, allocation := range source.Allocations {
-		addWorkload(allocation.Allocation, allocation.UID, allocation.SourceNetwork, []string{allocation.IP})
+		addWorkload("IPAddressAllocation", allocation.Allocation, allocation.UID, allocation.SourceNetwork, []string{allocation.IP})
 	}
 	for _, vip := range source.VIPs {
 		staged, found := staging.VIPs[vip]
@@ -61,10 +64,22 @@ func CheckNamespaces(ctx context.Context, reader client.Reader, namespaces []str
 			blockers = append(blockers, Blocker{vip.Service, "VIPAllocationMissing"})
 			continue
 		}
-		inventory.VIPs = append(inventory.VIPs, VIP{Allocation: staged.Resource, UID: staged.UID, IPBlock: staged.IPBlock, IP: vip.IP})
+		inventory.VIPs = append(inventory.VIPs, VIP{Allocation: staged.Resource, UID: staged.UID, Frontend: staged.Frontend, IP: vip.IP,
+			owner: stagingSource{Kind: "Service", Namespace: vip.Service.Namespace, Name: vip.Service.Name, UID: vip.UID}})
 	}
 	if len(blockers) != 0 {
 		return blockers, nil
+	}
+	if len(inventory.VIPs) != 0 {
+		frontend := inventory.VIPs[0].Frontend
+		for _, vip := range inventory.VIPs {
+			if vip.Frontend != frontend {
+				return nil, fmt.Errorf("staged VIP references use different shared LB frontends")
+			}
+		}
+		if err := verifyStagingFrontend(ctx, reader, frontend); err != nil {
+			return nil, err
+		}
 	}
 	return Check(ctx, reader, inventory)
 }

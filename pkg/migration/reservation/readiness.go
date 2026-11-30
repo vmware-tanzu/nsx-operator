@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/netip"
 
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
@@ -27,6 +28,7 @@ type Workload struct {
 	UID         types.UID
 	Source      SourceNetwork
 	IPs         []string
+	owner       stagingSource
 }
 
 // VIP identifies an exact Service VIP reservation under the shared LB VPC.
@@ -34,16 +36,18 @@ type Workload struct {
 type VIP struct {
 	Allocation types.NamespacedName
 	UID        types.UID
-	IPBlock    string
+	Frontend   VIPFrontend
 	IP         string
+	owner      stagingSource
 }
 
 // Inventory must be rebuilt from live protected workloads before each check and
 // immediately before cutover. Empty inventory is permitted only after discovery
 // has successfully established that the migration scope has no addresses.
 type Inventory struct {
-	Workloads []Workload
-	VIPs      []VIP
+	Workloads      []Workload
+	VIPs           []VIP
+	VIPAllocations VIPAllocationReader
 }
 
 type Blocker struct {
@@ -85,12 +89,15 @@ func Check(ctx context.Context, reader client.Reader, inventory Inventory) ([]Bl
 		if err := validate("IPAddressAllocation", v.Allocation, v.UID); err != nil {
 			return nil, err
 		}
-		if v.IPBlock == "" || !validIPs([]string{v.IP}) {
-			return nil, fmt.Errorf("invalid VIP or IPBlock for %s", v.Allocation)
+		if v.Frontend.IPBlock == "" || v.Frontend.VPCPath == "" || !validIPs([]string{v.IP}) {
+			return nil, fmt.Errorf("invalid VIP, VPC or IPBlock for %s", v.Allocation)
 		}
 		if err := addClaim(claims, addressClaim{target: "the shared LB VPC", ip: v.IP}, v.Allocation); err != nil {
 			return nil, err
 		}
+	}
+	if len(inventory.VIPs) > 0 && inventory.VIPAllocations == nil {
+		return nil, fmt.Errorf("a realized NSX VIP allocation reader is required")
 	}
 	var blockers []Blocker
 	linkTargets := map[sourceVDN]targetObservation{}
@@ -128,7 +135,7 @@ func Check(ctx context.Context, reader client.Reader, inventory Inventory) ([]Bl
 		}
 		reason := ""
 		switch {
-		case obj.UID != w.UID || !obj.DeletionTimestamp.IsZero():
+		case obj.UID != w.UID || !obj.DeletionTimestamp.IsZero() || !stagingOwnerMatches(&obj, w.owner):
 			reason = "ReservationIdentityChanged"
 		case !workloadReservationMatches(obj.Spec, w.IPs):
 			reason = "ReservationSpecMismatch"
@@ -155,6 +162,7 @@ func Check(ctx context.Context, reader client.Reader, inventory Inventory) ([]Bl
 			blockers = append(blockers, Blocker{w.Reservation, "StagingSubnetBackingMismatch"})
 		}
 	}
+	backends := map[string]map[types.UID][]model.VpcIpAddressAllocation{}
 	for _, v := range inventory.VIPs {
 		var obj vpc.IPAddressAllocation
 		err := reader.Get(ctx, v.Allocation, &obj)
@@ -167,7 +175,7 @@ func Check(ctx context.Context, reader client.Reader, inventory Inventory) ([]Bl
 		}
 		reason := ""
 		switch {
-		case obj.UID != v.UID || !obj.DeletionTimestamp.IsZero():
+		case obj.UID != v.UID || !obj.DeletionTimestamp.IsZero() || !stagingOwnerMatches(&obj, v.owner):
 			reason = "VIPAllocationIdentityChanged"
 		case !vipAllocationMatches(obj.Spec, v):
 			reason = "VIPAllocationSpecMismatch"
@@ -178,6 +186,20 @@ func Check(ctx context.Context, reader client.Reader, inventory Inventory) ([]Bl
 		}
 		if reason != "" {
 			blockers = append(blockers, Blocker{v.Allocation, reason})
+			continue
+		}
+		path := v.Frontend.VPCPath
+		byOwner, checked := backends[path]
+		if !checked {
+			allocations, err := inventory.VIPAllocations.ListVIPAllocations(ctx, path)
+			if err != nil {
+				return nil, fmt.Errorf("listing realized VIP allocations in %s: %w", path, err)
+			}
+			byOwner = indexVIPAllocations(allocations)
+			backends[path] = byOwner
+		}
+		if !vipBackingMatches(byOwner[v.UID], v) {
+			blockers = append(blockers, Blocker{v.Allocation, "VIPAllocationBackingMismatch"})
 		}
 	}
 	return blockers, nil
@@ -194,7 +216,7 @@ func workloadReservationMatches(spec vpc.SubnetIPReservationSpec, ips []string) 
 }
 
 func vipAllocationMatches(spec vpc.IPAddressAllocationSpec, vip VIP) bool {
-	if spec.UsedFor != vpc.UsedForLBFrontend || spec.IPBlockName != vip.IPBlock || spec.IPv6AllocationPrefixLength != 0 ||
+	if spec.UsedFor != vpc.UsedForLBFrontend || spec.IPBlockName != vip.Frontend.IPBlock || spec.IPv6AllocationPrefixLength != 0 ||
 		(spec.IPAddressType != "" && spec.IPAddressType != vpc.IPAllocationIPAddressTypeIPv4) {
 		return false
 	}
