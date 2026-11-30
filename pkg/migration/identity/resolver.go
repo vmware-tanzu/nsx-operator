@@ -21,6 +21,8 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/inspection"
 )
 
+const ConditionSourceIdentityResolved = "SourceIdentityResolved"
+
 // SupervisorZone is one zone returned by the authenticated vCenter Supervisor API.
 type SupervisorZone struct {
 	Zone     string   `json:"zone"`
@@ -335,7 +337,8 @@ func ValidateReuse(status *api.ControlPlaneNetworkTransitionStatus, action api.A
 	if currentGeneration < 2 || source.EvaluatedGeneration != evaluateGeneration {
 		return fmt.Errorf("resolved source context generation %d does not match the Evaluate generation for current Execute generation %d", source.EvaluatedGeneration, currentGeneration)
 	}
-	if !conditionSucceededAt(status.Conditions, inspection.ConditionNetworkInputsValidated, evaluateGeneration) ||
+	if !conditionSucceededAt(status.Conditions, ConditionSourceIdentityResolved, evaluateGeneration) ||
+		!conditionSucceededAt(status.Conditions, inspection.ConditionNetworkInputsValidated, evaluateGeneration) ||
 		!conditionSucceededAt(status.Conditions, inspection.ConditionDVPGConversionValidated, evaluateGeneration) {
 		return fmt.Errorf("resolved source context is not backed by successful Evaluate checks for generation %d", evaluateGeneration)
 	}

@@ -29,6 +29,22 @@ func TestMigrationFlagsAndDefaults(t *testing.T) {
 	require.Equal(t, "vmware-system-nsx", opts.namespace)
 }
 
+func TestSourceDiscoveryFlagsOverrideEnvironment(t *testing.T) {
+	t.Setenv("NSX_OPERATOR_NAMESPACE", "")
+	t.Setenv("NET_OPERATOR_NAMESPACE", "")
+	t.Setenv("NSX_MIGRATION_SUPERVISOR_ID", "env-supervisor")
+	flags := flag.NewFlagSet("migration", flag.ContinueOnError)
+	opts, err := registerFlags(flags)
+	require.NoError(t, err)
+	require.Equal(t, "vmware-system-nsx", opts.operatorNamespace)
+	require.Equal(t, "vmware-system-netop", opts.netOperatorNS)
+	require.Equal(t, "env-supervisor", opts.supervisorID)
+
+	require.NoError(t, flags.Parse([]string{"--supervisor-id=flag-supervisor", "--net-operator-namespace=custom-netop"}))
+	require.Equal(t, "flag-supervisor", opts.supervisorID)
+	require.Equal(t, "custom-netop", opts.netOperatorNS)
+}
+
 func TestRunRejectsEmptyLeaderElectionNamespace(t *testing.T) {
 	originalFlags, originalArgs := flag.CommandLine, os.Args
 	t.Cleanup(func() { flag.CommandLine, os.Args = originalFlags, originalArgs })
