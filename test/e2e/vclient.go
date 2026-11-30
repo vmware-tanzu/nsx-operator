@@ -355,6 +355,11 @@ func (c *vcClient) handleRequest(request *http.Request, responseData interface{}
 }
 
 func handleHTTPResponse(response *http.Response, result interface{}) (int, error) {
+	defer func() {
+		// Reuse connections after writes, empty responses and API errors too.
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
+		_ = response.Body.Close()
+	}()
 	statusCode := response.StatusCode
 	if statusCode == http.StatusNoContent {
 		return statusCode, nil
@@ -365,7 +370,6 @@ func handleHTTPResponse(response *http.Response, result interface{}) (int, error
 			return statusCode, nil
 		}
 		body, err := io.ReadAll(response.Body)
-		defer response.Body.Close()
 
 		if err != nil {
 			return statusCode, err
@@ -384,6 +388,13 @@ func handleHTTPResponse(response *http.Response, result interface{}) (int, error
 		err = util.HttpBadRequest
 	default:
 		err = fmt.Errorf("HTTP response with errorcode %d", response.StatusCode)
+	}
+	body, readErr := io.ReadAll(io.LimitReader(response.Body, 4096))
+	if readErr != nil {
+		return statusCode, fmt.Errorf("%w (reading response body: %v)", err, readErr)
+	}
+	if message := strings.TrimSpace(string(body)); message != "" {
+		return statusCode, fmt.Errorf("%w: %s", err, message)
 	}
 	return statusCode, err
 }
