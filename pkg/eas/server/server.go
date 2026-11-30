@@ -47,6 +47,7 @@ type EASServer struct {
 	vpcIPUsage                 *storage.VPCIPAddressUsageStorage
 	ipBlockUsage               *storage.IPBlockUsageStorage
 	subnetIPPools              *storage.SubnetIPPoolsStorage
+	subnetIPPoolAllocations    *storage.SubnetIPPoolAllocationsStorage
 	subnetDHCPStats            *storage.SubnetDHCPStatsStorage
 	vpcEndpointStats           *storage.VPCEndpointStatisticsStorage
 	vpcServiceEndpointStats    *storage.ServiceEndpointStatisticsStorage
@@ -95,6 +96,7 @@ func NewEASServer(
 		vpcIPUsage:                 storage.NewVPCIPAddressUsageStorage(nsxClient, vpcProvider),
 		ipBlockUsage:               storage.NewIPBlockUsageStorage(nsxClient, vpcProvider),
 		subnetIPPools:              storage.NewSubnetIPPoolsStorage(nsxClient, k8sClient),
+		subnetIPPoolAllocations:    storage.NewSubnetIPPoolAllocationsStorage(nsxClient, k8sClient),
 		subnetDHCPStats:            storage.NewSubnetDHCPStatsStorage(nsxClient, k8sClient),
 		vpcEndpointStats:           storage.NewVPCEndpointStatisticsStorage(nsxClient, k8sClient),
 		vpcServiceEndpointStats:    storage.NewServiceEndpointStatisticsStorage(nsxClient, k8sClient),
@@ -254,16 +256,17 @@ func (s *EASServer) buildGenericAPIServer() (*genericapiserver.GenericAPIServer,
 
 func (s *EASServer) restStorage() map[string]apirest.Storage {
 	return map[string]apirest.Storage{
-		"vpcipaddressusages":         rest.NewVPCIPUsageStorage(s.vpcIPUsage, s.vpcProvider),
-		"ipblockusages":              rest.NewIPBlockUsageStorage(s.ipBlockUsage, s.vpcProvider),
-		"subnetippools":              rest.NewSubnetIPPoolsStorage(s.subnetIPPools),
-		"subnetdhcpserverstats":      rest.NewSubnetDHCPStatsStorage(s.subnetDHCPStats),
-		"vpcendpointstatistics":      rest.NewVPCEndpointStatisticsREST(s.vpcEndpointStats),
-		"serviceendpointstatistics":  rest.NewServiceEndpointStatisticsREST(s.vpcServiceEndpointStats),
-		"subnetdhcpserverleases":     rest.NewSubnetDHCPServerLeasesStorage(s.subnetDHCPLeases),
-		"subnetstatuses":             rest.NewSubnetStatusStorage(s.subnetStatuses, s.vpcProvider),
-		"vpcserviceprofiles":         rest.NewVPCServiceProfileStorage(s.vpcServiceProfiles, s.vpcProvider),
-		"vpcipblockallocationstates": rest.NewVPCIPBlockAllocationStateStorage(s.vpcIPBlockAllocationStates),
+		"vpcipaddressusages":          rest.NewVPCIPUsageStorage(s.vpcIPUsage, s.vpcProvider),
+		"ipblockusages":               rest.NewIPBlockUsageStorage(s.ipBlockUsage, s.vpcProvider),
+		"subnetippools":               rest.NewSubnetIPPoolsStorage(s.subnetIPPools),
+		"subnetippools/ipallocations": rest.NewSubnetIPPoolAllocationsREST(s.subnetIPPoolAllocations),
+		"subnetdhcpserverstats":       rest.NewSubnetDHCPStatsStorage(s.subnetDHCPStats),
+		"vpcendpointstatistics":       rest.NewVPCEndpointStatisticsREST(s.vpcEndpointStats),
+		"serviceendpointstatistics":   rest.NewServiceEndpointStatisticsREST(s.vpcServiceEndpointStats),
+		"subnetdhcpserverleases":      rest.NewSubnetDHCPServerLeasesStorage(s.subnetDHCPLeases),
+		"subnetstatuses":              rest.NewSubnetStatusStorage(s.subnetStatuses, s.vpcProvider),
+		"vpcserviceprofiles":          rest.NewVPCServiceProfileStorage(s.vpcServiceProfiles, s.vpcProvider),
+		"vpcipblockallocationstates":  rest.NewVPCIPBlockAllocationStateStorage(s.vpcIPBlockAllocationStates),
 	}
 }
 

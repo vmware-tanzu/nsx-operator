@@ -26,7 +26,7 @@ func newSubnetIPPoolsREST() *subnetIPPoolsStorage {
 
 func TestSubnetIPPoolsStorage_Metadata(t *testing.T) {
 	r := newSubnetIPPoolsREST()
-	assert.IsType(t, &easv1alpha1.SubnetIPPoolList{}, r.New())
+	assert.IsType(t, &easv1alpha1.SubnetIPPool{}, r.New())
 	assert.True(t, r.NamespaceScoped())
 	assert.Equal(t, "subnetippools", r.GetSingularName())
 	r.Destroy()
@@ -36,7 +36,7 @@ func TestSubnetIPPoolsStorage_Get_NoSubnetCR(t *testing.T) {
 	// No Subnet CR pre-loaded in the fake k8s client → "subnet CR not found".
 	r := newSubnetIPPoolsREST()
 	ctx := request.WithNamespace(context.Background(), "ns1")
-	_, err := r.Get(ctx, "sub1", &metav1.GetOptions{})
+	_, err := r.Get(ctx, "sub1:pool", &metav1.GetOptions{})
 	require.Error(t, err)
 	assert.True(t, k8serrors.IsNotFound(err))
 }

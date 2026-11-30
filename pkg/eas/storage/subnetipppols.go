@@ -17,10 +17,13 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
 	nsxcommon "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 	"github.com/vmware-tanzu/nsx-operator/pkg/util"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 // SubnetIPPoolsStorage implements REST operations for SubnetIPPools.
-// Only Get is supported; List is not.
+
 type SubnetIPPoolsStorage struct {
 	nsxClient *nsx.Client
 	k8sClient k8sclient.Client
@@ -36,27 +39,42 @@ func NewSubnetIPPoolsStorage(nsxClient *nsx.Client, k8sClient k8sclient.Client) 
 
 // Get retrieves SubnetIPPools for the namespaced Subnet CR identified by name.
 // The NSX subnet must match both the CR UID and its namespace ownership tag.
-func (s *SubnetIPPoolsStorage) Get(ctx context.Context, namespace, name string) (*easv1alpha1.SubnetIPPoolList, error) {
+func (s *SubnetIPPoolsStorage) List(ctx context.Context, namespace, name string) (*easv1alpha1.SubnetIPPoolList, error) {
 	subnet, info, err := resolveSubnet(ctx, s.k8sClient, s.nsxClient, namespace, name, "subnetippools")
 	if err != nil {
 		return nil, err
 	}
-	// Mixed-mode subnets expose static IP pools alongside DHCP statistics.
-	if subnet.SubnetDhcpConfig != nil && subnet.SubnetDhcpConfig.Mode != nil && *subnet.SubnetDhcpConfig.Mode == "DHCP_SERVER" &&
-		!util.NSXSubnetStaticIPAllocationEnabled(&subnet) {
+	if subnet.SubnetDhcpConfig != nil && subnet.SubnetDhcpConfig.Mode != nil && *subnet.SubnetDhcpConfig.Mode == "DHCP_SERVER" && !util.NSXSubnetStaticIPAllocationEnabled(&subnet) {
 		return nil, fmt.Errorf("SubnetIPPools %s/%s: subnet DHCP mode is DHCP_SERVER, use SubnetDHCPServerStats instead", namespace, name)
 	}
-	return s.fetchIPPools(namespace, *subnet.Id, name, info)
+	return s.fetchIPPools(ctx, namespace, *subnet.Id, name, info)
 }
 
 // fetchIPPools calls NSX for the IP pools of a specific NSX subnet and returns the result
 // with metadata.name set to name (the Subnet CR name).
-func (s *SubnetIPPoolsStorage) fetchIPPools(namespace, nsxSubnetID, name string, info nsxcommon.VPCResourceInfo) (*easv1alpha1.SubnetIPPoolList, error) {
+func (s *SubnetIPPoolsStorage) fetchIPPools(ctx context.Context, namespace, nsxSubnetID, name string, info nsxcommon.VPCResourceInfo) (*easv1alpha1.SubnetIPPoolList, error) {
 	log := logger.Log
-	nsxPools, err := s.nsxClient.IPPoolClient.List(info.OrgID, info.ProjectID, info.VPCID, nsxSubnetID,
-		nil, nil, nil, nil, nil, nil, nil)
-	if err != nil {
-		return nil, HandleEASError(err, "subnetippools", name, fmt.Errorf("failed to get subnet IP pools from NSX: %w", err))
+	var nsxPools model.IpAddressPoolListResult
+	var cursor *string
+	seen := map[string]bool{}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		page, err := s.nsxClient.IPPoolClient.List(info.OrgID, info.ProjectID, info.VPCID, nsxSubnetID,
+			cursor, nil, nil, nil, nil, nil, nil)
+		if err != nil {
+			return nil, HandleEASError(err, "subnetippools", name, fmt.Errorf("failed to get subnet IP pools from NSX: %w", err))
+		}
+		nsxPools.Results = append(nsxPools.Results, page.Results...)
+		if page.Cursor == nil || *page.Cursor == "" {
+			break
+		}
+		if seen[*page.Cursor] {
+			return nil, fmt.Errorf("repeated subnet IP pool list cursor")
+		}
+		seen[*page.Cursor] = true
+		cursor = page.Cursor
 	}
 	log.Debug("Got subnet IP pools", "subnetID", nsxSubnetID, "name", name, "poolCount", len(nsxPools.Results))
 
@@ -75,11 +93,15 @@ func (s *SubnetIPPoolsStorage) fetchIPPools(namespace, nsxSubnetID, name string,
 				Kind:       "SubnetIPPool",
 			},
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
+				Name:      name + ":" + DerefString(pool.Id),
 				Namespace: namespace,
 			},
 		}
 
+		if pool.Id == nil || *pool.Id == "" {
+			return nil, fmt.Errorf("subnet IP pool has no ID")
+		}
+		item.SubnetName = name
 		if pool.IpAddressType != nil {
 			item.IPAddressType = easv1alpha1.IPAddressType(controllercommon.ConvertNSXIPAddressTypeToCR(*pool.IpAddressType))
 		}
@@ -98,6 +120,32 @@ func (s *SubnetIPPoolsStorage) fetchIPPools(namespace, nsxSubnetID, name string,
 	}
 
 	return result, nil
+}
+
+// Get resolves a single pool by its composite name.
+func (s *SubnetIPPoolsStorage) Get(ctx context.Context, namespace, name string) (*easv1alpha1.SubnetIPPool, error) {
+	subnetName, _, err := parsePoolName(name)
+	if err != nil {
+		return nil, err
+	}
+	pools, err := s.List(ctx, namespace, subnetName)
+	if err != nil {
+		return nil, err
+	}
+	for i := range pools.Items {
+		if pools.Items[i].Name == name {
+			return &pools.Items[i], nil
+		}
+	}
+	return nil, k8serrors.NewNotFound(schema.GroupResource{Group: easv1alpha1.GroupVersion.Group, Resource: "subnetippools"}, name)
+}
+
+func parsePoolName(name string) (string, string, error) {
+	parts := strings.Split(name, ":")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.ContainsAny(parts[1], "/\\%?#") || parts[1] == "." || parts[1] == ".." {
+		return "", "", k8serrors.NewBadRequest("pool name must be <subnet-cr-name>:<pool-name>")
+	}
+	return parts[0], parts[1], nil
 }
 
 // parseSubnetVPCName parses the spec.vpcName field of a Subnet CR.
