@@ -354,7 +354,7 @@ func TestServiceLbReconciler_updateServiceDNSReadyCondition_table(t *testing.T) 
 			}
 			r := &ServiceLbReconciler{Client: serviceLbFakeClient(scheme, true, svc)}
 			nn := types.NamespacedName{Namespace: "ns1", Name: "lb"}
-			require.NoError(t, r.updateServiceDNSReadyCondition(ctx, nn, tt.err))
+			require.NoError(t, r.updateServiceDNSReadyCondition(ctx, svc, tt.err))
 			got := &v1.Service{}
 			require.NoError(t, r.Client.Get(ctx, nn, got))
 			c := meta.FindStatusCondition(got.Status.Conditions, serviceDNSReadyConditionType)
@@ -365,6 +365,93 @@ func TestServiceLbReconciler_updateServiceDNSReadyCondition_table(t *testing.T) 
 				assert.Contains(t, c.Message, tt.msgSub)
 			}
 			assert.Equal(t, int64(3), c.ObservedGeneration)
+		})
+	}
+}
+
+func TestServiceLbReconciler_DNSReadyTracksAppliedHostname(t *testing.T) {
+	ctx := context.Background()
+	key := types.NamespacedName{Namespace: "ns1", Name: "lb"}
+	transition := metav1.Unix(100, 0)
+	svc := &v1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: key.Namespace, Name: key.Name,
+			Annotations: map[string]string{
+				extann.HostnameKey:       "new.example.com, second.example.com",
+				extann.LegacyHostnameKey: "legacy.example.com",
+			},
+		},
+		Spec: v1.ServiceSpec{Type: v1.ServiceTypeLoadBalancer},
+		Status: v1.ServiceStatus{Conditions: []metav1.Condition{{
+			Type: serviceDNSReadyConditionType, Status: metav1.ConditionTrue,
+			Reason: reasonServiceDNSRecordConfigured, Message: "old.example.com",
+			LastTransitionTime: transition,
+		}}},
+	}
+	r := &ServiceLbReconciler{Client: serviceLbFakeClient(serviceLbTestScheme(t), true, svc)}
+	read := func() *metav1.Condition {
+		current := &v1.Service{}
+		require.NoError(t, r.Client.Get(ctx, key, current))
+		return meta.FindStatusCondition(current.Status.Conditions, serviceDNSReadyConditionType)
+	}
+	stale := svc.DeepCopy()
+	stale.Annotations[extann.HostnameKey] = "obsolete.example.com"
+	require.NoError(t, r.updateServiceDNSReadyCondition(ctx, stale, nil))
+	require.Equal(t, "old.example.com", read().Message)
+
+	require.NoError(t, r.updateServiceDNSReadyCondition(ctx, svc, nil))
+	ready := read()
+	require.Equal(t, metav1.ConditionTrue, ready.Status)
+	require.Equal(t, "new.example.com, second.example.com", ready.Message)
+	require.True(t, ready.LastTransitionTime.Equal(&transition))
+}
+
+func TestServiceLbReconciler_updateServiceDNSReadyCondition_skipsObsoleteResult(t *testing.T) {
+	ctx := context.Background()
+	key := types.NamespacedName{Namespace: "ns1", Name: "lb"}
+	current := func() *v1.Service {
+		return &v1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: key.Namespace, Name: key.Name, UID: "uid-1", Generation: 3,
+				Annotations: map[string]string{extann.HostnameKey: "App.example.com"},
+			},
+			Spec: v1.ServiceSpec{Type: v1.ServiceTypeLoadBalancer},
+		}
+	}
+	tests := []struct {
+		name        string
+		reconciled  func(*v1.Service)
+		wantWritten bool
+	}{
+		{name: "unchanged_service_is_written", reconciled: func(*v1.Service) {}, wantWritten: true},
+		{name: "uid_changed_is_skipped", reconciled: func(s *v1.Service) { s.UID = "uid-0" }},
+		{name: "generation_changed_is_skipped", reconciled: func(s *v1.Service) { s.Generation = 2 }},
+		{
+			name:       "hostname_changed_is_skipped",
+			reconciled: func(s *v1.Service) { s.Annotations[extann.HostnameKey] = "other.example.com" },
+		},
+		{
+			// Raw-text comparison: a case-only edit is a change, so the old result must not be written.
+			name:       "case_only_hostname_change_is_skipped",
+			reconciled: func(s *v1.Service) { s.Annotations[extann.HostnameKey] = "app.example.com" },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stored := current()
+			r := &ServiceLbReconciler{Client: serviceLbFakeClient(serviceLbTestScheme(t), true, stored)}
+			reconciled := current()
+			tt.reconciled(reconciled)
+			require.NoError(t, r.updateServiceDNSReadyCondition(ctx, reconciled, nil))
+			got := &v1.Service{}
+			require.NoError(t, r.Client.Get(ctx, key, got))
+			c := meta.FindStatusCondition(got.Status.Conditions, serviceDNSReadyConditionType)
+			if !tt.wantWritten {
+				assert.Nil(t, c)
+				return
+			}
+			require.NotNil(t, c)
+			assert.Equal(t, "App.example.com", c.Message)
 		})
 	}
 }
