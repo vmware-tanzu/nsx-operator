@@ -4,6 +4,7 @@
 package securitypolicy
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 
@@ -39,6 +40,9 @@ func TestIsNamespaceGroupSupported(t *testing.T) {
 	defer patches.Reset()
 
 	assert.True(t, service.isNamespaceGroupSupported())
+	service.nativeGroupsRejected.Store(true)
+	assert.False(t, service.isNamespaceGroupSupported())
+	service.nativeGroupsRejected.Store(false)
 
 	service.NSXConfig.NsxConfig.VpcWcpEnhance = nil
 	assert.False(t, service.isNamespaceGroupSupported())
@@ -64,6 +68,32 @@ func TestBuildNativeConditions(t *testing.T) {
 
 	vmTypeCond := service.buildNativeVMTypeCondition(common.VMTypePod)
 	require.NotNil(t, vmTypeCond)
+}
+
+func TestNativeNamespaceMemberType(t *testing.T) {
+	service := &SecurityPolicyService{}
+	config.SetMixedModeStateForTest(false, true)
+	defer config.SetMixedModeStateForTest(false, false)
+	for _, vpcMode := range []bool{false, true} {
+		service.VPCMode = vpcMode
+		want := "SupervisorNamespace"
+		condition := service.buildNativeNamespaceCondition("namespace", "uid", "EQUALS")
+		memberType, err := condition.StringField("member_type")
+		require.NoError(t, err)
+		assert.Equal(t, want, memberType)
+		// Selector and expanded In branches use the same condition builder.
+		condition = service.buildNativeCondition(common.MemberTypeNamespace, "K8sTag/env|prod", "EQUALS", "EQUALS")
+		memberType, err = condition.StringField("member_type")
+		require.NoError(t, err)
+		assert.Equal(t, want, memberType)
+	}
+}
+
+func TestNativeGroupCompatibilityError(t *testing.T) {
+	assert.False(t, isNativeGroupCompatibilityError(nil))
+	assert.False(t, isNativeGroupCompatibilityError(errors.New("connection timeout")))
+	assert.False(t, isNativeGroupCompatibilityError(errors.New("nsx error code: 255, invalid field")))
+	assert.True(t, isNativeGroupCompatibilityError(errors.New("nsx error code: 500059, message: Member type used across all conditions in a nested expression should be of compatible type")))
 }
 
 func TestBuildNativeSelectorConditions(t *testing.T) {
@@ -98,6 +128,7 @@ func TestBuildNativeSelectorConditions(t *testing.T) {
 func TestUpdateNativeTargetExpressions(t *testing.T) {
 	service := &SecurityPolicyService{
 		Service: common.Service{
+			NSXConfig: &config.NSXOperatorConfig{CoeConfig: &config.CoeConfig{Cluster: "cluster-a"}},
 			NSXClient: &nsx.Client{
 				NsxConfig: &config.NSXOperatorConfig{},
 			},
@@ -132,8 +163,8 @@ func TestUpdateNativeTargetExpressions(t *testing.T) {
 	added, condCount, err := service.updateNativeTargetExpressions(sp, targetValid, grpValid)
 	require.NoError(t, err)
 	assert.Equal(t, 1, added)
-	// Expect 3 conditions: namespace UID + K8sTag/app=web + NodeType=POD
-	assert.Equal(t, 3, condCount)
+	// Expect 4 conditions: namespace name + Supervisor + K8sTag/app=web + Type=POD
+	assert.Equal(t, 4, condCount)
 	assert.NotEmpty(t, grpValid.Expression)
 }
 
@@ -188,8 +219,8 @@ func TestUpdateNativePeerExpressions(t *testing.T) {
 	added, condCount, err = service.updateNativePeerExpressions(sp, peerPodOnly, grpPodOnly)
 	require.NoError(t, err)
 	assert.Equal(t, 1, added)
-	// Expect 3 conditions: same-namespace UID + K8sTag/app=client + NodeType=POD
-	assert.Equal(t, 3, condCount)
+	// Expect 4 conditions: namespace name + Supervisor + K8sTag/app=client + Type=POD
+	assert.Equal(t, 4, condCount)
 
 	// NamespaceSelector + PodSelector
 	peerCombined := &v1alpha1.SecurityPolicyPeer{
@@ -263,10 +294,9 @@ func TestUpdateNativePeerExpressionsMixedInValidation(t *testing.T) {
 func TestUpdateNativePeerExpressionsNamespaceClusterScope(t *testing.T) {
 	for _, vpcMode := range []bool{false, true} {
 		networkMode := "non-VPC"
-		clusterScope := common.TagScopeNCPCluster
+		clusterScope := common.TagScopeSupervisorCluster
 		if vpcMode {
 			networkMode = "VPC"
-			clusterScope = common.TagScopeCluster
 		}
 		t.Run(networkMode, func(t *testing.T) {
 			service := &SecurityPolicyService{
@@ -299,7 +329,7 @@ func TestUpdateNativePeerExpressionsNamespaceClusterScope(t *testing.T) {
 						switch workload {
 						case "pod":
 							peer.PodSelector = &v1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}
-							workloadConditions = 2 // app label and NodeType
+							workloadConditions = 2 // app label and Type
 						case "vm":
 							peer.VMSelector = &v1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}
 							workloadConditions = 2
@@ -369,7 +399,7 @@ func TestUpdateNativePeerExpressionsWorkloadInEmptyValue(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, len(tc.values), added)
 				require.Len(t, group.Expression, 2*added-1)
-				assert.Equal(t, 3*added, total) // cluster, NodeType, and env in every branch
+				assert.Equal(t, 3*added, total) // cluster, Type, and env in every branch
 				for i, value := range tc.values {
 					expressions, err := group.Expression[2*i].List("expressions")
 					require.NoError(t, err)
@@ -462,6 +492,11 @@ func TestBuildNativeSecurityPolicy(t *testing.T) {
 	require.NotNil(t, sharesVPC)
 	require.NotNil(t, (*groupsVPC)[0].Path)
 	assert.Equal(t, "/orgs/default/projects/project-1/vpcs/vpc-1/groups/native-sp-scope_r91b0", *(*groupsVPC)[0].Path)
+	require.Len(t, *sharesVPC, 1)
+	peerShare := (*sharesVPC)[0]
+	assert.Equal(t, "/infra/domains/default/groups/"+*peerShare.shareGroup.Id, *peerShare.shareGroup.Path)
+	assert.Equal(t, []string{"/orgs/default/projects/project-1"}, peerShare.share.SharedWith)
+	assert.Equal(t, model.Share_SHARING_STRATEGY_ALL_DESCENDANTS, *peerShare.share.SharingStrategy)
 
 	// Test VPC mode with default project (InfraScopeGroup)
 	policyModelVPCDef, groupsVPCDef, sharesVPCDef, err := service.buildNativeSecurityPolicy(sp, common.ResourceTypeSecurityPolicy, vpcInfo, true)
@@ -471,39 +506,96 @@ func TestBuildNativeSecurityPolicy(t *testing.T) {
 	require.NotNil(t, sharesVPCDef)
 }
 
-func TestNativeNamespaceMemberType(t *testing.T) {
-	tr := true
-	fs := false
-
-	// Default (non-WCP) environment: container-inventory "Namespace".
-	service := &SecurityPolicyService{}
-	assert.Equal(t, common.MemberTypeNamespace, service.nativeNamespaceMemberType())
-
-	// NSXConfig set but NsxConfig nil: VpcWcpEnhanceEnabled guards a nil
-	// receiver, so this must not panic and falls back to "Namespace".
-	service.NSXConfig = &config.NSXOperatorConfig{}
-	assert.Equal(t, common.MemberTypeNamespace, service.nativeNamespaceMemberType())
-
-	// vpc_wcp_enhance explicitly disabled: still "Namespace".
-	service.NSXConfig = &config.NSXOperatorConfig{NsxConfig: &config.NsxConfig{VpcWcpEnhance: &fs}}
-	assert.Equal(t, common.MemberTypeNamespace, service.nativeNamespaceMemberType())
-
-	// WCP Supervisor cluster (vpc_wcp_enhance=true): "SupervisorNamespace" so that
-	// namespace conditions are compatible with VirtualMachine conditions in a
-	// NestedExpression (NSX rejects "Namespace" there with error 500059).
-	service.NSXConfig.NsxConfig.VpcWcpEnhance = &tr
-	assert.Equal(t, common.MemberTypeSupervisorNamespace, service.nativeNamespaceMemberType())
-
-	// The namespace condition must carry the supervisor member type on WCP.
-	cond := service.buildNativeNamespaceCondition(common.TagScopeNamespaceUID, "ns-uid-1", "EQUALS")
-	memberType, err := cond.StringField("member_type")
-	require.NoError(t, err)
-	assert.Equal(t, common.MemberTypeSupervisorNamespace, memberType)
-
-	// Non-WCP keeps the container-inventory member type.
-	service.NSXConfig.NsxConfig.VpcWcpEnhance = &fs
-	cond = service.buildNativeNamespaceCondition(common.TagScopeNamespaceUID, "ns-uid-1", "EQUALS")
-	memberType, err = cond.StringField("member_type")
-	require.NoError(t, err)
-	assert.Equal(t, common.MemberTypeNamespace, memberType)
+// TestNativeInventoryContract checks the backend field names and discovered tags
+// directly so a shared builder or constant cannot hide a wire-format regression.
+func TestNativeInventoryContract(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		vpc  bool
+	}{{name: "non-VPC"}, {name: "VPC", vpc: true}} {
+		for _, cluster := range []string{"supervisor-a", "supervisor-b"} {
+			for _, workload := range []string{"POD", "REGULAR"} {
+				for _, location := range []string{"appliedTo", "peer"} {
+					for _, expanded := range []bool{false, true} {
+						name := mode.name + "/" + cluster + "/" + workload + "/" + location
+						if expanded {
+							name += "/In"
+						}
+						t.Run(name, func(t *testing.T) {
+							service := &SecurityPolicyService{
+								Service: common.Service{NSXConfig: &config.NSXOperatorConfig{
+									CoeConfig: &config.CoeConfig{Cluster: cluster},
+								}},
+								VPCMode: mode.vpc,
+							}
+							selector := &v1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}
+							values := []string{""}
+							if expanded {
+								values = []string{"prod", "staging"}
+								selector.MatchExpressions = []v1.LabelSelectorRequirement{{
+									Key: "env", Operator: v1.LabelSelectorOpIn, Values: values,
+								}}
+							}
+							obj := &v1alpha1.SecurityPolicy{ObjectMeta: v1.ObjectMeta{Namespace: "team-a"}}
+							group := &model.Group{}
+							var added, total int
+							var err error
+							if location == "appliedTo" {
+								target := &v1alpha1.SecurityPolicyTarget{PodSelector: selector}
+								if workload == "REGULAR" {
+									target = &v1alpha1.SecurityPolicyTarget{VMSelector: selector}
+								}
+								added, total, err = service.updateNativeTargetExpressions(obj, target, group)
+							} else {
+								peer := &v1alpha1.SecurityPolicyPeer{PodSelector: selector}
+								if workload == "REGULAR" {
+									peer = &v1alpha1.SecurityPolicyPeer{VMSelector: selector}
+								}
+								added, total, err = service.updateNativePeerExpressions(obj, peer, group)
+							}
+							require.NoError(t, err)
+							require.Equal(t, len(values), added)
+							require.Len(t, group.Expression, 2*added-1)
+							perBranch := 4
+							if expanded {
+								perBranch++
+							}
+							assert.Equal(t, perBranch*added, total)
+							for branch, value := range values {
+								expressions, err := group.Expression[2*branch].List("expressions")
+								require.NoError(t, err)
+								got := map[string]string{}
+								for i := 0; i < len(expressions.List()); i += 2 {
+									condition := expressions.List()[i].(*data.StructValue)
+									resourceType, err := condition.StringField("resource_type")
+									require.NoError(t, err)
+									assert.Equal(t, "Condition", resourceType)
+									memberType, err := condition.StringField("member_type")
+									require.NoError(t, err)
+									key, err := condition.StringField("key")
+									require.NoError(t, err)
+									tag, err := condition.StringField("value")
+									require.NoError(t, err)
+									operator, err := condition.StringField("operator")
+									require.NoError(t, err)
+									assert.Equal(t, "EQUALS", operator)
+									got[memberType+"/"+key+"/"+tag] = operator
+								}
+								want := map[string]string{
+									"SupervisorNamespace/Tag/vSphereClusterID|" + cluster:        "EQUALS",
+									"SupervisorNamespace/Tag/kubernetes.io/metadata.name|team-a": "EQUALS",
+									"VirtualMachine/Tag/K8sTag/app|web":                          "EQUALS",
+									"VirtualMachine/Type/" + workload:                            "EQUALS",
+								}
+								if expanded {
+									want["VirtualMachine/Tag/K8sTag/env|"+value] = "EQUALS"
+								}
+								assert.Equal(t, want, got)
+							}
+						})
+					}
+				}
+			}
+		}
+	}
 }
