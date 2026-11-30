@@ -417,10 +417,23 @@ func InitVCNamespaces(namespaces ...string) error {
 		log.Info("Skipping VC namespace creation - not using WCP setup")
 		return nil
 	}
+	// Detect an unreachable or stale VC endpoint once before starting fixture
+	// creation. Otherwise every fixture retries the same failing request.
+	var lastErr error
+	err := wait.PollUntilContextTimeout(context.Background(), 10*time.Second, 120*time.Second, true, func(ctx context.Context) (bool, error) {
+		_, lastErr = testData.vcClient.getSupervisorIDContext(ctx)
+		return lastErr == nil, nil
+	})
+	if err != nil {
+		return fmt.Errorf("VC namespace preflight failed for %s: %w", testData.vcClient.url.Host, stderrors.Join(err, lastErr))
+	}
 
 	log.Info("Creating VC namespaces selected by test run", "count", len(namespaces))
 	// Create namespaces concurrently
 	g := new(errgroup.Group)
+	// Namespace creation provisions VPCs and storage as well as API objects.
+	// Bound that work independently of go test's parallel case limit.
+	g.SetLimit(4)
 	for _, ns := range namespaces {
 		ns := ns
 		g.Go(func() error {
