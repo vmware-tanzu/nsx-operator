@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -60,9 +61,16 @@ func TestSubnetSetHandler_Delete(t *testing.T) {
 	queue := workqueue.NewTypedRateLimitingQueue(
 		workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
 
-	h := SubnetSetHandler{}
+	defer queue.ShutDown()
+	info := &v1alpha1.NetworkInfo{ObjectMeta: v1.ObjectMeta{Name: "retained", Namespace: "ns-1"}}
+	other := &v1alpha1.NetworkInfo{ObjectMeta: v1.ObjectMeta{Name: "other", Namespace: "ns-2"}}
+	r := createNetworkInfoReconciler([]client.Object{info, other})
+	h := SubnetSetHandler{Client: r.Client}
 	h.Delete(context.TODO(), deleteEvent, queue)
-	assert.Equal(t, 1, queue.Len())
+	require.Equal(t, 1, queue.Len())
+	req, _ := queue.Get()
+	defer queue.Done(req)
+	assert.Equal(t, client.ObjectKeyFromObject(info), req.NamespacedName)
 }
 
 func TestEventsEnqueueExistingNetworkInfoNames(t *testing.T) {

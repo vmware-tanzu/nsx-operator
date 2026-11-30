@@ -182,6 +182,9 @@ func TestPodV2RestoreThenNormalReconcileKeepsOnePort(t *testing.T) {
 				require.Empty(t, backend.ports)
 				nsxSubnet := &model.VpcSubnet{Id: servicecommon.String("subnet"), Path: servicecommon.String("/orgs/default/projects/default/vpcs/vpc/subnets/subnet"), RealizationId: servicecommon.String("switch-uuid"), IpAddressType: servicecommon.String("IPV4"), IpAddresses: []string{"10.0.0.0/24"}, AccessMode: servicecommon.String("PUBLIC"), AdvancedConfig: &model.SubnetAdvancedConfig{StaticIpAllocation: &model.StaticIpAllocation{Enabled: servicecommon.Bool(true)}}}
 				vpcSvc := &mock.MockVPCServiceProvider{}
+				vpcSvc.On("GetVPCNetworkConfigByNamespace", pod.Namespace).Return(&v1alpha1.VPCNetworkConfiguration{
+					Spec: v1alpha1.VPCNetworkConfigurationSpec{VPC: "/orgs/default/projects/default/vpcs/vpc"},
+				}, nil)
 				vpcSvc.On("IsRADeactivatedByVPCPath", testifymock.Anything).Return(false, nil)
 				r := &SubnetPortReconciler{Client: cached, APIReader: api, Scheme: scheme, SubnetPortService: svc, SubnetService: podRestoreSubnetService{subnet: nsxSubnet}, VPCService: vpcSvc, IpAddressAllocationService: &mock.MockIPAddressAllocationProvider{}, NodeServiceReader: podRestoreNodeService{}, Recorder: fakeRecorder{}}
 				r.StatusUpdater = common.NewStatusUpdater(cached, cfg, r.Recorder, MetricResTypeSubnetPort, "SubnetPort", "SubnetPort")

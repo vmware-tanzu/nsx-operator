@@ -103,6 +103,58 @@ func TestCoordinatedProviderCutoverResumesSharedDefaults(t *testing.T) {
 	require.Equal(t, shared.UID, subnets.Items[0].UID)
 }
 
+func TestNamespaceBootstrapsNetworkInfoBeforeSettings(t *testing.T) {
+	ctx := context.Background()
+	config.SetMixedModeStateForTest(false, true)
+	t.Cleanup(func() { config.SetMixedModeStateForTest(false, false) })
+	managed := true
+	nc := &v1alpha1.VPCNetworkConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "target",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: netop.SchemeGroupVersion.String(),
+				Kind:       "NamespaceNetworkConfiguration",
+				Name:       "configuration",
+				Controller: &managed,
+			}},
+		},
+		Spec: v1alpha1.VPCNetworkConfigurationSpec{
+			VPC: "/orgs/default/projects/p/vpcs/v", NSXProject: "/orgs/default/projects/p",
+			Subnets: []v1alpha1.SharedSubnet{{Path: "/orgs/default/projects/p/vpcs/v/subnets/s", PodDefault: true, VMDefault: true}},
+		},
+	}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "team", Labels: map[string]string{netop.NamespaceNetworkLabelKey: "different-configuration"},
+		Annotations: map[string]string{config.VPCNetworkConfigAnnotation: nc.Name},
+	}}
+	r := createTestNamespaceReconciler([]client.Object{ns, nc})
+	scheme := runtime.NewScheme()
+	require.NoError(t, netop.AddToScheme(scheme))
+	r.networkSettings = fake.NewClientBuilder().WithScheme(scheme).Build()
+	req := ctrl.Request{NamespacedName: client.ObjectKey{Name: ns.Name}}
+
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	infos := &v1alpha1.NetworkInfoList{}
+	require.NoError(t, r.Client.List(ctx, infos))
+	require.Empty(t, infos.Items)
+
+	require.NoError(t, r.Client.Get(ctx, req.NamespacedName, ns))
+	ns.Labels[netop.NamespaceNetworkLabelKey] = "configuration"
+	require.NoError(t, r.Client.Update(ctx, ns))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, r.Client.List(ctx, infos))
+	require.Len(t, infos.Items, 1)
+	require.Empty(t, infos.Items[0].VPCs)
+	sets := &v1alpha1.SubnetSetList{}
+	require.NoError(t, r.Client.List(ctx, sets))
+	require.Empty(t, sets.Items)
+	subnets := &v1alpha1.SubnetList{}
+	require.NoError(t, r.Client.List(ctx, subnets))
+	require.Empty(t, subnets.Items)
+}
+
 func TestSharedSubnetAlreadyCreatedForSamePath(t *testing.T) {
 	subnet := &v1alpha1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "retained", Namespace: "team", UID: "existing", Annotations: map[string]string{servicecommon.AnnotationAssociatedResource: "p:v:s"}}}
 	r := createTestNamespaceReconciler([]client.Object{subnet})

@@ -288,8 +288,8 @@ func (r *NamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		metrics.CounterInc(r.NSXConfig, metrics.ControllerUpdateTotal, common.MetricResTypeNamespace)
 		log.Info("Start processing Namespace create/update event", "Namespace", ns)
 
-		provision, migrated, err := common.NamespaceDefaultNetworking(ctx, r.networkSettings, obj)
-		if err != nil || !provision {
+		phase, migrated, err := common.NamespaceVPCNetworking(ctx, r.networkSettings, obj)
+		if err != nil || phase == common.VPCNetworkingDisabled {
 			return common.ResultNormal, err
 		}
 		ncName, err := r.VPCService.GetNetworkconfigNameFromNS(ctx, ns)
@@ -308,6 +308,9 @@ func (r *NamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			r.namespaceError(ctx, obj, message, nil)
 			return common.ResultRequeueAfter10sec, errors.New(message)
 		}
+		if phase == common.VPCNetworkingBootstrap && !common.NeedsVPCBootstrap(obj, nc) {
+			return common.ResultNormal, nil
+		}
 		if migrated {
 			if err := common.ValidateCutoverConfig(obj, nc); err != nil {
 				r.namespaceError(ctx, obj, err.Error(), err)
@@ -323,6 +326,9 @@ func (r *NamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 		if _, err := r.createNetworkInfoCR(ctx, obj, ns); err != nil {
 			return common.ResultRequeueAfter10sec, err
+		}
+		if phase == common.VPCNetworkingBootstrap {
+			return common.ResultNormal, nil
 		}
 		networkStack, err := r.VPCService.GetNetworkStackFromNC(nc)
 		if err != nil {

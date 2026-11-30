@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -228,8 +229,38 @@ func AllocateSubnetFromSubnetSet(client k8sclient.Client, apiReader k8sclient.Re
 	// Use SubnetSet uuid lock to make sure when multiple ports are created on the same SubnetSet, only one Subnet will be created
 	subnetSetLock := WLockSubnetSet(subnetSet.GetUID())
 	defer WUnlockSubnetSet(subnetSet.GetUID(), subnetSetLock)
+
+	var vpcInfoList []servicecommon.VPCResourceInfo
+	var targetSubnetParent string
+	if IsDefaultSubnetSet(subnetSet) {
+		// A default SubnetSet may retain the same UID across provider changes.
+		// Resolve the current VPC before reusing any subnet tagged with that UID.
+		nc, err := vpcService.GetVPCNetworkConfigByNamespace(subnetSet.Namespace)
+		if err != nil {
+			return "", "", nil, nil, err
+		}
+		if nc == nil || !nc.DeletionTimestamp.IsZero() {
+			return "", "", nil, nil, fmt.Errorf("no active VPCNetworkConfiguration for namespace %s", subnetSet.Namespace)
+		}
+		if nc.Spec.VPC != "" {
+			target, err := servicecommon.ParseVPCResourcePath(nc.Spec.VPC)
+			if err != nil {
+				return "", "", nil, nil, err
+			}
+			vpcInfoList = []servicecommon.VPCResourceInfo{target}
+		} else {
+			vpcInfoList = vpcService.ListVPCInfo(subnetSet.Namespace)
+		}
+		if len(vpcInfoList) == 0 {
+			return "", "", nil, nil, errors.New("no VPC found")
+		}
+		targetSubnetParent = vpcInfoList[0].GetVPCPath() + "/subnets"
+	}
 	subnetList := subnetService.GetSubnetsByIndex(servicecommon.TagScopeSubnetSetCRUID, string(subnetSet.GetUID()))
 	for _, nsxSubnet := range subnetList {
+		if targetSubnetParent != "" && (nsxSubnet == nil || nsxSubnet.Path == nil || path.Dir(*nsxSubnet.Path) != targetSubnetParent) {
+			continue
+		}
 		effectiveStaticType := ResolveEffectiveStaticIPAllocationType(rawStaticIPAllocationType, nsxSubnet, interfaceIPType)
 		canAllocate, err := subnetPortService.AllocatePortFromSubnet(nsxSubnet, false, interfaceIPType, effectiveStaticType, addressBindings)
 		if err != nil {
@@ -244,11 +275,13 @@ func AllocateSubnetFromSubnetSet(client k8sclient.Client, apiReader k8sclient.Re
 		return "", "", nil, nil, errors.New("failed to generate subnet tags")
 	}
 	log.Info("The existing subnets are not available, creating new subnet", "subnetList", subnetList, "subnetSet.Name", subnetSet.Name, "subnetSet.Namespace", subnetSet.Namespace)
-	vpcInfoList := vpcService.ListVPCInfo(subnetSet.Namespace)
-	if len(vpcInfoList) == 0 {
-		err := errors.New("no VPC found")
-		log.Error(err, "Failed to allocate Subnet")
-		return "", "", nil, nil, err
+	if vpcInfoList == nil {
+		vpcInfoList = vpcService.ListVPCInfo(subnetSet.Namespace)
+		if len(vpcInfoList) == 0 {
+			err := errors.New("no VPC found")
+			log.Error(err, "Failed to allocate Subnet")
+			return "", "", nil, nil, err
+		}
 	}
 	nsxSubnet, err := subnetService.CreateOrUpdateSubnet(subnetSet, vpcInfoList[0], tags)
 	if err != nil {

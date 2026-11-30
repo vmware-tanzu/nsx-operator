@@ -4,7 +4,6 @@ import (
 	"context"
 	"reflect"
 
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -27,13 +26,9 @@ func (h *SubnetSetHandler) Create(ctx context.Context, e event.CreateEvent, q wo
 
 func (h *SubnetSetHandler) Delete(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 	log.Debug("Requeue NetworkInfo when default SubnetSet is deleted")
-	obj := e.Object.(*v1alpha1.SubnetSet)
-	q.Add(reconcile.Request{
-		NamespacedName: types.NamespacedName{
-			Name:      obj.Namespace,
-			Namespace: obj.Namespace,
-		},
-	})
+	for _, req := range networkInfosInNamespace(ctx, h.Client, e.Object.GetNamespace()) {
+		q.Add(req)
+	}
 }
 
 func (h *SubnetSetHandler) Generic(_ context.Context, _ event.GenericEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {

@@ -8,11 +8,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
+	"github.com/vmware-tanzu/nsx-operator/pkg/mock"
 	servicecommon "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 )
 
@@ -37,8 +39,13 @@ func TestDefaultNetworksRequireReadyConfiguredBacking(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: names[0], Namespace: ns, Annotations: map[string]string{servicecommon.AnnotationAssociatedResource: "p:v:s"}},
 		Status:     v1alpha1.SubnetStatus{Conditions: ready, GatewayAddresses: []string{"192.0.2.1"}},
 	}
+	var podSubnets []*model.VpcSubnet
 	check := func(config *v1alpha1.VPCNetworkConfiguration, objects ...client.Object) error {
 		r := createNetworkInfoReconciler(objects)
+		subnetService := &mock.MockSubnetServiceProvider{}
+		subnetService.On("GetSubnetsByIndex", servicecommon.TagScopeSubnetSetCRUID, string(pod.UID)).Return(podSubnets)
+		subnetService.On("GetSubnetsByIndex", servicecommon.TagScopeSubnetSetCRUID, string(vm.UID)).Return([]*model.VpcSubnet(nil))
+		r.SubnetService = subnetService
 		return r.checkDefaultNetworks(ctx, ns, config, target, map[string]v1alpha1.IPAddressType{servicecommon.DefaultPodNetwork: v1alpha1.IPAddressTypeIPv4, servicecommon.DefaultVMNetwork: v1alpha1.IPAddressTypeIPv4})
 	}
 	require.NoError(t, check(nc, pod, vm, shared))
@@ -62,9 +69,14 @@ func TestDefaultNetworksRequireReadyConfiguredBacking(t *testing.T) {
 	// A native auto-allocated default may be ready for its first allocation with
 	// no backend subnet yet. The same set cannot satisfy an explicit shared target.
 	pod.Spec.SubnetNames, vm.Spec.SubnetNames = nil, nil
+	pod.UID, vm.UID = "pod-default", "vm-default"
 	pod.Spec.IPAddressType, vm.Spec.IPAddressType = v1alpha1.IPAddressTypeIPv4, v1alpha1.IPAddressTypeIPv4
 	require.NoError(t, check(&v1alpha1.VPCNetworkConfiguration{}, pod, vm))
 	require.Error(t, check(nc, pod, vm, shared))
+	podSubnets = []*model.VpcSubnet{{Path: servicecommon.String(target + "/subnets/s")}}
+	require.NoError(t, check(&v1alpha1.VPCNetworkConfiguration{}, pod, vm))
+	podSubnets = append(podSubnets, &model.VpcSubnet{Path: servicecommon.String("/orgs/default/projects/p/vpcs/old/subnets/s")})
+	require.ErrorContains(t, check(&v1alpha1.VPCNetworkConfiguration{}, pod, vm), "backing subnet")
 }
 
 func TestMigratedSharedDefaultPreservesExistingAutoSet(t *testing.T) {

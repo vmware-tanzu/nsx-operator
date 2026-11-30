@@ -2357,7 +2357,7 @@ func TestNetworkInfoReconciler_StartController(t *testing.T) {
 	defer patches.Reset()
 	dnsSvc, err := dns.InitializeDNSRecordService(vpcService.Service, vpcService)
 	require.NoError(t, err)
-	r := NewNetworkInfoReconciler(mockMgr, vpcService, ipblocksInfoService, dnsSvc)
+	r := NewNetworkInfoReconciler(mockMgr, vpcService, nil, ipblocksInfoService, dnsSvc)
 	err = r.StartController(mockMgr, nil)
 	assert.Nil(t, err)
 	// Sleep to make sure the patches are reset after the goroutine in StartController get executed

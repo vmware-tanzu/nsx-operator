@@ -12,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -37,31 +38,63 @@ func WatchNetworkSettings(mgr ctrl.Manager, b *builder.Builder, enqueue handler.
 	return mgr.GetClient(), nil
 }
 
-// NamespaceDefaultNetworking returns whether VPC defaults may be reconciled and
-// whether they must be checked against the target of a VDS cutover. The Namespace
-// annotation binds the VPCNetworkConfiguration. It cannot override a realized provider.
-func NamespaceDefaultNetworking(ctx context.Context, reader client.Reader, ns *corev1.Namespace) (provision, migrated bool, err error) {
+type VPCNetworkingPhase int
+
+const (
+	VPCNetworkingDisabled VPCNetworkingPhase = iota
+	VPCNetworkingBootstrap
+	VPCNetworkingActive
+)
+
+// NamespaceVPCNetworking separates realizing the VPC needed by Net Operator
+// from provisioning default networks once the effective provider is VPC.
+func NamespaceVPCNetworking(ctx context.Context, reader client.Reader, ns *corev1.Namespace) (phase VPCNetworkingPhase, migrated bool, err error) {
 	coordinated := ns.Labels[netop.NamespaceNetworkLabelKey] != ""
+	bound := ns.Annotations[config.VPCNetworkConfigAnnotation] != ""
+	fallback := VPCNetworkingDisabled
+	if !coordinated {
+		fallback = VPCNetworkingActive
+	}
 	if reader == nil {
-		return !coordinated, false, nil
+		return fallback, false, nil
 	}
 	settings := &netop.NetworkSettings{}
 	err = reader.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: "default"}, settings)
 	if apierrors.IsNotFound(err) {
-		return !coordinated, false, nil
+		if coordinated && bound {
+			return VPCNetworkingBootstrap, false, nil
+		}
+		return fallback, false, nil
 	}
 	if err != nil {
-		return false, false, err
+		return VPCNetworkingDisabled, false, err
 	}
-	if !settings.DeletionTimestamp.IsZero() || settings.Provider != netop.NetworkProviderVPC {
-		return false, false, nil
+	if !settings.DeletionTimestamp.IsZero() {
+		return VPCNetworkingDisabled, false, nil
+	}
+	if settings.Provider == netop.NetworkProviderVSphereDistributed && coordinated && bound {
+		return VPCNetworkingBootstrap, false, nil
+	}
+	if settings.Provider != netop.NetworkProviderVPC {
+		return VPCNetworkingDisabled, false, nil
 	}
 	migrated = settings.LegacyProvider == netop.NetworkProviderVSphereDistributed
-	if migrated && ns.Annotations[config.VPCNetworkConfigAnnotation] == "" {
+	if migrated && !bound {
 		// A delayed target assignment must not provision the cluster default VPC.
-		return false, true, nil
+		return VPCNetworkingDisabled, true, nil
 	}
-	return true, migrated, nil
+	return VPCNetworkingActive, migrated, nil
+}
+
+// NeedsVPCBootstrap checks the current NNC binding before realizing a VPC
+// independently of NetworkSettings. The Net Operator waits for this path.
+func NeedsVPCBootstrap(ns *corev1.Namespace, nc *v1alpha1.VPCNetworkConfiguration) bool {
+	owner := metav1.GetControllerOfNoCopy(nc)
+	return nc.Name == ns.Annotations[config.VPCNetworkConfigAnnotation] &&
+		nc.DeletionTimestamp.IsZero() &&
+		owner != nil && owner.APIVersion == netop.SchemeGroupVersion.String() &&
+		owner.Kind == "NamespaceNetworkConfiguration" && owner.Name == ns.Labels[netop.NamespaceNetworkLabelKey] &&
+		(len(nc.Status.VPCs) == 0 || nc.Status.VPCs[0].VPCPath == "")
 }
 
 // ValidateCutoverConfig checks the namespace assignment before either controller

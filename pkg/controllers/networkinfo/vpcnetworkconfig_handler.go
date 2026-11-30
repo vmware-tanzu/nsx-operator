@@ -6,6 +6,7 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -102,7 +103,8 @@ func (h *VPCNetworkConfigurationHandler) Update(ctx context.Context, e event.Upd
 	newNc := e.ObjectNew.(*v1alpha1.VPCNetworkConfiguration)
 
 	oldNc := e.ObjectOld.(*v1alpha1.VPCNetworkConfiguration)
-	if reflect.DeepEqual(oldNc.Spec, newNc.Spec) {
+	if reflect.DeepEqual(oldNc.Spec, newNc.Spec) &&
+		reflect.DeepEqual(metav1.GetControllerOfNoCopy(oldNc), metav1.GetControllerOfNoCopy(newNc)) {
 		log.Info("Skip processing VPC NetworkConfig update event", "newNc", newNc, "oldNc", oldNc)
 		return
 	}

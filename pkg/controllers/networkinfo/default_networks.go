@@ -46,6 +46,11 @@ func (r *NetworkInfoReconciler) checkDefaultNetworks(ctx context.Context, ns str
 			if autoFamilies[role] == "" || !common.IsSupersetIPAddressTypes(autoFamilies[role], existingSubnetSetFamily(ss)) {
 				return fmt.Errorf("target VPC has no compatible address space for %s/%s", ns, ss.Name)
 			}
+			for _, subnet := range r.SubnetService.GetSubnetsByIndex(servicecommon.TagScopeSubnetSetCRUID, string(ss.UID)) {
+				if subnet == nil || subnet.Path == nil || path.Dir(*subnet.Path) != vpcPath+"/subnets" {
+					return fmt.Errorf("backing subnet for %s/%s does not belong to VPC %s", ns, ss.Name, vpcPath)
+				}
+			}
 			continue
 		}
 		if ss.Spec.SubnetNames == nil || expected.Len() == 0 || len(*ss.Spec.SubnetNames) != expected.Len() {

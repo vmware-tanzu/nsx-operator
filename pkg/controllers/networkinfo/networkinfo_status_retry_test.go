@@ -28,6 +28,7 @@ import (
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/controllers/common"
+	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
 	servicecommon "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/vpc"
 )
@@ -89,11 +90,19 @@ func TestSystemAVIStatusWriteRetriesUntilRecovery(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
 	require.NoError(t, v1alpha1.AddToScheme(scheme))
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "system-uid", Annotations: map[string]string{servicecommon.AnnotationVPCNetworkConfig: "system"}}}
+	require.NoError(t, netop.AddToScheme(scheme))
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "kube-system", UID: "system-uid",
+		Labels:      map[string]string{netop.NamespaceNetworkLabelKey: "system"},
+		Annotations: map[string]string{servicecommon.AnnotationVPCNetworkConfig: "system"},
+	}}
 	nc := &v1alpha1.VPCNetworkConfiguration{
-		ObjectMeta: metav1.ObjectMeta{Name: "system"},
-		Spec:       v1alpha1.VPCNetworkConfigurationSpec{NSXProject: "/orgs/default/projects/p", VPCConnectivityProfile: "/orgs/default/projects/p/vpc-connectivity-profiles/default"},
-		Status:     v1alpha1.VPCNetworkConfigurationStatus{Conditions: []v1alpha1.Condition{{Type: v1alpha1.GatewayConnectionReady, Status: corev1.ConditionTrue}}},
+		ObjectMeta: metav1.ObjectMeta{Name: "system", OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: netop.SchemeGroupVersion.String(), Kind: "NamespaceNetworkConfiguration",
+			Name: "system", Controller: servicecommon.Bool(true),
+		}}},
+		Spec:   v1alpha1.VPCNetworkConfigurationSpec{NSXProject: "/orgs/default/projects/p", VPCConnectivityProfile: "/orgs/default/projects/p/vpc-connectivity-profiles/default"},
+		Status: v1alpha1.VPCNetworkConfigurationStatus{Conditions: []v1alpha1.Condition{{Type: v1alpha1.GatewayConnectionReady, Status: corev1.ConditionTrue}}},
 	}
 	ni := &v1alpha1.NetworkInfo{ObjectMeta: metav1.ObjectMeta{Name: "system-ni", Namespace: "kube-system"}}
 	writeErr := apierrors.NewConflict(schema.GroupResource{Group: "crd.nsx.vmware.com", Resource: "vpcnetworkconfigurations"}, "system", fmt.Errorf("concurrent update"))
@@ -122,11 +131,14 @@ func TestSystemAVIStatusWriteRetriesUntilRecovery(t *testing.T) {
 	}).Build()
 	r := createNetworkInfoReconciler(nil)
 	r.Client, r.Service.Client = c, c
+	settingsClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+	r.networkSettings = settingsClient
 	r.StatusUpdater = common.NewStatusUpdater(c, r.Service.NSXConfig, r.Recorder, MetricResType, "VPC", "NetworkInfo")
 	created := &model.Vpc{Id: servicecommon.String("system-vpc"), DisplayName: servicecommon.String("system-vpc"), Path: servicecommon.String("/orgs/default/projects/p/vpcs/system-vpc"), LoadBalancerVpcEndpoint: &model.LoadBalancerVPCEndpoint{Enabled: servicecommon.Bool(true)}}
 	profile := &model.VpcConnectivityProfile{ExternalIpBlocks: []string{"external"}, ServiceGateway: &model.VpcServiceGatewayConfig{Enable: servicecommon.Bool(true), EdgeClusterPaths: []string{"/infra/sites/default/enforcement-points/default/edge-clusters/ec"}, NatConfig: &model.VpcNatConfig{EnableDefaultSnat: servicecommon.Bool(true)}}}
 	patches := gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetLBProvider", func(_ *vpc.VPCService) (vpc.LBProvider, error) { return vpc.AVILB, nil })
 	defer patches.Reset()
+	patches.ApplyMethod(reflect.TypeOf(r.Service), "GetCurrentVPCsByNamespace", func(*vpc.VPCService, context.Context, string) []*model.Vpc { return nil })
 	patches.ApplyMethod(reflect.TypeOf(r.Service), "CreateOrUpdateVPC", func(_ *vpc.VPCService, _ context.Context, _ *v1alpha1.NetworkInfo, _ *v1alpha1.VPCNetworkConfiguration, _ vpc.LBProvider, _ bool, _ bool) (*model.Vpc, error) {
 		return created, nil
 	})
@@ -154,26 +166,35 @@ func TestSystemAVIStatusWriteRetriesUntilRecovery(t *testing.T) {
 		require.Empty(t, actual.Status.VPCs)
 	}
 	statusErr = nil
-	infoWriteErr = errors.New("NetworkInfo write failed")
 	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, common.ResultNormal, result)
+	require.Zero(t, networkInfoUpdates)
+	actual := &v1alpha1.VPCNetworkConfiguration{}
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "system"}, actual))
+	require.Equal(t, *created.Path, actual.Status.VPCs[0].VPCPath)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(ns), ns))
+	require.Empty(t, ns.Status.Conditions)
+
+	settings := &netop.NetworkSettings{ObjectMeta: metav1.ObjectMeta{Namespace: ns.Name, Name: "default"}, Provider: netop.NetworkProviderVPC}
+	require.NoError(t, settingsClient.Create(ctx, settings))
+	infoWriteErr = errors.New("NetworkInfo write failed")
+	result, err = r.Reconcile(ctx, req)
 	require.ErrorIs(t, err, infoWriteErr)
 	require.Equal(t, common.ResultRequeue, result)
 	infoWriteErr = nil
 	result, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
 	require.Equal(t, common.ResultNormal, result)
-	require.Equal(t, 5, pathWrites)
+	require.Equal(t, 6, pathWrites)
 	require.Equal(t, 2, networkInfoUpdates)
-	actual := &v1alpha1.VPCNetworkConfiguration{}
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "system"}, actual))
 	require.Equal(t, subnetPath, actual.Status.VPCs[0].AVISESubnetPath)
 
 	// A retained NetworkInfo must respond to the effective provider even when its
 	// VPC binding and NetworkInfo identity are already present.
-	require.NoError(t, netop.AddToScheme(scheme))
-	settings := &netop.NetworkSettings{ObjectMeta: metav1.ObjectMeta{Namespace: ns.Name, Name: "default"}, Provider: netop.NetworkProviderVSphereDistributed}
-	settingsClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(settings).Build()
-	r.networkSettings = settingsClient
+	settings.Provider = netop.NetworkProviderVSphereDistributed
+	require.NoError(t, settingsClient.Update(ctx, settings))
 	writes := pathWrites
 	_, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
@@ -192,4 +213,34 @@ func TestSystemAVIStatusWriteRetriesUntilRecovery(t *testing.T) {
 		}
 	}
 	t.Fatal("missing namespace readiness after provider cutover")
+}
+
+func TestRestoreReconcilesManagedVPCBeforeControllerSetup(t *testing.T) {
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "team", Labels: map[string]string{netop.NamespaceNetworkLabelKey: "configuration"},
+		Annotations: map[string]string{servicecommon.AnnotationVPCNetworkConfig: "configuration"},
+	}}
+	target := &v1alpha1.VPCNetworkConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "configuration"}}
+	system := &v1alpha1.VPCNetworkConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "system"},
+		Status:     v1alpha1.VPCNetworkConfigurationStatus{Conditions: []v1alpha1.Condition{{Type: v1alpha1.GatewayConnectionReady, Status: corev1.ConditionTrue}}},
+	}
+	info := &v1alpha1.NetworkInfo{
+		ObjectMeta: metav1.ObjectMeta{Name: "retained", Namespace: ns.Name},
+		VPCs:       []v1alpha1.VPCState{{Name: "vpc", DefaultSNATIP: "192.0.2.1"}},
+	}
+	r := createNetworkInfoReconciler([]client.Object{ns, target, system, info})
+	backendErr := errors.New("VPC restore failed")
+	patches := gomonkey.ApplyMethod(reflect.TypeOf(r.Service.NSXClient), "NSXCheckVersion", func(*nsx.Client, int) bool { return true })
+	defer patches.Reset()
+	patches.ApplyMethod(reflect.TypeOf(r.Service), "GetCurrentVPCsByNamespace", func(*vpc.VPCService, context.Context, string) []*model.Vpc { return nil })
+	patches.ApplyMethod(reflect.TypeOf(r.Service), "GetLBProvider", func(*vpc.VPCService) (vpc.LBProvider, error) { return vpc.AVILB, nil })
+	patches.ApplyMethod(reflect.TypeOf(r.Service), "CreateOrUpdateVPC", func(_ *vpc.VPCService, _ context.Context, obj *v1alpha1.NetworkInfo, nc *v1alpha1.VPCNetworkConfiguration, _ vpc.LBProvider, _ bool, restore bool) (*model.Vpc, error) {
+		require.True(t, restore)
+		require.Equal(t, target.Name, nc.Name)
+		require.Equal(t, info.VPCs, obj.VPCs)
+		return nil, backendErr
+	})
+	require.ErrorContains(t, r.RestoreReconcile(), backendErr.Error())
+	require.False(t, r.restoreMode)
 }

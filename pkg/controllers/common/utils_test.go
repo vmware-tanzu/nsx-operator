@@ -256,6 +256,52 @@ func TestAllocateSubnetFromSubnetSet(t *testing.T) {
 	}
 }
 
+func TestAllocateDefaultSubnetFromCurrentVPC(t *testing.T) {
+	const vpcPath = "/orgs/default/projects/project/vpcs/target"
+	vpcInfo, err := servicecommon.ParseVPCResourcePath(vpcPath)
+	require.NoError(t, err)
+	subnetSet := &v1alpha1.SubnetSet{ObjectMeta: metav1.ObjectMeta{
+		Name: servicecommon.DefaultVMSubnetSet, Namespace: "team", UID: "retained",
+	}}
+	old := &model.VpcSubnet{Path: servicecommon.String("/orgs/default/projects/project/vpcs/source/subnets/old")}
+	target := &model.VpcSubnet{Path: servicecommon.String(vpcInfo.GetVPCPath() + "/subnets/current")}
+	for _, tc := range []struct {
+		name    string
+		subnets []*model.VpcSubnet
+		create  bool
+	}{
+		{name: "reuse target subnet", subnets: []*model.VpcSubnet{old, target}},
+		{name: "create in target VPC", subnets: []*model.VpcSubnet{old, {}}, create: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vpcService := &pkg_mock.MockVPCServiceProvider{}
+			subnetService := &pkg_mock.MockSubnetServiceProvider{}
+			portService := &pkg_mock.MockSubnetPortServiceProvider{}
+			nc := &v1alpha1.VPCNetworkConfiguration{Spec: v1alpha1.VPCNetworkConfigurationSpec{VPC: vpcPath}}
+			vpcService.On("GetVPCNetworkConfigByNamespace", subnetSet.Namespace).Return(nc, nil).Once()
+			subnetService.On("GetSubnetsByIndex", servicecommon.TagScopeSubnetSetCRUID, string(subnetSet.UID)).Return(tc.subnets).Once()
+			if tc.create {
+				subnetService.On("GenerateSubnetNSTags").Once()
+				subnetService.On("CreateOrUpdateSubnet", subnetSet, vpcInfo, []model.Tag{}).Return(target, nil).Once()
+			}
+			portService.On("AllocatePortFromSubnet", target, false, v1alpha1.IPAddressTypeIPv4, mock.Anything, mock.Anything).Return(true, nil).Once()
+
+			path, _, _, _, err := AllocateSubnetFromSubnetSet(nil, nil, subnetSet, vpcService, subnetService, portService, v1alpha1.IPAddressTypeIPv4, "", nil)
+			require.NoError(t, err)
+			require.Equal(t, *target.Path, path)
+			mock.AssertExpectationsForObjects(t, vpcService, subnetService, portService)
+		})
+	}
+	t.Run("wait for the bound configuration", func(t *testing.T) {
+		vpcService := &pkg_mock.MockVPCServiceProvider{}
+		vpcService.On("GetVPCNetworkConfigByNamespace", subnetSet.Namespace).Return(nil, nil).Once()
+		path, _, _, _, err := AllocateSubnetFromSubnetSet(nil, nil, subnetSet, vpcService, nil, nil, v1alpha1.IPAddressTypeIPv4, "", nil)
+		require.ErrorContains(t, err, "no active VPCNetworkConfiguration")
+		require.Empty(t, path)
+		vpcService.AssertExpectations(t)
+	})
+}
+
 func TestGetDefaultSubnetSetByNamespace(t *testing.T) {
 	mockCtl := gomock.NewController(t)
 	k8sClient := mock_client.NewMockClient(mockCtl)

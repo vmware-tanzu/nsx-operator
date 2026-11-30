@@ -193,6 +193,11 @@ func TestPredicateFuncsVPCNetworkConfig_CreateFunc(t *testing.T) {
 }
 
 func TestPredicateFuncsVPCNetworkConfig_UpdateFunc(t *testing.T) {
+	unowned := createTestVPCNetworkConfiguration("adopted", nil)
+	adopted := unowned.DeepCopy()
+	controller := true
+	adopted.OwnerReferences = []metav1.OwnerReference{{Kind: "NamespaceNetworkConfiguration", Name: "target", Controller: &controller}}
+
 	// Test cases
 	tests := []struct {
 		name     string
@@ -212,6 +217,7 @@ func TestPredicateFuncsVPCNetworkConfig_UpdateFunc(t *testing.T) {
 			newObj:   createTestVPCNetworkConfiguration("test-vpc-net-config", []string{"/orgs/default/projects/proj-1/vpcs/vpc-1/subnets/subnet-1"}),
 			expected: false,
 		},
+		{name: "controller owner changed", oldObj: unowned, newObj: adopted, expected: true},
 	}
 
 	for _, tt := range tests {

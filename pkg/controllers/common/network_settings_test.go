@@ -17,20 +17,23 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/config"
 )
 
-func TestNamespaceDefaultNetworking(t *testing.T) {
+func TestNamespaceVPCNetworking(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, netop.AddToScheme(scheme))
 	for _, tc := range []struct {
-		name                                   string
-		provider, legacy                       netop.NetworkProvider
-		associated, bound, provision, migrated bool
+		name                        string
+		provider, legacy            netop.NetworkProvider
+		associated, bound, migrated bool
+		phase                       VPCNetworkingPhase
 	}{
-		{name: "old native namespace", provision: true},
-		{name: "coordinated but not yet propagated", associated: true, bound: true},
+		{name: "old native namespace", phase: VPCNetworkingActive},
+		{name: "coordinated but not yet bound", associated: true},
+		{name: "coordinated but not yet propagated", associated: true, bound: true, phase: VPCNetworkingBootstrap},
 		{name: "VDS with prepared target", provider: netop.NetworkProviderVSphereDistributed, bound: true},
-		{name: "native VPC", provider: netop.NetworkProviderVPC, provision: true},
+		{name: "VDS with coordinated target", provider: netop.NetworkProviderVSphereDistributed, associated: true, bound: true, phase: VPCNetworkingBootstrap},
+		{name: "native VPC", provider: netop.NetworkProviderVPC, phase: VPCNetworkingActive},
 		{name: "VDS cutover waiting for target", provider: netop.NetworkProviderVPC, legacy: netop.NetworkProviderVSphereDistributed, migrated: true},
-		{name: "VDS cutover", provider: netop.NetworkProviderVPC, legacy: netop.NetworkProviderVSphereDistributed, bound: true, provision: true, migrated: true},
+		{name: "VDS cutover", provider: netop.NetworkProviderVPC, legacy: netop.NetworkProviderVSphereDistributed, bound: true, phase: VPCNetworkingActive, migrated: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team"}}
@@ -44,9 +47,9 @@ func TestNamespaceDefaultNetworking(t *testing.T) {
 			if tc.provider != "" {
 				b = b.WithObjects(&netop.NetworkSettings{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: ns.Name}, Provider: tc.provider, LegacyProvider: tc.legacy})
 			}
-			provision, migrated, err := NamespaceDefaultNetworking(context.Background(), b.Build(), ns)
+			phase, migrated, err := NamespaceVPCNetworking(context.Background(), b.Build(), ns)
 			require.NoError(t, err)
-			require.Equal(t, tc.provision, provision)
+			require.Equal(t, tc.phase, phase)
 			require.Equal(t, tc.migrated, migrated)
 		})
 	}

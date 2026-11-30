@@ -273,7 +273,7 @@ func startServiceController(mgr manager.Manager, nsxClient *nsx.Client) {
 		subnetSetReconcile = subnetset.NewSubnetSetReconciler(reconcilerMgr, subnetService, subnetPortService, vpcService, subnetBindingService)
 		reconcilerList = append(
 			reconcilerList,
-			networkinfocontroller.NewNetworkInfoReconciler(reconcilerMgr, vpcService, ipblocksInfoService, dnsRecordService),
+			networkinfocontroller.NewNetworkInfoReconciler(reconcilerMgr, vpcService, subnetService, ipblocksInfoService, dnsRecordService),
 			namespacecontroller.NewNamespaceReconciler(reconcilerMgr, cf, vpcService, subnetService, subnetPortService),
 			subnet.NewSubnetReconciler(reconcilerMgr, subnetService, subnetPortService, vpcService, subnetBindingService),
 			subnetSetReconcile,

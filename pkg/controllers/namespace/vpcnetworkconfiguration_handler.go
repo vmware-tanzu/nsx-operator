@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -53,11 +54,8 @@ var PredicateFuncsVPCNetworkConfig = predicate.Funcs{
 	UpdateFunc: func(e event.UpdateEvent) bool {
 		oldObj := e.ObjectOld.(*v1alpha1.VPCNetworkConfiguration)
 		newObj := e.ObjectNew.(*v1alpha1.VPCNetworkConfiguration)
-		if reflect.DeepEqual(oldObj.Spec.Subnets, newObj.Spec.Subnets) {
-			log.Debug("Subnets in VPCNetworkConfiguration are not changed, skip processing", "name", oldObj.Name)
-			return false
-		}
-		return true
+		return !reflect.DeepEqual(oldObj.Spec.Subnets, newObj.Spec.Subnets) ||
+			!reflect.DeepEqual(metav1.GetControllerOfNoCopy(oldObj), metav1.GetControllerOfNoCopy(newObj))
 	},
 	DeleteFunc: func(e event.DeleteEvent) bool {
 		return false

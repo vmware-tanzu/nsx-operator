@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"path"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	stderrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	corev1 "k8s.io/api/core/v1"
@@ -129,6 +131,7 @@ type NetworkInfoReconciler struct {
 	Client              client.Client
 	Scheme              *apimachineryruntime.Scheme
 	Service             *vpc.VPCService
+	SubnetService       commonservice.SubnetServiceProvider
 	DNSRecordService    dnsZoneSyncer
 	IPBlocksInfoService *ipblocksinfo.IPBlocksInfoService
 	Recorder            record.EventRecorder
@@ -314,20 +317,57 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		log.Debug("Skip NetworkInfo create/update for terminating Namespace", "Namespace", req.Namespace)
 		return common.ResultNormal, nil
 	}
-	provision, migrated, err := common.NamespaceDefaultNetworking(ctx, r.networkSettings, ns)
-	if err != nil || !provision {
-		return common.ResultNormal, err
+	phase, migrated := common.VPCNetworkingActive, false
+	// Restore runs before controller setup and works from the previously
+	// realized NetworkInfo objects selected by getRestoreList.
+	if !r.restoreMode {
+		var err error
+		phase, migrated, err = common.NamespaceVPCNetworking(ctx, r.networkSettings, ns)
+		if err != nil || phase == common.VPCNetworkingDisabled {
+			return common.ResultNormal, err
+		}
+	}
+	bootstrap := phase == common.VPCNetworkingBootstrap
+	updateNetworkInfoOnError := setNetworkInfoVPCStatusWithError
+	if bootstrap {
+		updateNetworkInfoOnError = nil
+	}
+	setNetworkReady := func(condition *corev1.NamespaceCondition) {
+		if !bootstrap {
+			setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, condition)
+		}
 	}
 	nc, err := r.getNetworkConfig(ctx, networkInfoCR)
 	if err != nil {
-		r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "", setNetworkInfoVPCStatusWithError, nil)
-		setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCNetCfgGetError.getNSNetworkCondition(err))
+		r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "", updateNetworkInfoOnError, nil)
+		setNetworkReady(nsMsgVPCNetCfgGetError.getNSNetworkCondition(err))
 		return common.ResultRequeueAfter10sec, err
+	}
+	if bootstrap {
+		if !common.NeedsVPCBootstrap(ns, nc) {
+			return common.ResultNormal, nil
+		}
+		if !vpc.IsPreCreatedVPC(nc) {
+			// Dynamic VPCs are reused by namespace UID. Permit a retry of a
+			// compatible partial bootstrap, and keep established VPCs intact.
+			if len(networkInfoCR.VPCs) > 0 {
+				return common.ResultRequeueAfter10sec, fmt.Errorf("cannot bootstrap %s over an established VPC in namespace %s", nc.Name, ns.Name)
+			}
+			if ns.Annotations[commonservice.AnnotationSharedVPCNamespace] == "" {
+				if existing := r.Service.GetCurrentVPCsByNamespace(ctx, ns.Name); len(existing) > 0 {
+					current := existing[0]
+					if current.Path == nil || path.Dir(path.Dir(*current.Path)) != nc.Spec.NSXProject ||
+						!sets.New(current.PrivateIps...).Equal(sets.New(nc.Spec.PrivateIPs...)) {
+						return common.ResultRequeueAfter10sec, fmt.Errorf("existing VPC does not match bootstrap configuration %s for namespace %s", nc.Name, ns.Name)
+					}
+				}
+			}
+		}
 	}
 
 	if migrated {
 		if err := common.ValidateCutoverConfig(ns, nc); err != nil {
-			setNSNetworkReadyCondition(ctx, r.Client, ns.Name, nsMsgVPCNetCfgGetError.getNSNetworkCondition(err))
+			setNetworkReady(nsMsgVPCNetCfgGetError.getNSNetworkCondition(err))
 			return common.ResultRequeueAfter10sec, err
 		}
 	}
@@ -340,8 +380,8 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	systemVpcNetCfg := &v1alpha1.VPCNetworkConfiguration{}
 	err = r.Client.Get(ctx, types.NamespacedName{Name: commonservice.SystemVPCNetworkConfigurationName}, systemVpcNetCfg)
 	if err != nil {
-		r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "Failed to get system VPCNetworkConfiguration", setNetworkInfoVPCStatusWithError, nil)
-		setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgSystemVPCNetCfgNotFound.getNSNetworkCondition(err))
+		r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "Failed to get system VPCNetworkConfiguration", updateNetworkInfoOnError, nil)
+		setNetworkReady(nsMsgSystemVPCNetCfgNotFound.getNSNetworkCondition(err))
 		return common.ResultRequeueAfter10sec, err
 	}
 
@@ -355,7 +395,7 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		// Retry after 60s if the gateway connection is not ready in system VPC.
 		if ncName != commonservice.SystemVPCNetworkConfigurationName {
 			log.Info("Skipping reconciliation due to unready system gateway connection and service cluster", "NetworkInfo", req.NamespacedName)
-			setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCConnectionNotReady.getNSNetworkCondition())
+			setNetworkReady(nsMsgVPCConnectionNotReady.getNSNetworkCondition())
 			return common.ResultRequeueAfter60sec, nil
 		}
 
@@ -363,8 +403,8 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		connectionStatus, err := r.Service.ValidateConnectionStatus(nc, nc.Spec.VPCConnectivityProfile)
 		if err != nil {
 			log.Error(err, "Failed to get the connection status")
-			r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, fmt.Sprintf("Failed to validate the edge and gateway connection, Project: %s", nc.Spec.NSXProject), setNetworkInfoVPCStatusWithError, nil)
-			setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCGwConnectionGetError.getNSNetworkCondition(err))
+			r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, fmt.Sprintf("Failed to validate the edge and gateway connection, Project: %s", nc.Spec.NSXProject), updateNetworkInfoOnError, nil)
+			setNetworkReady(nsMsgVPCGwConnectionGetError.getNSNetworkCondition(err))
 			return common.ResultRequeueAfter10sec, err
 		}
 		log.Info("Got the connection status", "status", connectionStatus)
@@ -417,8 +457,8 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	createdVpc, err := r.Service.CreateOrUpdateVPC(ctx, networkInfoCR, nc, lbProvider, serviceClusterReady, r.restoreMode)
 	if err != nil {
 		cond := r.getVPCCreationFailureCondition(err)
-		r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, cond.Message, setNetworkInfoVPCStatusWithError, nil)
-		setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, cond)
+		r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, cond.Message, updateNetworkInfoOnError, nil)
+		setNetworkReady(cond)
 		return common.ResultRequeueAfter10sec, err
 	}
 
@@ -431,15 +471,15 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		vpcPath := *createdVpc.Path
 		vpcConnectivityProfilePath, err = r.Service.GetVpcConnectivityProfilePathByVpcPath(vpcPath)
 		if err != nil {
-			r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, fmt.Sprintf("Failed to get VPC connectivity profile path %s", vpcPath), setNetworkInfoVPCStatusWithError, nil)
+			r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, fmt.Sprintf("Failed to get VPC connectivity profile path %s", vpcPath), updateNetworkInfoOnError, nil)
 			return common.ResultRequeueAfter10sec, err
 		}
 		// Retrieve NSX lbs path if Supervisor is configuring with NSX LB.
 		if lbProvider == vpc.NSXLB && len(vpcConnectivityProfilePath) > 0 {
 			nsxLBSPath, err = r.Service.GetLBSsFromNSXByVPC(vpcPath)
 			if err != nil {
-				r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, fmt.Sprintf("Failed to get NSX LBS path with pre-created VPC %s", vpcPath), setNetworkInfoVPCStatusWithError, nil)
-				setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCNsxLBSNotReady.getNSNetworkCondition(err))
+				r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, fmt.Sprintf("Failed to get NSX LBS path with pre-created VPC %s", vpcPath), updateNetworkInfoOnError, nil)
+				setNetworkReady(nsMsgVPCNsxLBSNotReady.getNSNetworkCondition(err))
 				return common.ResultRequeueAfter10sec, err
 			}
 		}
@@ -454,8 +494,8 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	var networkStack v1alpha1.NetworkStackType
 	networkStack, err = r.Service.GetNetworkStackFromNC(nc)
 	if err != nil {
-		r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "Failed to get Network Stack", setNetworkInfoVPCStatusWithError, nil)
-		setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCGetExtIPBlockError.getNSNetworkCondition(err))
+		r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "Failed to get Network Stack", updateNetworkInfoOnError, nil)
+		setNetworkReady(nsMsgVPCGetExtIPBlockError.getNSNetworkCondition(err))
 		return common.ResultRequeueAfter10sec, err
 	}
 
@@ -469,8 +509,8 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		} else {
 			vpcConnectivityProfile, err = r.Service.GetVpcConnectivityProfile(nc, vpcConnectivityProfilePath)
 			if err != nil {
-				r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "Failed to get VPC connectivity profile", setNetworkInfoVPCStatusWithError, nil)
-				setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCGetExtIPBlockError.getNSNetworkCondition(err))
+				r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "Failed to get VPC connectivity profile", updateNetworkInfoOnError, nil)
+				setNetworkReady(nsMsgVPCGetExtIPBlockError.getNSNetworkCondition(err))
 				return common.ResultRequeueAfter10sec, err
 			}
 		}
@@ -505,8 +545,8 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 					LoadBalancerIPAddresses: "",
 					PrivateIPs:              privateIPs,
 				}
-				r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, fmt.Sprintf("Failed to read default SNAT IP from VPC: %s", *createdVpc.Id), setNetworkInfoVPCStatusWithError, state)
-				setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCDefaultSNATIPGetError.getNSNetworkCondition(err))
+				r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, fmt.Sprintf("Failed to read default SNAT IP from VPC: %s", *createdVpc.Id), updateNetworkInfoOnError, state)
+				setNetworkReady(nsMsgVPCDefaultSNATIPGetError.getNSNetworkCondition(err))
 				return common.ResultRequeueAfter10sec, err
 			}
 		}
@@ -532,7 +572,7 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			autoFamilies[commonservice.DefaultPodNetwork] = r.Service.NSXConfig.K8sConfig.GetIPAddressType()
 		}
 	}
-	if namespaceType == common.NormalNs {
+	if namespaceType == common.NormalNs && !bootstrap {
 		// Check private cidr to determine if create default SubnetSet for VM
 		hasPrivateCidr := len(privateIPs) > 0
 		var hasIPv6Blocks bool
@@ -545,8 +585,8 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		autoFamilies[commonservice.DefaultVMNetwork] = autoCreatedVMIPAddressType
 		log.Debug("IPAddressType for vm default SubnetSet is calculated", "autoCreatedVMIPAddressType", autoCreatedVMIPAddressType, "Namespace", req.Namespace)
 		if err := r.updateDefaultSubnetSet(ctx, commonservice.DefaultVMNetwork, req.Namespace, nc, hasVMDefaultSubnets(nc.Spec.Subnets), autoCreatedVMIPAddressType, migrated); err != nil {
-			r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "Failed to create or update default SubnetSet for VM", setNetworkInfoVPCStatusWithError, nil)
-			setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCCreateUpdateError.getNSNetworkCondition(err))
+			r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "Failed to create or update default SubnetSet for VM", updateNetworkInfoOnError, nil)
+			setNetworkReady(nsMsgVPCCreateUpdateError.getNSNetworkCondition(err))
 			return common.ResultNormal, err
 		}
 		// Check privatetgw IP blocks to determine if create default SubnetSet for Pod
@@ -556,8 +596,8 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			autoFamilies[commonservice.DefaultPodNetwork] = autoCreatedPodIPAddressType
 			log.Debug("IPAddressType for pod default SubnetSet is calculated", "autoCreatedPodIPAddressType", autoCreatedPodIPAddressType, "Namespace", req.Namespace)
 			if err := r.updateDefaultSubnetSet(ctx, commonservice.DefaultPodNetwork, req.Namespace, nc, hasPodDefaultSubnets(nc.Spec.Subnets), autoCreatedPodIPAddressType, migrated); err != nil {
-				r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "Failed to create or update default SubnetSet for Pod", setNetworkInfoVPCStatusWithError, nil)
-				setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCCreateUpdateError.getNSNetworkCondition(err))
+				r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "Failed to create or update default SubnetSet for Pod", updateNetworkInfoOnError, nil)
+				setNetworkReady(nsMsgVPCCreateUpdateError.getNSNetworkCondition(err))
 				return common.ResultNormal, err
 			}
 		}
@@ -577,8 +617,8 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				LoadBalancerIPAddresses: "",
 				PrivateIPs:              privateIPs,
 			}
-			r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, fmt.Sprintf("Failed to read AVI LB Subnet path and CIDR, VPC: %s", *createdVpc.Id), setNetworkInfoVPCStatusWithError, state)
-			setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCAviSubnetError.getNSNetworkCondition(err))
+			r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, fmt.Sprintf("Failed to read AVI LB Subnet path and CIDR, VPC: %s", *createdVpc.Id), updateNetworkInfoOnError, state)
+			setNetworkReady(nsMsgVPCAviSubnetError.getNSNetworkCondition(err))
 			return common.ResultRequeueAfter10sec, err
 		}
 		lbIP = primaryLBIP(aviCIDRs)
@@ -595,8 +635,8 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				LoadBalancerIPAddresses: "",
 				PrivateIPs:              privateIPs,
 			}
-			r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, fmt.Sprintf("Failed to read NSX LB Subnet path and CIDR, VPC: %s", *createdVpc.Id), setNetworkInfoVPCStatusWithError, state)
-			setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCNSXLBSNATIPError.getNSNetworkCondition(err))
+			r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, fmt.Sprintf("Failed to read NSX LB Subnet path and CIDR, VPC: %s", *createdVpc.Id), updateNetworkInfoOnError, state)
+			setNetworkReady(nsMsgVPCNSXLBSNATIPError.getNSNetworkCondition(err))
 			return common.ResultRequeueAfter10sec, err
 		}
 		lbIP = primaryLBIP(nsxLBSNATIPs)
@@ -612,7 +652,7 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		NetworkStack:            networkStack,
 	}
 
-	syncDNSZones := r.DNSRecordService != nil && len(nc.Spec.DNSZones) > 0
+	syncDNSZones := !bootstrap && r.DNSRecordService != nil && len(nc.Spec.DNSZones) > 0
 	var allowedDNSRecordDomains []string
 	if syncDNSZones {
 		// Serialize the DNS snapshot with its NetworkInfo status update below.
@@ -620,8 +660,8 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		defer r.dnsZoneSyncMu.Unlock()
 		zoneMap, zoneSyncErr := r.DNSRecordService.SyncDNSZonesByVpcNetworkConfig(nc)
 		if zoneSyncErr != nil {
-			r.StatusUpdater.UpdateFail(ctx, networkInfoCR, zoneSyncErr, "Failed to sync DNS zones for VPC network configuration", setNetworkInfoVPCStatusWithError, state)
-			setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCDNSZonesSyncError.getNSNetworkCondition(zoneSyncErr))
+			r.StatusUpdater.UpdateFail(ctx, networkInfoCR, zoneSyncErr, "Failed to sync DNS zones for VPC network configuration", updateNetworkInfoOnError, state)
+			setNetworkReady(nsMsgVPCDNSZonesSyncError.getNSNetworkCondition(zoneSyncErr))
 			return common.ResultRequeueAfter10sec, zoneSyncErr
 		}
 		var missingDNSZones []string
@@ -648,6 +688,9 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		// this status write and only then update NetworkInfo.
 		r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "Failed to update VPCNetworkConfiguration status", nil)
 		return common.ResultRequeue, err
+	}
+	if bootstrap {
+		return common.ResultNormal, nil
 	}
 	if err := setNetworkInfoVPCStatus(r.Client, ctx, networkInfoCR, metav1.Now(), state, allowedDNSRecordDomains); err != nil {
 		r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "Failed to persist NetworkInfo VPC state", nil)
@@ -766,7 +809,9 @@ func (r *NetworkInfoReconciler) setupWithManager(mgr ctrl.Manager) error {
 			UpdateFunc: func(e event.UpdateEvent) bool {
 				oldBinding := e.ObjectOld.GetAnnotations()[commonservice.AnnotationVPCNetworkConfig]
 				newBinding := e.ObjectNew.GetAnnotations()[commonservice.AnnotationVPCNetworkConfig]
-				return newBinding != "" && oldBinding != newBinding && config.IsVPCNamespace(e.ObjectNew.(*corev1.Namespace))
+				oldNNC := e.ObjectOld.GetLabels()[netop.NamespaceNetworkLabelKey]
+				newNNC := e.ObjectNew.GetLabels()[netop.NamespaceNetworkLabelKey]
+				return newBinding != "" && (oldBinding != newBinding || oldNNC != newNNC) && config.IsVPCNamespace(e.ObjectNew.(*corev1.Namespace))
 			},
 		}))
 	}
@@ -1242,6 +1287,7 @@ func (r *NetworkInfoReconciler) RestoreReconcile() error {
 	}
 	var errorList []error
 	r.restoreMode = true
+	defer func() { r.restoreMode = false }()
 	for _, key := range restoreList {
 		result, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
 		if err != nil || common.IsReconcileResultRequeue(result) {
@@ -1316,10 +1362,11 @@ func (r *NetworkInfoReconciler) StartController(mgr ctrl.Manager, _ webhook.Serv
 	return nil
 }
 
-func NewNetworkInfoReconciler(mgr ctrl.Manager, vpcService *vpc.VPCService, ipblocksInfoService *ipblocksinfo.IPBlocksInfoService, dnsRecordService dnsZoneSyncer) *NetworkInfoReconciler {
+func NewNetworkInfoReconciler(mgr ctrl.Manager, vpcService *vpc.VPCService, subnetService commonservice.SubnetServiceProvider, ipblocksInfoService *ipblocksinfo.IPBlocksInfoService, dnsRecordService dnsZoneSyncer) *NetworkInfoReconciler {
 	networkInfoReconciler := &NetworkInfoReconciler{
 		Client:           mgr.GetClient(),
 		Scheme:           mgr.GetScheme(),
+		SubnetService:    subnetService,
 		DNSRecordService: dnsRecordService,
 		Recorder:         mgr.GetEventRecorderFor("networkinfo-controller"), //nolint:staticcheck // record.EventRecorder; StatusUpdater not on events.EventRecorder yet
 	}
