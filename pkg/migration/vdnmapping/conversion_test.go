@@ -1,0 +1,166 @@
+// Copyright © 2026 Broadcom, Inc. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package vdnmapping
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
+	vapierrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/nsxworkflow"
+	nsx "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
+)
+
+type conversionWorkflows struct {
+	current model.DvpgToSubnetWorkflow
+	puts    []string
+}
+
+func (f *conversionWorkflows) GetStatus(_ context.Context, workflowID string) (model.DvpgToSubnetWorkflow, error) {
+	if ptr.Deref(f.current.Id, "") != workflowID {
+		return model.DvpgToSubnetWorkflow{}, &vapierrors.NotFound{}
+	}
+	return f.current, nil
+}
+
+func (f *conversionWorkflows) Put(_ context.Context, workflow model.DvpgToSubnetWorkflow) error {
+	f.current = workflow
+	f.puts = append(f.puts, *workflow.DesiredState)
+	if *workflow.DesiredState == nsxworkflow.DesiredStateConversion {
+		return errors.New("response lost after conversion was submitted")
+	}
+	return nil
+}
+
+type conversionSettings struct {
+	path   string
+	tagged bool
+	writes int
+}
+
+func (s *conversionSettings) Find(context.Context, model.Tag) ([]model.VpcSubnetPortSetting, error) {
+	if !s.tagged {
+		return nil, nil
+	}
+	return []model.VpcSubnetPortSetting{{Path: &s.path}}, nil
+}
+
+func (s *conversionSettings) EnsureTag(_ context.Context, path, _ string, _ model.Tag, write bool) (bool, error) {
+	if path != s.path {
+		return false, errors.New("unexpected PortSetting")
+	}
+	if !s.tagged && write {
+		s.tagged = true
+		s.writes++
+		return false, nil
+	}
+	return s.tagged, nil
+}
+
+func conversionRequest() DVPGConversion {
+	return DVPGConversion{VCenterUUID: "vc-1", DVPGID: "dvportgroup-1", SubnetPath: targetPath,
+		Workflow: model.DvpgToSubnetWorkflow{
+			VpcPath: ptr.To("/orgs/default/projects/workload/vpcs/target"), VdsRef: ptr.To("cm-1:dvs-1"),
+			DvpgSpec: []model.DvpgToSubnetDvpgSpec{{DvpgRef: ptr.To("cm-1:dvportgroup-1"),
+				SubnetConfig: &model.DvpgToSubnetConfig{SubnetId: ptr.To("vlan-120")},
+				DistributedVlanConnectionConfig: &model.DvpgToSubnetDistributedVlanConnectionConfig{
+					DistributedVlanConnectionId: ptr.To("dvc-1"),
+				},
+			}},
+		},
+	}
+}
+
+func TestConverterRecoversLostConversionResponseAndReusesTag(t *testing.T) {
+	ctx := context.Background()
+	workflows := &conversionWorkflows{}
+	settings := &conversionSettings{path: targetPath + "/port-settings/dvpg-1"}
+	converter := Converter{Workflows: workflows, PortSettings: settings}
+	request := conversionRequest()
+	first, err := converter.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.NotEmpty(t, first.WorkflowID)
+	require.Empty(t, first.PortSettingPath)
+	require.Equal(t, []string{nsxworkflow.DesiredStatePlan}, workflows.puts)
+
+	workflows.current.Revision = ptr.To(int64(2))
+	workflows.current.ConversionPayload = &model.OrgRoot{}
+	workflows.current.WorkflowState = &model.DvpgToSubnetWorkflowState{Status: ptr.To("SUCCESS")}
+	_, err = converter.Reconcile(ctx, request)
+	require.ErrorContains(t, err, "response lost")
+	// A fresh process sees the existing conversion before deciding to write.
+	restarted := Converter{Workflows: workflows, PortSettings: settings}
+	pending, err := restarted.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Equal(t, first.WorkflowID, pending.WorkflowID)
+	require.Empty(t, pending.PortSettingPath)
+
+	workflows.current.WorkflowState = &model.DvpgToSubnetWorkflowState{Status: ptr.To("SUCCESS"), MigrationStatus: &model.DvpgToSubnetMigrationStatus{
+		NsxObject: []model.DvpgToSubnetNsxObjectMigrationStatus{{PolicyPath: &settings.path, ResourceType: ptr.To("PortConfig"), State: ptr.To("COMPLETED")}},
+	}}
+	_, err = restarted.Reconcile(ctx, request)
+	require.NoError(t, err)
+	reused, err := restarted.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Equal(t, settings.path, reused.PortSettingPath)
+	require.Equal(t, 1, settings.writes)
+	require.Equal(t, []string{nsxworkflow.DesiredStatePlan, nsxworkflow.DesiredStateConversion}, workflows.puts)
+}
+
+func TestConverterRejectsTaggedSettingOnAnotherSubnet(t *testing.T) {
+	workflows := &conversionWorkflows{}
+	settings := &conversionSettings{tagged: true, path: targetPath + "-different/port-settings/dvpg-1"}
+	converter := Converter{Workflows: workflows, PortSettings: settings}
+	_, err := converter.Reconcile(context.Background(), conversionRequest())
+	require.ErrorContains(t, err, "outside expected Subnet")
+	require.Empty(t, workflows.puts)
+}
+
+func TestPreparerWaitsForCurrentLinkReadiness(t *testing.T) {
+	ctx := context.Background()
+	dvpg := conversionRequest()
+	source := &netop.VSphereDistributedNetwork{ObjectMeta: metav1.ObjectMeta{Name: "source", UID: "source-uid"}}
+	source.Spec.PortGroupID = dvpg.DVPGID
+	subnet := &vpc.Subnet{
+		ObjectMeta: metav1.ObjectMeta{Name: "staging-alias", Namespace: StagingNamespace,
+			Annotations: map[string]string{nsx.AnnotationAssociatedResource: "workload:target:vlan-120"}},
+		Status: vpc.SubnetStatus{Shared: true, Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}}},
+	}
+	publisher, kube, _ := testPublisher(t, source, subnet)
+	settings := &conversionSettings{tagged: true, path: targetPath + "/port-settings/dvpg-1"}
+	preparer := Preparer{Publisher: publisher, Converter: &Converter{Workflows: &conversionWorkflows{}, PortSettings: settings}}
+	plan := VDNPlan{SourceName: source.Name, SourceUID: source.UID, DVPGs: []DVPGConversion{dvpg}}
+	pending, err := preparer.Reconcile(ctx, plan)
+	require.NoError(t, err)
+	require.False(t, pending.Ready)
+
+	link, err := newLink(Mapping{SourceName: source.Name, SourceUID: source.UID, SubnetPath: targetPath,
+		PortSettings: map[string]string{dvpg.DVPGID: settings.path}})
+	require.NoError(t, err)
+	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(link), link))
+	link.SetGeneration(2)
+	conditions := []any{map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(1)}}
+	require.NoError(t, unstructured.SetNestedSlice(link.Object, conditions, "status", "conditions"))
+	require.NoError(t, kube.Update(ctx, link))
+	pending, err = preparer.Reconcile(ctx, plan)
+	require.NoError(t, err)
+	require.False(t, pending.Ready)
+	conditions[0].(map[string]any)["observedGeneration"] = int64(2)
+	require.NoError(t, unstructured.SetNestedSlice(link.Object, conditions, "status", "conditions"))
+	require.NoError(t, kube.Update(ctx, link))
+	ready, err := preparer.Reconcile(ctx, plan)
+	require.NoError(t, err)
+	require.True(t, ready.Ready)
+}

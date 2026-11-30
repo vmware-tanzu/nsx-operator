@@ -168,6 +168,7 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 	}
 	expectedSourcePermissions := map[string][]string{
 		"networks":                      {"get", "list"},
+		"vdnsubnetlinks":                {"create", "get", "list"},
 		"vspheredistributednetworks":    {"get", "list"},
 		"ippools":                       {"get", "list"},
 		"workloadnetworkconfigurations": {"get"},
