@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -81,8 +80,8 @@ func readManifestDocuments(t *testing.T, path string) [][]byte {
 	return documents
 }
 
-func TestLeaseRBACMatchesSharedNCPServiceAccount(t *testing.T) {
-	var leaseRole rbacv1.Role
+func TestMigrationRoleMatchesSharedNCPServiceAccount(t *testing.T) {
+	var migrationRole rbacv1.Role
 	for _, doc := range readManifestDocuments(t, "../../build/yaml/migration/rbac/role.yaml") {
 		var resource struct{ Kind string }
 		require.NoError(t, json.Unmarshal(doc, &resource))
@@ -97,24 +96,15 @@ func TestLeaseRBACMatchesSharedNCPServiceAccount(t *testing.T) {
 				require.NotContains(t, rule.Resources, "namespacenetworktransitions/finalizers")
 			}
 		case "Role":
-			require.NoError(t, json.Unmarshal(doc, &leaseRole))
+			require.NoError(t, json.Unmarshal(doc, &migrationRole))
 		}
 	}
-	require.Equal(t, "vmware-system-nsx", leaseRole.Namespace)
-	require.Len(t, leaseRole.Rules, 2)
-	var leaseRule, podRule *rbacv1.PolicyRule
-	for _, rule := range leaseRole.Rules {
-		switch {
-		case slices.Contains(rule.Resources, "leases"):
-			leaseRule = &rule
-		case slices.Contains(rule.Resources, "pods"):
-			podRule = &rule
-		}
-	}
-	require.NotNil(t, leaseRule)
-	require.NotNil(t, podRule)
-	require.ElementsMatch(t, []string{"get", "create", "update"}, leaseRule.Verbs)
-	require.Equal(t, []string{"list"}, podRule.Verbs)
+	require.Equal(t, "vmware-system-nsx", migrationRole.Namespace)
+	require.ElementsMatch(t, []rbacv1.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"configmaps"}, ResourceNames: []string{"nsx-ncp-config"}, Verbs: []string{"get"}},
+		{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"list"}},
+		{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, Verbs: []string{"create", "get", "update"}},
+	}, migrationRole.Rules)
 	bindings := 0
 	for _, doc := range readManifestDocuments(t, "../../build/yaml/migration/rbac/bindings.yaml") {
 		var resource struct{ Kind string }
@@ -122,8 +112,8 @@ func TestLeaseRBACMatchesSharedNCPServiceAccount(t *testing.T) {
 		if resource.Kind == "RoleBinding" {
 			var binding rbacv1.RoleBinding
 			require.NoError(t, json.Unmarshal(doc, &binding))
-			require.Equal(t, leaseRole.Namespace, binding.Namespace)
-			require.Equal(t, leaseRole.Name, binding.RoleRef.Name)
+			require.Equal(t, migrationRole.Namespace, binding.Namespace)
+			require.Equal(t, migrationRole.Name, binding.RoleRef.Name)
 			require.Equal(t, "Role", binding.RoleRef.Kind)
 			require.Contains(t, binding.Subjects, rbacv1.Subject{Kind: "ServiceAccount", Name: "ncp-svc-account", Namespace: "vmware-system-nsx"})
 			bindings++
@@ -159,8 +149,7 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 		for _, resource := range rule.Resources {
 			if resource == "controlplanenetworktransitions/status" {
 				statusPatches = true
-				// The controller reads the CR and writes its status after
-				// inspection. Source Network Operator resources remain read-only.
+				// The controller reads the CR and writes its status after inspection.
 				require.ElementsMatch(t, []string{"get", "patch", "update"}, rule.Verbs)
 				require.Contains(t, rule.Resources, "namespacenetworktransitions/status")
 			}
@@ -170,6 +159,7 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 		"networks":                      {"get", "list"},
 		"vspheredistributednetworks":    {"get", "list"},
 		"ippools":                       {"get", "list"},
+		"ipaddressallocations":          {"get", "list", "create"},
 		"workloadnetworkconfigurations": {"get"},
 	}
 	actualResources := make([]string, 0, len(sourcePermissions))

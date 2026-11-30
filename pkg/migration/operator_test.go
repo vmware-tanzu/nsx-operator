@@ -16,6 +16,7 @@ import (
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/controllers"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/infrastructure"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/transition"
 )
 
@@ -84,6 +85,24 @@ func TestSetupWithManagerWiresReaderClientAndEngine(t *testing.T) {
 	})
 
 	require.NoError(t, err)
+	require.Equal(t, []transition.Stage{transition.Infrastructure, transition.Namespaces}, registered)
+}
+
+func TestSetupWithEvaluateHandlerOnlyReplacesInfrastructureEvaluate(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+	mgr := testManager{client: kubeClient, reader: kubeClient}
+	handler := &infrastructure.RuntimeEvaluateHandler{}
+	require.ErrorContains(t, SetupWithEvaluateHandler(mgr, nil), "infrastructure Evaluate handler is required")
+
+	var registered []transition.Stage
+	require.NoError(t, setupWithEvaluateHandler(mgr, handler, func(r *controllers.Reconciler) error {
+		require.Same(t, handler, r.Engine.Handlers[transition.Key{Stage: transition.Infrastructure, Action: api.ActionEvaluate}])
+		require.IsType(t, transition.EvaluateInputs{}, r.Engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionEvaluate}])
+		registered = append(registered, r.Stage)
+		return nil
+	}))
 	require.Equal(t, []transition.Stage{transition.Infrastructure, transition.Namespaces}, registered)
 }
 

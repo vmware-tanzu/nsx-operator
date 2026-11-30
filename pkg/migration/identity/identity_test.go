@@ -270,6 +270,7 @@ func TestValidateReuse(t *testing.T) {
 	validConditions := []metav1.Condition{
 		{Type: "NetworkInputsValidated", Status: metav1.ConditionTrue, ObservedGeneration: generation},
 		{Type: "DVPGConversionValidated", Status: metav1.ConditionTrue, ObservedGeneration: generation},
+		{Type: ConditionSourceIdentityResolved, Status: metav1.ConditionTrue, ObservedGeneration: generation},
 	}
 	validStatus := &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{Conditions: validConditions}}
 	require.NoError(t, RecordResolvedSourceContext(validStatus, *validSource, generation))
@@ -279,6 +280,8 @@ func TestValidateReuse(t *testing.T) {
 	staleConditionStatus.Conditions[0].ObservedGeneration = generation - 1
 	falseConditionStatus := validStatus.DeepCopy()
 	falseConditionStatus.Conditions[0].Status = metav1.ConditionFalse
+	missingIdentityConditionStatus := validStatus.DeepCopy()
+	missingIdentityConditionStatus.Conditions = missingIdentityConditionStatus.Conditions[:2]
 
 	tests := []struct {
 		name              string
@@ -296,6 +299,7 @@ func TestValidateReuse(t *testing.T) {
 		{name: "inputs changed after last Evaluate", status: validStatus, action: api.ActionExecute, vCenter: "vc-uuid", currentGeneration: generation + 2, wantErr: "does not match the Evaluate generation"},
 		{name: "stale condition generation", status: staleConditionStatus, action: api.ActionExecute, vCenter: "vc-uuid", currentGeneration: generation + 1, wantErr: "not backed by successful Evaluate checks"},
 		{name: "false condition", status: falseConditionStatus, action: api.ActionExecute, vCenter: "vc-uuid", currentGeneration: generation + 1, wantErr: "not backed by successful Evaluate checks"},
+		{name: "missing identity condition", status: missingIdentityConditionStatus, action: api.ActionExecute, vCenter: "vc-uuid", currentGeneration: generation + 1, wantErr: "not backed by successful Evaluate checks"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
