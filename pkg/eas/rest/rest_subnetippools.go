@@ -7,6 +7,8 @@ import (
 	"context"
 	"fmt"
 
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metainternalversion "k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/endpoints/request"
@@ -36,19 +38,32 @@ func NewSubnetIPPoolsStorage(store *storage.SubnetIPPoolsStorage) *subnetIPPools
 	return &subnetIPPoolsStorage{store: store}
 }
 
-// subnetIPPoolsStorage supports Get-by-name only; List is not exposed for this resource.
+// subnetIPPoolsStorage supports GET by pool name and LIST by Subnet CR name.
 type subnetIPPoolsStorage struct {
 	store *storage.SubnetIPPoolsStorage
 }
 
-func (r *subnetIPPoolsStorage) New() runtime.Object     { return &easv1alpha1.SubnetIPPoolList{} }
+func (r *subnetIPPoolsStorage) New() runtime.Object     { return &easv1alpha1.SubnetIPPool{} }
 func (r *subnetIPPoolsStorage) Destroy()                {}
 func (r *subnetIPPoolsStorage) NamespaceScoped() bool   { return true }
-func (r *subnetIPPoolsStorage) GetSingularName() string { return "subnetippools" }
+func (r *subnetIPPoolsStorage) GetSingularName() string { return "subnetippool" }
 
 func (r *subnetIPPoolsStorage) Get(ctx context.Context, name string, _ *metav1.GetOptions) (runtime.Object, error) {
 	ns, _ := request.NamespaceFrom(ctx)
 	return r.store.Get(ctx, ns, name)
+}
+
+func (r *subnetIPPoolsStorage) NewList() runtime.Object { return &easv1alpha1.SubnetIPPoolList{} }
+func (r *subnetIPPoolsStorage) List(ctx context.Context, opts *metainternalversion.ListOptions) (runtime.Object, error) {
+	if opts == nil || opts.FieldSelector == nil {
+		return nil, k8serrors.NewBadRequest("subnetName field selector is required")
+	}
+	reqs := opts.FieldSelector.Requirements()
+	if len(reqs) != 1 || reqs[0].Field != "subnetName" || (string(reqs[0].Operator) != "=" && string(reqs[0].Operator) != "==") || reqs[0].Value == "" {
+		return nil, k8serrors.NewBadRequest("exact subnetName field selector is required")
+	}
+	ns, _ := request.NamespaceFrom(ctx)
+	return r.store.List(ctx, ns, reqs[0].Value)
 }
 
 func (r *subnetIPPoolsStorage) ConvertToTable(_ context.Context, object runtime.Object, _ runtime.Object) (*metav1.Table, error) {

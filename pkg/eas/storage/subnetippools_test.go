@@ -25,7 +25,7 @@ import (
 func TestSubnetIPPoolsStorage_Get_SubnetCRNotFound(t *testing.T) {
 	// No Subnet CR in k8s → error about missing CR.
 	s := NewSubnetIPPoolsStorage(&nsx.Client{}, newFakeK8sClient())
-	_, err := s.Get(context.Background(), "ns1", "sub1")
+	_, err := s.List(context.Background(), "ns1", "sub1")
 	require.Error(t, err)
 	assert.True(t, k8serrors.IsNotFound(err))
 }
@@ -36,7 +36,7 @@ func TestSubnetIPPoolsStorage_Get_EmptyVPCName(t *testing.T) {
 		// VPCName intentionally empty
 	}
 	s := NewSubnetIPPoolsStorage(&nsx.Client{}, newFakeK8sClient(subnetCR))
-	_, err := s.Get(context.Background(), "ns1", "sub1")
+	_, err := s.List(context.Background(), "ns1", "sub1")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "empty spec.vpcName")
 }
@@ -52,7 +52,7 @@ func TestSubnetIPPoolsStorage_Get_SubnetNotFound(t *testing.T) {
 		Spec:       vpcv1alpha1.SubnetSpec{VPCName: "p1:vpc1"},
 	}
 	s := NewSubnetIPPoolsStorage(c, newFakeK8sClient(subnetCR))
-	_, err := s.Get(context.Background(), "ns1", "sub1")
+	_, err := s.List(context.Background(), "ns1", "sub1")
 	require.Error(t, err)
 	assert.True(t, k8serrors.IsNotFound(err))
 }
@@ -72,7 +72,7 @@ func TestSubnetIPPoolsStorage_Get_OK(t *testing.T) {
 	c.SubnetsClient = &fakeSubnetsClient{results: subnets}
 	c.IPPoolClient = &fakeIPPoolClient{
 		result: model.IpAddressPoolListResult{
-			Results: []model.IpAddressPool{{}},
+			Results: []model.IpAddressPool{{Id: strPtr("pool")}},
 		},
 	}
 	subnetCR := &vpcv1alpha1.Subnet{
@@ -80,10 +80,18 @@ func TestSubnetIPPoolsStorage_Get_OK(t *testing.T) {
 		Spec:       vpcv1alpha1.SubnetSpec{VPCName: "p1:vpc1"},
 	}
 	s := NewSubnetIPPoolsStorage(c, newFakeK8sClient(subnetCR))
-	result, err := s.Get(context.Background(), "ns1", "sub1")
+	result, err := s.List(context.Background(), "ns1", "sub1")
 	require.NoError(t, err)
 	assert.Equal(t, 1, len(result.Items))
-	assert.Equal(t, "sub1", result.Items[0].Name)
+	assert.Equal(t, "sub1:pool", result.Items[0].Name)
+
+	pool, err := s.Get(context.Background(), "ns1", "sub1:pool")
+	require.NoError(t, err)
+	require.Equal(t, &result.Items[0], pool)
+	_, err = s.Get(context.Background(), "ns1", "sub1:other-pool")
+	require.True(t, k8serrors.IsNotFound(err), "%v", err)
+	_, err = s.Get(context.Background(), "ns1", "sub1")
+	require.True(t, k8serrors.IsBadRequest(err), "%v", err)
 }
 func TestSubnetIPPoolsStorage_Get_WithPoolData(t *testing.T) {
 	subnetID := "subnet-1"
@@ -101,7 +109,7 @@ func TestSubnetIPPoolsStorage_Get_WithPoolData(t *testing.T) {
 	req := int64(55)
 	pools := model.IpAddressPoolListResult{
 		Results: []model.IpAddressPool{
-			{
+			{Id: strPtr("pool1"),
 				IpAddressType: &ipType,
 				PoolUsage: &model.PolicyPoolUsage{
 					TotalIps:               &total,
@@ -110,7 +118,7 @@ func TestSubnetIPPoolsStorage_Get_WithPoolData(t *testing.T) {
 					RequestedIpAllocations: &req,
 				},
 			},
-			{IpAddressType: &ipv6Type},
+			{Id: strPtr("pool2"), IpAddressType: &ipv6Type},
 		},
 	}
 	c := &nsx.Client{}
@@ -121,7 +129,7 @@ func TestSubnetIPPoolsStorage_Get_WithPoolData(t *testing.T) {
 		Spec:       vpcv1alpha1.SubnetSpec{VPCName: "p1:vpc1"},
 	}
 	s := NewSubnetIPPoolsStorage(c, newFakeK8sClient(subnetCR))
-	result, err := s.Get(context.Background(), "ns1", "sub1")
+	result, err := s.List(context.Background(), "ns1", "sub1")
 	require.NoError(t, err)
 	require.Equal(t, 2, len(result.Items))
 	assert.Equal(t, easv1alpha1.IPv6, result.Items[1].IPAddressType)
@@ -147,12 +155,13 @@ func TestSubnetIPPoolsStorage_ReservedIPs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &nsx.Client{IPPoolClient: &fakeIPPoolClient{result: model.IpAddressPoolListResult{
 				Results: []model.IpAddressPool{{
+					Id:            strPtr("pool"),
 					IpAddressType: &tc.ipType,
 					PoolUsage:     &model.PolicyPoolUsage{ReservedIps: tc.reserved},
 				}},
 			}}}
 			s := NewSubnetIPPoolsStorage(c, nil)
-			result, err := s.fetchIPPools("ns1", "subnet-1", "sub1", nsxcommon.VPCResourceInfo{
+			result, err := s.fetchIPPools(context.Background(), "ns1", "subnet-1", "sub1", nsxcommon.VPCResourceInfo{
 				OrgID: "default", ProjectID: "p1", VPCID: "vpc1",
 			})
 			require.NoError(t, err)
@@ -189,7 +198,7 @@ func TestSubnetIPPoolsStorage_Get_FetchPoolError(t *testing.T) {
 		Spec:       vpcv1alpha1.SubnetSpec{VPCName: "p1:vpc1"},
 	}
 	s := NewSubnetIPPoolsStorage(c, newFakeK8sClient(subnetCR))
-	_, err := s.Get(context.Background(), "ns1", "sub1")
+	_, err := s.List(context.Background(), "ns1", "sub1")
 	require.Error(t, err)
 }
 func TestSubnetIPPoolsStorage_Get_SubnetsError(t *testing.T) {
@@ -200,7 +209,7 @@ func TestSubnetIPPoolsStorage_Get_SubnetsError(t *testing.T) {
 		Spec:       vpcv1alpha1.SubnetSpec{VPCName: "p1:vpc1"},
 	}
 	s := NewSubnetIPPoolsStorage(c, newFakeK8sClient(subnetCR))
-	_, err := s.Get(context.Background(), "ns1", "sub1")
+	_, err := s.List(context.Background(), "ns1", "sub1")
 	require.Error(t, err)
 }
 func TestSubnetIPPoolsStorage_Get_RejectsIDFallback(t *testing.T) {
@@ -219,7 +228,7 @@ func TestSubnetIPPoolsStorage_Get_RejectsIDFallback(t *testing.T) {
 		Spec:       vpcv1alpha1.SubnetSpec{VPCName: "p1:vpc1"},
 	}
 	s := NewSubnetIPPoolsStorage(c, newFakeK8sClient(subnetCR))
-	_, err := s.Get(context.Background(), "ns1", subnetID)
+	_, err := s.List(context.Background(), "ns1", subnetID)
 	require.Error(t, err)
 	assert.True(t, k8serrors.IsNotFound(err))
 }
@@ -259,7 +268,7 @@ func TestSubnetIPPoolsStorage_Get_DHCPServerMode(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pools := &fakeIPPoolClient{result: model.IpAddressPoolListResult{
-				Results: []model.IpAddressPool{{IpAddressType: ptr.To("IPV4")}},
+				Results: []model.IpAddressPool{{Id: strPtr("pool"), IpAddressType: ptr.To("IPV4")}},
 			}}
 			c := &nsx.Client{
 				SubnetsClient: &fakeSubnetsClient{results: model.VpcSubnetListResult{
@@ -277,11 +286,12 @@ func TestSubnetIPPoolsStorage_Get_DHCPServerMode(t *testing.T) {
 				Spec:       vpcv1alpha1.SubnetSpec{VPCName: "p1:vpc1"},
 			}
 
-			result, err := NewSubnetIPPoolsStorage(c, newFakeK8sClient(subnetCR)).Get(context.Background(), "ns1", "sub1")
+			result, err := NewSubnetIPPoolsStorage(c, newFakeK8sClient(subnetCR)).List(context.Background(), "ns1", "sub1")
 
-			require.EqualError(t, err, "SubnetIPPools ns1/sub1: subnet DHCP mode is DHCP_SERVER, use SubnetDHCPServerStats instead")
-			assert.Nil(t, result)
-			assert.Empty(t, pools.subnetIDs, "DHCP-only Subnets must be rejected before querying IP pools")
+			require.NoError(t, err)
+			require.NotNil(t, result.Items)
+			assert.Empty(t, result.Items)
+			assert.Empty(t, pools.subnetIDs, "DHCP-only Subnets do not require an IP pool query")
 		})
 	}
 }
@@ -297,6 +307,7 @@ func TestSubnetIPPoolsStorage_Get_MixedSubnet(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pools := &fakeIPPoolClient{result: model.IpAddressPoolListResult{
 				Results: []model.IpAddressPool{{
+					Id:            strPtr("pool"),
 					IpAddressType: ptr.To("IPV4"),
 					PoolUsage: &model.PolicyPoolUsage{
 						TotalIps:               ptr.To(int64(4)),
@@ -325,7 +336,7 @@ func TestSubnetIPPoolsStorage_Get_MixedSubnet(t *testing.T) {
 				Spec:       vpcv1alpha1.SubnetSpec{VPCName: "p1:vpc1"},
 			}
 
-			result, err := NewSubnetIPPoolsStorage(c, newFakeK8sClient(subnetCR)).Get(context.Background(), "ns1", "mixed-subnet")
+			result, err := NewSubnetIPPoolsStorage(c, newFakeK8sClient(subnetCR)).List(context.Background(), "ns1", "mixed-subnet")
 
 			require.NoError(t, err)
 			require.NotNil(t, result)
@@ -335,7 +346,7 @@ func TestSubnetIPPoolsStorage_Get_MixedSubnet(t *testing.T) {
 			item := result.Items[0]
 			assert.Equal(t, "SubnetIPPool", item.Kind)
 			assert.Equal(t, result.APIVersion, item.APIVersion)
-			assert.Equal(t, "mixed-subnet", item.Name)
+			assert.Equal(t, "mixed-subnet:pool", item.Name)
 			assert.Equal(t, "ns1", item.Namespace)
 			assert.Equal(t, easv1alpha1.IPv4, item.IPAddressType)
 			require.NotNil(t, item.PoolUsage)

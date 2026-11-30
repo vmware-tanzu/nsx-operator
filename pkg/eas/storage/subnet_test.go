@@ -34,13 +34,14 @@ func getSubnetEAS(ctx context.Context, dhcp bool, c *nsx.Client, k8s k8sclient.C
 	if dhcp {
 		return NewSubnetDHCPStatsStorage(c, k8s).Get(ctx, namespace, name)
 	}
-	pools, err := NewSubnetIPPoolsStorage(c, k8s).Get(ctx, namespace, name)
+	pools, err := NewSubnetIPPoolsStorage(c, k8s).List(ctx, namespace, name)
 	if err != nil {
 		return nil, err
 	}
 	if len(pools.Items) != 1 {
 		return nil, fmt.Errorf("expected one pool in ownership test, got %d", len(pools.Items))
 	}
+	pools.Items[0].Name = name
 	return &pools.Items[0], nil
 }
 
@@ -67,7 +68,7 @@ func TestSubnetEAS_SharedVPCSameCRName(t *testing.T) {
 						SubnetDhcpConfig: &model.SubnetDhcpConfig{Mode: strPtr(mode)},
 					})
 				}
-				pools, stats := &fakeIPPoolClient{result: model.IpAddressPoolListResult{Results: []model.IpAddressPool{{}}}}, &fakeDHCPStatsClient{}
+				pools, stats := &fakeIPPoolClient{result: model.IpAddressPoolListResult{Results: []model.IpAddressPool{{Id: strPtr("pool")}}}}, &fakeDHCPStatsClient{}
 				c := &nsx.Client{SubnetsClient: &fakeSubnetsClient{results: model.VpcSubnetListResult{Results: subnets}}, IPPoolClient: pools, DhcpServerConfigStatsClient: stats}
 				namespace := fmt.Sprintf("ns-%d", target)
 				result, err := getSubnetEAS(context.Background(), dhcp, c, newFakeK8sClient(objects...), namespace, "shared-name")
@@ -135,7 +136,7 @@ func TestSubnetEAS_PaginationAndOwnershipBeforeDHCPMode(t *testing.T) {
 					SubnetDhcpConfig: &model.SubnetDhcpConfig{Mode: strPtr(mode)},
 				}}}, nil
 			}}
-			pools, stats := &fakeIPPoolClient{result: model.IpAddressPoolListResult{Results: []model.IpAddressPool{{}}}}, &fakeDHCPStatsClient{}
+			pools, stats := &fakeIPPoolClient{result: model.IpAddressPoolListResult{Results: []model.IpAddressPool{{Id: strPtr("pool")}}}}, &fakeDHCPStatsClient{}
 			c := &nsx.Client{SubnetsClient: list, IPPoolClient: pools, DhcpServerConfigStatsClient: stats}
 			_, err := getSubnetEAS(context.Background(), dhcp, c, newFakeK8sClient(cr), "ns1", "sub1")
 			require.NoError(t, err)
@@ -211,7 +212,7 @@ func TestSubnetEAS_PreCreatedSharedSubnet(t *testing.T) {
 					mode = "DHCP_SERVER"
 				}
 				pools := &fakeIPPoolClient{result: model.IpAddressPoolListResult{
-					Results: []model.IpAddressPool{{IpAddressType: strPtr("IPV4")}},
+					Results: []model.IpAddressPool{{Id: strPtr("pool"), IpAddressType: strPtr("IPV4")}},
 				}}
 				stats := &fakeDHCPStatsClient{}
 				c := &nsx.Client{SubnetsClient: &fakeSubnetsClient{
@@ -353,7 +354,7 @@ func TestSubnetEAS_SharedAliasesAcrossNamespaces(t *testing.T) {
 			k8s := newFakeK8sClient(objects...)
 			for _, alias := range aliases {
 				var lookedUp []string
-				pools := &fakeIPPoolClient{result: model.IpAddressPoolListResult{Results: []model.IpAddressPool{{IpAddressType: strPtr("IPV4")}}}}
+				pools := &fakeIPPoolClient{result: model.IpAddressPoolListResult{Results: []model.IpAddressPool{{Id: strPtr("pool"), IpAddressType: strPtr("IPV4")}}}}
 				stats := &fakeDHCPStatsClient{}
 				status := &fakeSubnetStatusClient{list: func(_, _, _, _ string) (model.VpcSubnetStatusListResult, error) {
 					return model.VpcSubnetStatusListResult{}, nil
