@@ -125,6 +125,15 @@ func (service *ServiceEndpointService) DeleteServiceEndpointByNSXResource(nsxSer
 	return service.ServiceEndpointStore.Apply(nsxServiceEndpoint)
 }
 
+// GetNSXID returns the NSX id of the ServiceEndpoint with the given CR UID, or "" if none exists.
+func (service *ServiceEndpointService) GetNSXID(uid types.UID) (string, error) {
+	nsxServiceEndpoint, err := service.indexedServiceEndpoint(uid)
+	if err != nil || nsxServiceEndpoint == nil || nsxServiceEndpoint.Id == nil {
+		return "", err
+	}
+	return *nsxServiceEndpoint.Id, nil
+}
+
 func (service *ServiceEndpointService) DeleteServiceEndpoint(obj interface{}) error {
 	var err error
 	var nsxServiceEndpoint *model.VpcServiceEndpoint

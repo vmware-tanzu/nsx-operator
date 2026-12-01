@@ -151,11 +151,14 @@ func (r *ServiceEndpointReconciler) handleDeletion(ctx context.Context, req ctrl
 
 // consumingVPCEndpoints returns the namespace/name of VPCEndpoints referencing the ServiceEndpoint.
 func (r *ServiceEndpointReconciler) consumingVPCEndpoints(ctx context.Context, obj *v1alpha1.ServiceEndpoint) ([]string, error) {
+	nsxID, err := r.Service.GetNSXID(obj.UID)
+	if err != nil || nsxID == "" {
+		return nil, err
+	}
 	veList := &v1alpha1.VPCEndpointList{}
 	if err := r.Client.List(ctx, veList); err != nil {
 		return nil, err
 	}
-	nsxID := r.Service.BuildServiceEndpointID(obj)
 	var consumers []string
 	for _, ve := range veList.Items {
 		parts := strings.Split(ve.Spec.ServiceEndpointName, ":")
