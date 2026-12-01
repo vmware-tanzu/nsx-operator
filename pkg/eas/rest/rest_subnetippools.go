@@ -20,7 +20,7 @@ var subnetIPPoolsColumns = []metav1.TableColumnDefinition{
 	{Name: "RESULTS", Type: "string", Description: "IP pool results"},
 }
 
-func subnetIPPoolsSummary(pools *easv1alpha1.SubnetIPPools) string {
+func subnetIPPoolsSummary(pools *easv1alpha1.SubnetIPPool) string {
 	id := pools.Name
 	if id == "" && pools.PoolUsage == nil && pools.IPAddressType == "" {
 		return "<none>"
@@ -41,7 +41,7 @@ type subnetIPPoolsStorage struct {
 	store *storage.SubnetIPPoolsStorage
 }
 
-func (r *subnetIPPoolsStorage) New() runtime.Object     { return &easv1alpha1.SubnetIPPoolsList{} }
+func (r *subnetIPPoolsStorage) New() runtime.Object     { return &easv1alpha1.SubnetIPPoolList{} }
 func (r *subnetIPPoolsStorage) Destroy()                {}
 func (r *subnetIPPoolsStorage) NamespaceScoped() bool   { return true }
 func (r *subnetIPPoolsStorage) GetSingularName() string { return "subnetippools" }
@@ -54,7 +54,7 @@ func (r *subnetIPPoolsStorage) Get(ctx context.Context, name string, _ *metav1.G
 func (r *subnetIPPoolsStorage) ConvertToTable(_ context.Context, object runtime.Object, _ runtime.Object) (*metav1.Table, error) {
 	table := &metav1.Table{ColumnDefinitions: subnetIPPoolsColumns}
 
-	if list, ok := object.(*easv1alpha1.SubnetIPPoolsList); ok {
+	if list, ok := object.(*easv1alpha1.SubnetIPPoolList); ok {
 		for _, item := range list.Items {
 			// Create a local copy of item to avoid pointer issues
 			itemCopy := item
@@ -63,7 +63,7 @@ func (r *subnetIPPoolsStorage) ConvertToTable(_ context.Context, object runtime.
 		return table, nil
 	}
 
-	obj, ok := object.(*easv1alpha1.SubnetIPPools)
+	obj, ok := object.(*easv1alpha1.SubnetIPPool)
 	if !ok {
 		return nil, fmt.Errorf("unsupported type %T for SubnetIPPools table", object)
 	}

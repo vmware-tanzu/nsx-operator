@@ -25,18 +25,20 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.DHCPv6Lease":                             schema_pkg_apis_eas_v1alpha1_DHCPv6Lease(ref),
 		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.DNSClientConfig":                         schema_pkg_apis_eas_v1alpha1_DNSClientConfig(ref),
 		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.EndpointStatistics":                      schema_pkg_apis_eas_v1alpha1_EndpointStatistics(ref),
+		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.IPAddressAllocationEntry":                schema_pkg_apis_eas_v1alpha1_IPAddressAllocationEntry(ref),
 		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.IPBlockUsage":                            schema_pkg_apis_eas_v1alpha1_IPBlockUsage(ref),
 		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.IPBlockUsageList":                        schema_pkg_apis_eas_v1alpha1_IPBlockUsageList(ref),
 		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.IPPoolRange":                             schema_pkg_apis_eas_v1alpha1_IPPoolRange(ref),
-		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.PoolUsage":                               schema_pkg_apis_eas_v1alpha1_PoolUsage(ref),
+		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.IPPoolUsage":                             schema_pkg_apis_eas_v1alpha1_IPPoolUsage(ref),
 		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.RangeUsage":                              schema_pkg_apis_eas_v1alpha1_RangeUsage(ref),
 		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.ServiceEndpointStatistics":               schema_pkg_apis_eas_v1alpha1_ServiceEndpointStatistics(ref),
 		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.ServiceEndpointStatisticsList":           schema_pkg_apis_eas_v1alpha1_ServiceEndpointStatisticsList(ref),
 		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.SubnetDHCPServerLeases":                  schema_pkg_apis_eas_v1alpha1_SubnetDHCPServerLeases(ref),
 		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.SubnetDHCPServerStats":                   schema_pkg_apis_eas_v1alpha1_SubnetDHCPServerStats(ref),
 		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.SubnetDHCPServerStatsList":               schema_pkg_apis_eas_v1alpha1_SubnetDHCPServerStatsList(ref),
-		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.SubnetIPPools":                           schema_pkg_apis_eas_v1alpha1_SubnetIPPools(ref),
-		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.SubnetIPPoolsList":                       schema_pkg_apis_eas_v1alpha1_SubnetIPPoolsList(ref),
+		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.SubnetIPPool":                            schema_pkg_apis_eas_v1alpha1_SubnetIPPool(ref),
+		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.SubnetIPPoolAllocations":                 schema_pkg_apis_eas_v1alpha1_SubnetIPPoolAllocations(ref),
+		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.SubnetIPPoolList":                        schema_pkg_apis_eas_v1alpha1_SubnetIPPoolList(ref),
 		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.SubnetStatus":                            schema_pkg_apis_eas_v1alpha1_SubnetStatus(ref),
 		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.SubnetStatusList":                        schema_pkg_apis_eas_v1alpha1_SubnetStatusList(ref),
 		"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.UsageDetails":                            schema_pkg_apis_eas_v1alpha1_UsageDetails(ref),
@@ -465,6 +467,35 @@ func schema_pkg_apis_eas_v1alpha1_EndpointStatistics(ref common.ReferenceCallbac
 	}
 }
 
+func schema_pkg_apis_eas_v1alpha1_IPAddressAllocationEntry(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "IPAddressAllocationEntry represents a single IP address allocation from a static IP pool.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Name is the identifier of the allocation.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"allocationIP": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AllocationIP is the IP address allocated from the static IP pool.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"name"},
+			},
+		},
+	}
+}
+
 func schema_pkg_apis_eas_v1alpha1_IPBlockUsage(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -696,54 +727,49 @@ func schema_pkg_apis_eas_v1alpha1_IPPoolRange(ref common.ReferenceCallback) comm
 	}
 }
 
-func schema_pkg_apis_eas_v1alpha1_PoolUsage(ref common.ReferenceCallback) common.OpenAPIDefinition {
+func schema_pkg_apis_eas_v1alpha1_IPPoolUsage(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "PoolUsage represents the IP usage statistics of an IP pool.",
+				Description: "IPPoolUsage represents the usage statistics of a static IP pool.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"totalIPs": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Total number of IPs in the pool.",
-							Default:     0,
-							Type:        []string{"integer"},
-							Format:      "int64",
-						},
-					},
-					"availableIPs": {
-						SchemaProps: spec.SchemaProps{
-							Description: "Number of available IPs.",
-							Default:     0,
-							Type:        []string{"integer"},
-							Format:      "int64",
-						},
-					},
-					"allocatedIPAllocations": {
-						SchemaProps: spec.SchemaProps{
-							Description: "Number of allocated IP allocations.",
-							Default:     0,
+							Description: "TotalIPs is the total number of IP addresses in the pool.",
 							Type:        []string{"integer"},
 							Format:      "int64",
 						},
 					},
 					"requestedIPAllocations": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Number of requested IP allocations.",
-							Default:     0,
+							Description: "RequestedIPAllocations is the number of IP allocations that have been requested from this pool.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"allocatedIPAllocations": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AllocatedIPAllocations is the number of IP allocations that have been committed. This field may temporarily mismatch RequestedIPAllocations due to a delay when releasing a deallocated IP address.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"availableIPs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AvailableIPs is the number of IP addresses still available for allocation.",
 							Type:        []string{"integer"},
 							Format:      "int64",
 						},
 					},
 					"reservedIPs": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Number of IPs reserved through dynamic or static IP reservations and unavailable for workload allocation, as a decimal string.",
+							Description: "ReservedIPs is the number of IP addresses in the pool that are reserved and not available for workload allocation. They are reserved as part of dynamic or static IP reservations.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
 					},
 				},
-				Required: []string{"totalIPs", "availableIPs", "allocatedIPAllocations", "requestedIPAllocations"},
 			},
 		},
 	}
@@ -1058,11 +1084,11 @@ func schema_pkg_apis_eas_v1alpha1_SubnetDHCPServerStatsList(ref common.Reference
 	}
 }
 
-func schema_pkg_apis_eas_v1alpha1_SubnetIPPools(ref common.ReferenceCallback) common.OpenAPIDefinition {
+func schema_pkg_apis_eas_v1alpha1_SubnetIPPool(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "SubnetIPPools describes IP pools of a Subnet. The SubnetIPPools name is the same as subnet CR name.",
+				Description: "SubnetIPPool represents a single static IP pool and its usage statistics for a Subnet. The name format is \"<subnet-cr-name>:<pool-name>\". LIST requires the \"subnetName\" field selector in the request namespace.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"kind": {
@@ -1085,32 +1111,88 @@ func schema_pkg_apis_eas_v1alpha1_SubnetIPPools(ref common.ReferenceCallback) co
 							Ref:     ref(v1.ObjectMeta{}.OpenAPIModelName()),
 						},
 					},
+					"subnetName": {
+						SchemaProps: spec.SchemaProps{
+							Description: "SubnetName specifies the name of the parent Subnet CR.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
 					"ipAddressType": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Type of IP address. Must be IPv4 or IPv6.",
+							Description: "IPAddressType indicates the type of IP addresses in this pool (IPv4 or IPv6).",
 							Type:        []string{"string"},
 							Format:      "",
 						},
 					},
 					"poolUsage": {
 						SchemaProps: spec.SchemaProps{
-							Description: "IP pool usage statistics.",
-							Ref:         ref("github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.PoolUsage"),
+							Description: "PoolUsage contains the usage statistics of the IP pool.",
+							Ref:         ref("github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.IPPoolUsage"),
 						},
 					},
 				},
 			},
 		},
 		Dependencies: []string{
-			"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.PoolUsage", v1.ObjectMeta{}.OpenAPIModelName()},
+			"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.IPPoolUsage", v1.ObjectMeta{}.OpenAPIModelName()},
 	}
 }
 
-func schema_pkg_apis_eas_v1alpha1_SubnetIPPoolsList(ref common.ReferenceCallback) common.OpenAPIDefinition {
+func schema_pkg_apis_eas_v1alpha1_SubnetIPPoolAllocations(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "SubnetIPPoolsList contains a list of SubnetIPPools.",
+				Description: "SubnetIPPoolAllocations is a sub-resource of SubnetIPPool that lists all IP allocations from a specific static IP pool. The name format is \"<subnet-cr-name>:<pool-name>\".",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(v1.ObjectMeta{}.OpenAPIModelName()),
+						},
+					},
+					"ipAddressAllocations": {
+						SchemaProps: spec.SchemaProps{
+							Description: "IPAddressAllocations contains the list of IP addresses currently allocated from the pool.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: map[string]interface{}{},
+										Ref:     ref("github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.IPAddressAllocationEntry"),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.IPAddressAllocationEntry", v1.ObjectMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_pkg_apis_eas_v1alpha1_SubnetIPPoolList(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "SubnetIPPoolList is a list of SubnetIPPool.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"kind": {
@@ -1140,7 +1222,7 @@ func schema_pkg_apis_eas_v1alpha1_SubnetIPPoolsList(ref common.ReferenceCallback
 								Schema: &spec.Schema{
 									SchemaProps: spec.SchemaProps{
 										Default: map[string]interface{}{},
-										Ref:     ref("github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.SubnetIPPools"),
+										Ref:     ref("github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.SubnetIPPool"),
 									},
 								},
 							},
@@ -1151,7 +1233,7 @@ func schema_pkg_apis_eas_v1alpha1_SubnetIPPoolsList(ref common.ReferenceCallback
 			},
 		},
 		Dependencies: []string{
-			"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.SubnetIPPools", v1.ListMeta{}.OpenAPIModelName()},
+			"github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1.SubnetIPPool", v1.ListMeta{}.OpenAPIModelName()},
 	}
 }
 
