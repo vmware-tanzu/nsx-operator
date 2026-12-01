@@ -1,0 +1,56 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.16.5
+  name: subnetippoolallocations.eas.nsx.vmware.com
+spec:
+  group: eas.nsx.vmware.com
+  names:
+    kind: SubnetIPPoolAllocations
+    listKind: SubnetIPPoolAllocationsList
+    plural: subnetippoolallocations
+    singular: subnetippoolallocations
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SubnetIPPoolAllocations is a sub-resource of SubnetIPPool that lists all IP allocations from a specific static IP pool.
+          The name format is "<subnet-cr-name>:<pool-name>".
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          ipAddressAllocations:
+            description: IPAddressAllocations contains the list of IP addresses currently
+              allocated from the pool.
+            items:
+              description: IPAddressAllocationEntry represents a single IP address
+                allocation from a static IP pool.
+              properties:
+                allocationIP:
+                  description: AllocationIP is the IP address allocated from the static
+                    IP pool.
+                  type: string
+              type: object
+            type: array
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+        type: object
+    served: true
+    storage: true
