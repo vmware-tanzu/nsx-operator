@@ -35,6 +35,27 @@ type preflightOutcome struct {
 
 var errTopologyDiscoveryUnavailable = errors.New("shared topology discovery is not configured")
 
+// unresolvedBatchTopologyError identifies a competing batch whose shared
+// resources could not be verified. It is not evidence that the batches differ.
+type unresolvedBatchTopologyError struct {
+	batch string
+	err   error
+}
+
+func (e *unresolvedBatchTopologyError) Error() string {
+	return fmt.Sprintf("cannot verify shared resources for unresolved batch %q: %v", e.batch, e.err)
+}
+
+func (e *unresolvedBatchTopologyError) Unwrap() error { return e.err }
+
+func unresolvedTopologyOutcome(err error) (preflightOutcome, bool) {
+	var unavailable *unresolvedBatchTopologyError
+	if !errors.As(err, &unavailable) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return preflightOutcome{}, false
+	}
+	return preflightOutcome{reason: "UnresolvedBatchTopologyUnavailable", message: unavailable.Error()}, true
+}
+
 // checkNamespaceBatchPrerequisites verifies the inputs available to this
 // controller before Evaluate or Execute begins. It does not establish an
 // atomic lock: a cross-CR admission/coordination mechanism is still needed to
@@ -131,6 +152,9 @@ func checkNamespaceBatchPrerequisites(ctx context.Context, c client.Reader, batc
 	}
 	conflicts, err := findActiveNamespaceBatchConflicts(ctx, c, batch, topologySnapshot, discoverer)
 	if err != nil {
+		if outcome, ok := unresolvedTopologyOutcome(err); ok {
+			return outcome, nil
+		}
 		return preflightOutcome{}, err
 	}
 	if len(conflicts) != 0 {
@@ -206,6 +230,9 @@ func checkNamespaceRollbackPrerequisites(ctx context.Context, c client.Reader, b
 	}
 	conflicts, err := findActiveNamespaceBatchConflicts(ctx, c, batch, topologySnapshot, discoverer)
 	if err != nil {
+		if outcome, ok := unresolvedTopologyOutcome(err); ok {
+			return outcome, nil
+		}
 		return preflightOutcome{}, err
 	}
 	if len(conflicts) != 0 {
@@ -444,7 +471,7 @@ func findActiveNamespaceBatchConflicts(ctx context.Context, c client.Reader, cur
 		if !conflict && current.Spec.Action != api.ActionEvaluate && len(currentTopology.Resources) != 0 {
 			otherTopology, err := discoverBatchTopology(ctx, discoverer, other)
 			if err != nil {
-				return nil, fmt.Errorf("discover topology for unresolved batch %q: %w", other.Name, err)
+				return nil, &unresolvedBatchTopologyError{batch: other.Name, err: err}
 			}
 			conflict = topologyResourcesOverlap(currentTopology, otherTopology)
 		}

@@ -540,6 +540,37 @@ func TestSharedVDNOnlyConflictsWhenResourcesAreMutated(t *testing.T) {
 	}
 }
 
+func TestUnresolvedBatchDiscoveryFailureBlocksWithDiagnosis(t *testing.T) {
+	for _, action := range []api.Action{api.ActionExecute, api.ActionRollback} {
+		t.Run(string(action), func(t *testing.T) {
+			current := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "current", Generation: 1}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: action}, Namespaces: []string{"tenant-a"}}}
+			other := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "other", Generation: 1}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant-b"}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning}}}
+			objects := []client.Object{current, other, readyStage1Transition(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-a", UID: "tenant-a-uid"}}, newSupervisorNamespace("tenant-a", false), &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": "netoperator.vmware.com/v1alpha1", "kind": "NetworkSettings", "metadata": map[string]interface{}{"name": "default", "namespace": "tenant-a"}, "provider": "vsphere-distributed"}}}
+			objects = append(objects, preflightDependencyObjects(false)...)
+			c := fake.NewClientBuilder().WithScheme(preflightTestScheme(t)).WithObjects(objects...).Build()
+			discoverer := &topologyDiscovererFunc{fn: func(_ context.Context, batch *api.NamespaceNetworkTransition) (topology.BatchSnapshot, error) {
+				if batch.Name == "other" {
+					return topology.BatchSnapshot{}, fmt.Errorf("source VDN missing")
+				}
+				return topology.BatchSnapshot{Complete: true, Resources: []topology.ResourceIdentity{{Kind: topology.ResourceDVPG, Key: "vc:dvpg"}}}, nil
+			}}
+			var outcome preflightOutcome
+			var err error
+			if action == api.ActionRollback {
+				outcome, err = checkNamespaceRollbackPrerequisites(context.Background(), c, current, discoverer)
+			} else {
+				outcome, err = checkNamespaceBatchPrerequisites(context.Background(), c, current, discoverer)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if outcome.ready || outcome.reason != "UnresolvedBatchTopologyUnavailable" || !strings.Contains(outcome.message, "other") || !strings.Contains(outcome.message, "source VDN missing") {
+				t.Fatalf("unexpected outcome: %+v", outcome)
+			}
+		})
+	}
+}
+
 func TestPendingExecuteConflictPolicy(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -722,10 +753,10 @@ func TestMutationArbitrationCompletedAndStaleStates(t *testing.T) {
 		{"stale rollback waits at execution gate", api.ActionRollback, api.TransitionStatus{LastAction: api.ActionRollback, ActionState: api.ActionStateSucceeded, ActionGeneration: 2, ObservedGeneration: 2, Phase: api.PhaseRolledBack}, true, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			current := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "current", UID: "current", Generation: 3},
+			current := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "current", UID: "current-uid", Generation: 3},
 				Spec:   api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}},
 				Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionEvaluate, ActionState: api.ActionStateSucceeded, ActionGeneration: 2}}}
-			other := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "other", UID: "other", Generation: 3},
+			other := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "other", UID: "other-uid", Generation: 3},
 				Spec:   api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: tc.action}, Namespaces: []string{"tenant"}},
 				Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: tc.status, RollbackComplete: tc.rollbackComplete}}
 			for _, shared := range []bool{true, false} {
