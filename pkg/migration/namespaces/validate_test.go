@@ -5,10 +5,13 @@ package namespaces
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -126,6 +129,60 @@ func TestValidateRejectsEmptyUIDs(t *testing.T) {
 			require.ErrorContains(t, err, "empty Kubernetes Namespace or SupervisorNamespace UID")
 			var unavailable *UnavailableError
 			require.ErrorAs(t, err, &unavailable)
+		})
+	}
+}
+
+type versionErrorReader struct {
+	client.Reader
+	namespaceErr  error
+	versionErrors map[string]error
+	calls         []string
+}
+
+func (r *versionErrorReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Namespace); ok {
+		if r.namespaceErr != nil {
+			return r.namespaceErr
+		}
+		return r.Reader.Get(ctx, key, obj, opts...)
+	}
+	version := obj.GetObjectKind().GroupVersionKind().Version
+	r.calls = append(r.calls, version)
+	if err := r.versionErrors[version]; err != nil {
+		return err
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+func TestValidateClassifiesReadFailures(t *testing.T) {
+	notFound := apierrors.NewNotFound(schema.GroupResource{Group: "iaas.vmware.com", Resource: "supervisornamespaces"}, "tenant")
+	noMatch := &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "iaas.vmware.com", Kind: "SupervisorNamespace"}}
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "namespaces"}, "tenant", errors.New("denied"))
+	timeout := apierrors.NewTimeoutError("timeout", 1)
+	for _, tc := range []struct {
+		name                  string
+		namespaceErr          error
+		versions              map[string]error
+		unavailable, notFound bool
+		calls                 int
+	}{
+		{name: "namespace timeout", namespaceErr: timeout},
+		{name: "namespace forbidden", namespaceErr: forbidden},
+		{name: "both versions unavailable", versions: map[string]error{"v1alpha2": noMatch, "v1alpha1": noMatch}, calls: 2},
+		{name: "missing legacy version", versions: map[string]error{"v1alpha2": noMatch, "v1alpha1": notFound}, unavailable: true, notFound: true, calls: 2},
+		{name: "missing current version", versions: map[string]error{"v1alpha2": notFound, "v1alpha1": noMatch}, unavailable: true, notFound: true, calls: 2},
+		{name: "supervisor forbidden", versions: map[string]error{"v1alpha2": forbidden}, calls: 1},
+		{name: "supervisor timeout", versions: map[string]error{"v1alpha2": timeout}, calls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := &versionErrorReader{Reader: liveNamespaceReader(), namespaceErr: tc.namespaceErr, versionErrors: tc.versions}
+			err := Validate(context.Background(), reader, []string{"tenant"})
+			require.Error(t, err)
+			var unavailable *UnavailableError
+			require.Equal(t, tc.unavailable, errors.As(err, &unavailable))
+			require.Equal(t, tc.notFound, apierrors.IsNotFound(err))
+			require.Len(t, reader.calls, tc.calls)
 		})
 	}
 }

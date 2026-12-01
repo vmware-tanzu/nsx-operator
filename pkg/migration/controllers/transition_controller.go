@@ -6,6 +6,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -118,9 +119,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 		}
 		readyForDispatch := true
 		if r.Engine.Enabled && r.Stage == transition.Namespaces &&
-			r.Engine.Handlers[transition.Key{Stage: r.Stage, Action: action}] != nil {
+			r.Engine.Handlers[transition.Key{Stage: r.Stage, Action: action}] != nil &&
+			(action != api.ActionCommit || status.IrreversibleAction != string(api.ActionCommit)) {
 			batch := obj.(*api.NamespaceNetworkTransition)
 			if identityErr := namespaces.Validate(ctx, r.reader(), batch.Spec.Namespaces); identityErr != nil {
+				var unavailable *namespaces.UnavailableError
+				if !errors.As(identityErr, &unavailable) {
+					return ctrl.Result{}, fmt.Errorf("validating namespace members before %s: %w", action, identityErr)
+				}
 				transition.Block(status, obj.GetGeneration(), "NamespaceUnavailable",
 					fmt.Sprintf("Could not validate namespace members before %s: %v", action, identityErr))
 				reconcileErr = fmt.Errorf("validating namespace members before %s: %w", action, identityErr)

@@ -7,6 +7,7 @@ package admission
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -124,8 +125,8 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 			if v.Reader == nil {
 				return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("namespace lifecycle reader is not configured"))
 			}
-			if err := namespaces.Validate(ctx, v.Reader, namespaceNames); err != nil {
-				return admission.Denied(fmt.Sprintf("Namespace batch members are unavailable: %v", err))
+			if response := validateNamespaceMembers(ctx, v.Reader, namespaceNames); response != nil {
+				return *response
 			}
 		}
 		return admission.Allowed("new transition starts with Evaluate")
@@ -147,8 +148,8 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 		}
 		if isNamespace {
 			if len(namespaceNames) != 0 {
-				if err := namespaces.Validate(ctx, v.Reader, namespaceNames); err != nil {
-					return admission.Denied(fmt.Sprintf("Namespace batch members are unavailable: %v", err))
+				if response := validateNamespaceMembers(ctx, v.Reader, namespaceNames); response != nil {
+					return *response
 				}
 			}
 			complete, err := stageOneComplete(ctx, v.Reader)
@@ -299,6 +300,19 @@ func decodeObjects(req admission.Request, oldObj, newObj any) error {
 		if err := json.Unmarshal(req.Object.Raw, newObj); err != nil {
 			return fmt.Errorf("invalid new object: %w", err)
 		}
+	}
+	return nil
+}
+
+func validateNamespaceMembers(ctx context.Context, reader client.Reader, names []string) *admission.Response {
+	if err := namespaces.Validate(ctx, reader, names); err != nil {
+		var unavailable *namespaces.UnavailableError
+		if errors.As(err, &unavailable) {
+			response := admission.Denied(fmt.Sprintf("Namespace batch members are unavailable: %v", err))
+			return &response
+		}
+		response := admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("validating namespace batch members: %w", err))
+		return &response
 	}
 	return nil
 }

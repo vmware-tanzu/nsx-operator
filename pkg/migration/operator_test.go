@@ -9,7 +9,11 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -101,4 +105,42 @@ type workflowDeleterForTest func(context.Context, string) error
 
 func (f workflowDeleterForTest) DeleteWorkflow(ctx context.Context, id string) error {
 	return f(ctx, id)
+}
+
+func TestRegisteredCommitResumesWithoutNamespaceAfterCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	batch := &api.NamespaceNetworkTransition{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 2},
+		Spec:       api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionCommit}, Namespaces: []string{"missing"}},
+		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+			LastAction: api.ActionCommit, ActionState: api.ActionStateRunning, ActionGeneration: 2, ObservedGeneration: 2,
+			Phase: api.PhaseCommitting, IrreversibleAction: string(api.ActionCommit),
+			NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "network", WorkflowID: "workflow"}},
+		}},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(batch).WithObjects(batch).Build()
+	var deleted []string
+	engine := newEngine(c, workflowDeleterForTest(func(_ context.Context, id string) error { deleted = append(deleted, id); return nil }))
+	r := controllers.Reconciler{Client: c, APIReader: c, Engine: engine, Stage: transition.Namespaces}
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "batch"}})
+	require.NoError(t, err)
+	require.Equal(t, []string{"workflow"}, deleted)
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "batch"}, batch))
+	require.Equal(t, api.PhaseCommitted, batch.Status.Phase)
+
+	// Before the irreversible checkpoint, a missing member must still block Commit.
+	infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 1}, Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, Phase: api.PhaseInfraTransitionComplete, Conditions: []metav1.Condition{{Type: api.ConditionInfraTransitionComplete, Status: metav1.ConditionTrue, ObservedGeneration: 1}}}}}
+	before := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "before", Generation: 2}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionCommit}, Namespaces: []string{"missing"}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionCommit, ActionState: api.ActionStateRunning, ActionGeneration: 2, ObservedGeneration: 2, Phase: api.PhaseCommitting, NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "network", WorkflowID: "workflow"}}}}}
+	require.NoError(t, c.Create(ctx, infra))
+	require.NoError(t, c.Create(ctx, before))
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "before"}})
+	require.Error(t, err)
+	require.Equal(t, []string{"workflow"}, deleted)
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "before"}, before))
+	require.Equal(t, api.PhaseBlocked, before.Status.Phase)
+	require.Equal(t, "NamespaceUnavailable", meta.FindStatusCondition(before.Status.Conditions, api.ConditionReady).Reason)
+	require.Empty(t, before.Status.IrreversibleAction)
 }
