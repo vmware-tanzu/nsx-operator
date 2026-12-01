@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
+	easv1alpha1 "github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1"
 	vpcv1alpha1 "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
 	nsxcommon "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
@@ -123,9 +124,9 @@ func TestSubnetIPPoolsStorage_Get_WithPoolData(t *testing.T) {
 	result, err := s.Get(context.Background(), "ns1", "sub1")
 	require.NoError(t, err)
 	require.Equal(t, 2, len(result.Items))
-	assert.Equal(t, "IPv6", result.Items[1].IPAddressType)
+	assert.Equal(t, easv1alpha1.IPv6, result.Items[1].IPAddressType)
 	item := result.Items[0]
-	assert.Equal(t, "IPv4", item.IPAddressType)
+	assert.Equal(t, easv1alpha1.IPv4, item.IPAddressType)
 	require.NotNil(t, item.PoolUsage)
 	assert.Equal(t, int64(256), item.PoolUsage.TotalIPs)
 	assert.Equal(t, int64(200), item.PoolUsage.AvailableIPs)
@@ -328,15 +329,15 @@ func TestSubnetIPPoolsStorage_Get_MixedSubnet(t *testing.T) {
 
 			require.NoError(t, err)
 			require.NotNil(t, result)
-			assert.Equal(t, "SubnetIPPoolsList", result.Kind)
+			assert.Equal(t, "SubnetIPPoolList", result.Kind)
 			assert.Equal(t, "eas.nsx.vmware.com/v1alpha1", result.APIVersion)
 			require.Len(t, result.Items, 1)
 			item := result.Items[0]
-			assert.Equal(t, "SubnetIPPools", item.Kind)
+			assert.Equal(t, "SubnetIPPool", item.Kind)
 			assert.Equal(t, result.APIVersion, item.APIVersion)
 			assert.Equal(t, "mixed-subnet", item.Name)
 			assert.Equal(t, "ns1", item.Namespace)
-			assert.Equal(t, "IPv4", item.IPAddressType)
+			assert.Equal(t, easv1alpha1.IPv4, item.IPAddressType)
 			require.NotNil(t, item.PoolUsage)
 			assert.Equal(t, int64(4), item.PoolUsage.TotalIPs)
 			assert.Equal(t, int64(2), item.PoolUsage.AvailableIPs)
