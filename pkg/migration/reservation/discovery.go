@@ -18,15 +18,17 @@ import (
 
 // SourceNetwork preserves the original Network alias and its VDN identity.
 type SourceNetwork struct {
-	Network    types.NamespacedName
-	NetworkUID types.UID
-	VDN        string
-	VDNUID     types.UID
+	Network       types.NamespacedName
+	NetworkUID    types.UID
+	VDN           string
+	VDNUID        types.UID
+	VDNGeneration int64
 }
 
 type SourceInterface struct {
 	Interface types.NamespacedName
 	UID       types.UID
+	DVPGID    string
 	SourceNetwork
 	IPs []string
 }
@@ -153,7 +155,7 @@ func DiscoverNamespaces(ctx context.Context, reader client.Reader, namespaces []
 				issue(ref, "SourceInterfaceNotReady")
 			}
 			sort.Strings(ips)
-			result.Interfaces = append(result.Interfaces, SourceInterface{Interface: ref, UID: ni.UID, SourceNetwork: network.source, IPs: ips})
+			result.Interfaces = append(result.Interfaces, SourceInterface{Interface: ref, UID: ni.UID, DVPGID: ni.Status.NetworkID, SourceNetwork: network.source, IPs: ips})
 		}
 		var allocations netop.IPAddressAllocationList
 		if err := reader.List(ctx, &allocations, client.InNamespace(ns)); err != nil {
@@ -285,7 +287,7 @@ func (c sourceNetworkCache) resolve(ctx context.Context, reader client.Reader, r
 		c[ref] = resolvedNetwork{reason: "SourceVDNUnresolved"}
 		return c[ref], nil
 	}
-	c[ref] = resolvedNetwork{source: SourceNetwork{Network: ref, NetworkUID: network.UID, VDN: vdn.Name, VDNUID: vdn.UID},
+	c[ref] = resolvedNetwork{source: SourceNetwork{Network: ref, NetworkUID: network.UID, VDN: vdn.Name, VDNUID: vdn.UID, VDNGeneration: vdn.Generation},
 		ipv4Mode: netop.NetworkInterfaceIPAssignmentMode(vdn.Spec.IPAssignmentMode)}
 	return c[ref], nil
 }

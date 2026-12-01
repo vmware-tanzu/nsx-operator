@@ -19,6 +19,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	nsx "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
@@ -63,13 +64,13 @@ func reservationClient(t *testing.T, objects ...client.Object) *fake.ClientBuild
 
 func linkedVDN(source SourceNetwork) (*netop.VSphereDistributedNetwork, *unstructured.Unstructured) {
 	vdn := &netop.VSphereDistributedNetwork{ObjectMeta: metav1.ObjectMeta{Name: source.VDN, UID: source.VDNUID}}
+	vdn.Spec.PortGroupID = "dvportgroup-100"
 	link := &unstructured.Unstructured{Object: map[string]any{
 		"spec": map[string]any{
 			"sourceVDN":  map[string]any{"name": source.VDN},
 			"subnetPath": targetPath,
 			"dvpgMappings": []any{
 				map[string]any{"dvpgID": "dvportgroup-100", "portSettingPath": targetPath + "/port-settings/first"},
-				map[string]any{"dvpgID": "dvportgroup-200", "portSettingPath": targetPath + "/port-settings/second"},
 			},
 		},
 		"status": map[string]any{"conditions": []any{
@@ -287,4 +288,49 @@ func TestExactReservationAddressSet(t *testing.T) {
 			require.Equal(t, tc.want, matchesReservationIPs(tc.ips, expected))
 		})
 	}
+}
+
+func TestReservationGateChecksCurrentMultiDVPGLink(t *testing.T) {
+	ctx := context.Background()
+	source := SourceNetwork{VDN: "vdn", VDNUID: "vdn-uid"}
+	vdn, link := linkedVDN(source)
+	workload := Workload{Reservation: types.NamespacedName{Namespace: StagingNamespace, Name: "reservation"},
+		UID: "reservation", Source: source, IPs: []string{"192.0.2.10"},
+		owner: stagingSource{Kind: "NetworkInterface", Namespace: "tenant", Name: "nic", UID: "nic-uid"}}
+	// The pinned typed fake would drop spec.portGroupIDs on conversion. Serve
+	// the same unstructured wire object that a direct API reader would receive.
+	wire := &unstructured.Unstructured{}
+	wire.SetGroupVersionKind(netop.SchemeGroupVersion.WithKind(sourceVDNKind))
+	wire.SetName(source.VDN)
+	wire.SetUID(source.VDNUID)
+	require.NoError(t, unstructured.SetNestedStringSlice(wire.Object, []string{vdn.Spec.PortGroupID, "dvportgroup-200"}, "spec", "portGroupIDs"))
+	require.NoError(t, unstructured.SetNestedField(wire.Object, vdn.Spec.PortGroupID, "spec", "portGroupID"))
+	reader := reservationClient(t, link).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, underlying client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if vdnObject, ok := obj.(*unstructured.Unstructured); ok && vdnObject.GetKind() == sourceVDNKind {
+				*vdnObject = *wire.DeepCopy()
+				return nil
+			}
+			return underlying.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	check := func(ref types.NamespacedName, reason string) {
+		t.Helper()
+		blockers, err := Check(ctx, reader, Inventory{Workloads: []Workload{workload}})
+		require.NoError(t, err)
+		require.Equal(t, []Blocker{{ref, reason}}, blockers)
+	}
+	check(types.NamespacedName{Name: source.VDN}, "VDNSubnetLinkMappingsMismatch")
+
+	entries, _, err := unstructured.NestedSlice(link.Object, "spec", "dvpgMappings")
+	require.NoError(t, err)
+	entries = append(entries, map[string]any{"dvpgID": "dvportgroup-200", "portSettingPath": targetPath + "/port-settings/second"})
+	require.NoError(t, unstructured.SetNestedSlice(link.Object, entries, "spec", "dvpgMappings"))
+	require.NoError(t, reader.Update(ctx, link))
+	iface := types.NamespacedName{Namespace: workload.owner.Namespace, Name: workload.owner.Name}
+	check(iface, "InterfaceDVPGUnresolved")
+	workload.DVPGID = "dvportgroup-other"
+	check(iface, "InterfaceDVPGUnresolved")
+	workload.DVPGID = "dvportgroup-200"
+	check(workload.Reservation, "ReservationMissing")
 }

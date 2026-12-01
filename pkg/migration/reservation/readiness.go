@@ -28,6 +28,7 @@ type Workload struct {
 	UID         types.UID
 	Source      SourceNetwork
 	IPs         []string
+	DVPGID      string
 	owner       stagingSource
 }
 
@@ -100,7 +101,7 @@ func Check(ctx context.Context, reader client.Reader, inventory Inventory) ([]Bl
 		return nil, fmt.Errorf("a realized NSX VIP allocation reader is required")
 	}
 	var blockers []Blocker
-	linkTargets := map[sourceVDN]targetObservation{}
+	linkTargets := map[sourceVDN]linkObservation{}
 	stagingSubnets := map[string]targetObservation{}
 	for _, w := range inventory.Workloads {
 		source := sourceVDN{name: w.Source.VDN, uid: w.Source.VDNUID}
@@ -117,6 +118,15 @@ func Check(ctx context.Context, reader client.Reader, inventory Inventory) ([]Bl
 			}
 		}
 		if target.reason != "" {
+			continue
+		}
+		if (w.DVPGID != "" && !target.dvpgs.Has(w.DVPGID)) ||
+			(w.owner.Kind == "NetworkInterface" && w.DVPGID == "" && len(target.dvpgs) > 1) {
+			ref := types.NamespacedName{Namespace: w.owner.Namespace, Name: w.owner.Name}
+			if ref.Name == "" {
+				ref = w.Reservation
+			}
+			blockers = append(blockers, Blocker{ref, "InterfaceDVPGUnresolved"})
 			continue
 		}
 		for _, ip := range w.IPs {

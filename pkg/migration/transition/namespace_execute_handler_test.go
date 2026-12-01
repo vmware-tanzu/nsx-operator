@@ -30,14 +30,15 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", UID: "batch-uid", Generation: 2}}
 	batch.Spec.Action = api.ActionExecute
 	batch.Spec.Namespaces = []string{"tenant", "second-tenant"}
-	status := &api.TransitionStatus{LastAction: api.ActionExecute, ActionGeneration: 2, ActionState: api.ActionStateRunning}
+	status := &api.TransitionStatus{LastAction: api.ActionExecute, ActionGeneration: 2, ObservedGeneration: 2, ActionState: api.ActionStateRunning}
+	batch.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: *status}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "tenant", UID: "pod-uid"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.10"}}
-	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch, pod,
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(batch).WithObjects(batch, pod,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "second-tenant"}}).Build()
 	handoffs := 0
-	state := NamespaceCutoverState{Prepared: true, AdmissionProtected: true}
+	state := NamespaceCutoverState{Prepared: true}
 	handler := NamespaceExecuteHandler{
 		Staging: reservation.StagingObserver{Reader: kube},
 		ReadState: func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error) {
@@ -74,4 +75,11 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 	_, err = engine.Reconcile(ctx, req)
 	require.NoError(t, err)
 	require.Equal(t, 2, handoffs, "a started switch never bypasses the gate for another namespace")
+
+	batch.Status.ActionGeneration = 1
+	require.NoError(t, kube.Status().Update(ctx, batch))
+	state.SwitchingNamespaces = batch.Spec.Namespaces
+	_, err = handler.Reconcile(ctx, req)
+	require.ErrorContains(t, err, "has no active checkpoint")
+	require.Equal(t, 2, handoffs, "a stale checkpoint cannot resume provider cutover")
 }

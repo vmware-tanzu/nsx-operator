@@ -20,8 +20,7 @@ import (
 // NamespaceCutoverState comes from the live fabric/mapping and provider
 // reconcilers. Frontend is their verified shared LB VPC and frontend IPBlock.
 type NamespaceCutoverState struct {
-	Prepared           bool
-	AdmissionProtected bool
+	Prepared bool
 	// SwitchingNamespaces contains only namespaces whose provider change has
 	// already been accepted for this transition, as observed on the live objects.
 	SwitchingNamespaces []string
@@ -29,7 +28,8 @@ type NamespaceCutoverState struct {
 }
 
 // NamespaceExecuteHandler runs the reservation gate immediately before handing
-// off to the provider switch. The downstream handler owns completion of Execute.
+// off to the provider switch. The downstream handler owns attachment, delegated
+// traffic verification and completion of Execute.
 type NamespaceExecuteHandler struct {
 	Staging   reservation.StagingObserver
 	ReadState func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error)
@@ -47,13 +47,13 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 	if h.Staging.Reader == nil || h.ReadState == nil || h.Cutover == nil {
 		return Result{}, fmt.Errorf("namespace Execute requires live staging, preparation, and provider-switch collaborators")
 	}
+	if err := h.checkExecuteCheckpoint(ctx, batch, req.Generation); err != nil {
+		return Result{}, err
+	}
 	state, err := h.ReadState(ctx, batch)
 	if err != nil {
 		reservationWait(req, "PreparationCheckFailed", "Could not verify provider and preparation state")
 		return Result{}, err
-	}
-	if !state.AdmissionProtected {
-		return reservationWait(req, "AdmissionProtectionPending", "Waiting for workload admission protection"), nil
 	}
 	switching := sets.New(state.SwitchingNamespaces...)
 	var pending []string
@@ -89,16 +89,30 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 		meta.SetStatusCondition(&req.Status.Conditions, metav1.Condition{Type: "StagedReservationsReady", Status: metav1.ConditionTrue,
 			Reason: "ReservationsVerified", Message: "All discovered source addresses have ready staged reservations", ObservedGeneration: req.Generation})
 	}
-	// Discovery and NSX reads can take time. Fence the next write against a
-	// superseded or replaced request, even when resuming an existing switch.
-	var current api.NamespaceNetworkTransition
-	if err := h.Staging.Reader.Get(ctx, client.ObjectKeyFromObject(batch), &current); err != nil {
+	// Discovery and NSX reads can take time. Recheck the live action before
+	// handing off, including when resuming an existing switch.
+	if err := h.checkExecuteCheckpoint(ctx, batch, req.Generation); err != nil {
 		return Result{}, err
 	}
-	if current.UID != batch.UID || current.Generation != req.Generation || current.Spec.Action != api.ActionExecute || !current.DeletionTimestamp.IsZero() {
-		return Result{}, fmt.Errorf("namespace Execute request %s changed before provider handoff", batch.Name)
-	}
 	return h.Cutover.Reconcile(ctx, req)
+}
+
+// The admission webhooks enforce protection from the existing Execute state.
+// Verify the durable checkpoint on which permitted controller writes depend.
+func (h NamespaceExecuteHandler) checkExecuteCheckpoint(ctx context.Context, batch *api.NamespaceNetworkTransition, generation int64) error {
+	var current api.NamespaceNetworkTransition
+	if err := h.Staging.Reader.Get(ctx, client.ObjectKeyFromObject(batch), &current); err != nil {
+		return err
+	}
+	if current.UID != batch.UID || current.Generation != generation || current.Spec.Action != api.ActionExecute || !current.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("namespace Execute request %s changed before provider handoff", batch.Name)
+	}
+	status := current.Status
+	if status == nil || status.LastAction != api.ActionExecute || status.ActionGeneration != generation || status.ObservedGeneration != generation ||
+		(status.ActionState != api.ActionStateRunning && status.ActionState != api.ActionStateFailed) {
+		return fmt.Errorf("namespace Execute request %s has no active checkpoint for generation %d", batch.Name, generation)
+	}
+	return nil
 }
 
 func reservationWait(req Request, reason, message string) Result {
