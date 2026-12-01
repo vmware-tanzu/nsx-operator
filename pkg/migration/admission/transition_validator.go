@@ -146,6 +146,11 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 			return admission.Errored(http.StatusBadRequest, fmt.Errorf("the existing migration transition has no UID"))
 		}
 		if isNamespace {
+			if len(namespaceNames) != 0 {
+				if err := namespaces.Validate(ctx, v.Reader, namespaceNames); err != nil {
+					return admission.Denied(fmt.Sprintf("Namespace batch members are unavailable: %v", err))
+				}
+			}
 			complete, err := stageOneComplete(ctx, v.Reader)
 			if err != nil {
 				return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("checking Stage 1 migration completion: %w", err))

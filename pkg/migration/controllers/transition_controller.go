@@ -118,12 +118,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 		}
 		readyForDispatch := true
 		if r.Engine.Enabled && r.Stage == transition.Namespaces &&
-			(action == api.ActionExecute || action == api.ActionRollback) &&
 			r.Engine.Handlers[transition.Key{Stage: r.Stage, Action: action}] != nil {
-			if err := namespaces.Validate(ctx, r.reader(), obj.(*api.NamespaceNetworkTransition).Spec.Namespaces); err != nil {
+			batch := obj.(*api.NamespaceNetworkTransition)
+			if identityErr := namespaces.Validate(ctx, r.reader(), batch.Spec.Namespaces); identityErr != nil {
 				transition.Block(status, obj.GetGeneration(), "NamespaceUnavailable",
-					fmt.Sprintf("Could not validate namespace members before %s: %v", action, err))
-				reconcileErr = fmt.Errorf("validating namespace members before %s: %w", action, err)
+					fmt.Sprintf("Could not validate namespace members before %s: %v", action, identityErr))
+				reconcileErr = fmt.Errorf("validating namespace members before %s: %w", action, identityErr)
 				readyForDispatch = false
 			}
 		}
@@ -155,6 +155,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 			result, reconcileErr = r.Engine.Reconcile(ctx, request)
 		}
 	}
+	// Persist status mutations even when the engine returned an error so the
+	// failed action result remains observable.
 	if !equality.Semantic.DeepEqual(previous, obj) {
 		if err := r.Status().Update(ctx, obj); err != nil {
 			return ctrl.Result{}, fmt.Errorf("persisting transition status: %w", err)

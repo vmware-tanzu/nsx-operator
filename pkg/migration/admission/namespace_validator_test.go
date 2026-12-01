@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -284,20 +283,23 @@ func TestNamespaceLifecycleValidatorSupportsV1Alpha2NetworkingUnion(t *testing.T
 	t.Run("controller may switch the nested provider union only", func(t *testing.T) {
 		scheme := runtime.NewScheme()
 		require.NoError(t, api.AddToScheme(scheme))
-		require.NoError(t, corev1.AddToScheme(scheme))
 		transition := &api.NamespaceNetworkTransition{
 			ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 3},
 			Spec:       api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}},
-			Status:     &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 3, ObservedGeneration: 3}},
+			Status: &api.NamespaceNetworkTransitionStatus{
+				TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 3, ObservedGeneration: 3},
+			},
 		}
-		validator := NamespaceLifecycleValidator{Reader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(transition, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "k8s-ns-uid"}}).Build(), ControllerUser: "controller"}
+		validator := NamespaceLifecycleValidator{Reader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(transition).Build(), ControllerUser: "controller"}
 		oldObject := `{"metadata":{"name":"tenant","uid":"supervisor-ns-uid"},"spec":{"networking":{"vsphereNetworkConfig":{}},"other":"same"}}`
 		newObject := `{"metadata":{"name":"tenant","uid":"supervisor-ns-uid"},"spec":{"networking":{"vpcNetworkConfig":{}},"other":"same"}}`
 		request := supervisorNamespaceRequest(admissionv1.Update, newObject, "controller")
 		request.OldObject = runtime.RawExtension{Raw: []byte(oldObject)}
 		require.True(t, validator.Handle(context.Background(), request).Allowed)
 		request.Object = runtime.RawExtension{Raw: []byte(`{"metadata":{"name":"tenant","uid":"replacement-uid"},"spec":{"networking":{"vpcNetworkConfig":{}} ,"other":"same"}}`)}
-		require.False(t, validator.Handle(context.Background(), request).Allowed, "controller updates must preserve the API object UID")
+		response := validator.Handle(context.Background(), request)
+		require.False(t, response.Allowed, "controller updates must preserve the API object UID")
+		require.Contains(t, response.Result.Message, "only its migration controller may change")
 
 		request.Object = runtime.RawExtension{Raw: []byte(`{"metadata":{"name":"tenant","uid":"supervisor-ns-uid"},"spec":{"networking":{"vpcNetworkConfig":{}},"other":"changed"}}`)}
 		require.False(t, validator.Handle(context.Background(), request).Allowed)

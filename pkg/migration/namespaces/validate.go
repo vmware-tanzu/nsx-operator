@@ -17,27 +17,59 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// UnavailableError indicates that a batch member cannot currently be read or used.
+type UnavailableError struct {
+	err error
+}
+
+func (e *UnavailableError) Error() string { return e.err.Error() }
+
+func (e *UnavailableError) Unwrap() error { return e.err }
+
+func unavailable(err error) error { return &UnavailableError{err: err} }
+
 // Validate rejects absent or terminating members before admitting a batch and
 // before dispatching a mutating handler. The lifecycle webhook prevents deleting
 // or recreating either object while the persisted batch can still operate on it.
 // These reads are not an atomic transaction with concurrent admission requests.
 func Validate(ctx context.Context, reader client.Reader, names []string) error {
+	if err := validateNames(names); err != nil {
+		return err
+	}
 	for _, name := range names {
 		namespace := &corev1.Namespace{}
 		if err := reader.Get(ctx, types.NamespacedName{Name: name}, namespace); err != nil {
-			return fmt.Errorf("reading Kubernetes Namespace %q: %w", name, err)
+			return unavailable(fmt.Errorf("reading Kubernetes Namespace %q: %w", name, err))
 		}
 		if !namespace.DeletionTimestamp.IsZero() {
-			return fmt.Errorf("Kubernetes Namespace %q is terminating", name)
+			return unavailable(fmt.Errorf("Kubernetes Namespace %q is terminating", name))
 		}
-		if err := validateSupervisorNamespace(ctx, reader, name); err != nil {
-			return err
+		supervisorNamespace, err := getSupervisorNamespace(ctx, reader, name)
+		if err != nil {
+			return unavailable(err)
+		}
+		if namespace.UID == "" || supervisorNamespace.GetUID() == "" {
+			return unavailable(fmt.Errorf("namespace %q has an empty Kubernetes Namespace or SupervisorNamespace UID", name))
 		}
 	}
 	return nil
 }
 
-func validateSupervisorNamespace(ctx context.Context, reader client.Reader, name string) error {
+func validateNames(names []string) error {
+	seen := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if name == "" {
+			return fmt.Errorf("namespace batch contains an empty namespace name")
+		}
+		if _, found := seen[name]; found {
+			return fmt.Errorf("namespace %q appears more than once in the batch", name)
+		}
+		seen[name] = struct{}{}
+	}
+	return nil
+}
+
+func getSupervisorNamespace(ctx context.Context, reader client.Reader, name string) (*unstructured.Unstructured, error) {
 	var lastErr error
 	for _, version := range []string{"v1alpha2", "v1alpha1"} {
 		object := &unstructured.Unstructured{}
@@ -45,14 +77,14 @@ func validateSupervisorNamespace(ctx context.Context, reader client.Reader, name
 		err := reader.Get(ctx, types.NamespacedName{Name: name}, object)
 		if err == nil {
 			if !object.GetDeletionTimestamp().IsZero() {
-				return fmt.Errorf("SupervisorNamespace %q is terminating", name)
+				return nil, fmt.Errorf("SupervisorNamespace %q is terminating", name)
 			}
-			return nil
+			return object, nil
 		}
 		lastErr = err
 		if !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
 			break
 		}
 	}
-	return fmt.Errorf("reading SupervisorNamespace %q: %w", name, lastErr)
+	return nil, fmt.Errorf("reading SupervisorNamespace %q: %w", name, lastErr)
 }
