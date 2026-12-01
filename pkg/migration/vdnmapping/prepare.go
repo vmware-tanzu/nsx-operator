@@ -23,7 +23,7 @@ type VDNPlan struct {
 
 type Preparation struct {
 	Ready       bool
-	WorkflowIDs []string
+	WorkflowIDs map[string]string // Keyed by plain DVPG MoID within this VDN.
 }
 
 // Preparer is the VDN mapping step of Execute. Its caller retains the returned
@@ -38,6 +38,7 @@ func (p Preparer) Reconcile(ctx context.Context, plan VDNPlan) (Preparation, err
 		return Preparation{}, fmt.Errorf("VDN preparation requires a converter, publisher, source identity, and 1 to 64 DVPGs")
 	}
 	mapping := Mapping{SourceName: plan.SourceName, SourceUID: plan.SourceUID, SubnetPath: plan.DVPGs[0].SubnetPath, PortSettings: map[string]string{}}
+	var dvcID string
 	for _, conversion := range plan.DVPGs {
 		if _, exists := mapping.PortSettings[conversion.DVPGID]; exists || conversion.SubnetPath != mapping.SubnetPath || conversion.VCenterUUID != plan.DVPGs[0].VCenterUUID {
 			return Preparation{}, fmt.Errorf("VDN %s requires distinct DVPGs from one vCenter on one target Subnet", plan.SourceName)
@@ -45,6 +46,11 @@ func (p Preparer) Reconcile(ctx context.Context, plan VDNPlan) (Preparation, err
 		if err := conversion.validate(); err != nil {
 			return Preparation{}, err
 		}
+		id := *conversion.Workflow.DvpgSpec[0].DistributedVlanConnectionConfig.DistributedVlanConnectionId
+		if dvcID != "" && id != dvcID {
+			return Preparation{}, fmt.Errorf("VDN %s requires one DVC for the shared target Subnet", plan.SourceName)
+		}
+		dvcID = id
 		mapping.PortSettings[conversion.DVPGID] = ""
 	}
 	if err := p.Publisher.checkSource(ctx, mapping); err != nil {
@@ -53,11 +59,11 @@ func (p Preparer) Reconcile(ctx context.Context, plan VDNPlan) (Preparation, err
 	if _, _, err := p.Publisher.stagingShare(ctx, mapping.SubnetPath); err != nil {
 		return Preparation{}, err
 	}
-	result := Preparation{}
+	result := Preparation{WorkflowIDs: make(map[string]string, len(plan.DVPGs))}
 	for _, conversion := range plan.DVPGs {
 		converted, err := p.Converter.Reconcile(ctx, conversion)
 		if converted.WorkflowID != "" {
-			result.WorkflowIDs = append(result.WorkflowIDs, converted.WorkflowID)
+			result.WorkflowIDs[conversion.DVPGID] = converted.WorkflowID
 		}
 		if err != nil || converted.PortSettingPath == "" {
 			return result, err

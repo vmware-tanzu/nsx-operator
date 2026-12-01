@@ -188,3 +188,100 @@ func TestPreparerChecksStagingCapacityBeforeConversion(t *testing.T) {
 	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(staging), staging))
 	require.Equal(t, shares, subnetShares(t, staging))
 }
+
+func TestConverterChecksExistingWorkflowBeforeReusingTag(t *testing.T) {
+	ctx := context.Background()
+	request := conversionRequest()
+	workflows := &conversionWorkflows{}
+	settings := &conversionSettings{path: targetPath + "/port-settings/dvpg-1"}
+	converter := Converter{Workflows: workflows, PortSettings: settings}
+	result, err := converter.Reconcile(ctx, request)
+	require.NoError(t, err)
+	workflows.current.DesiredState = ptr.To(nsxworkflow.DesiredStateConversion)
+	workflows.current.WorkflowState = &model.DvpgToSubnetWorkflowState{Status: ptr.To("RUNNING")}
+	settings.tagged = true
+	pending, err := converter.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Equal(t, result.WorkflowID, pending.WorkflowID)
+	require.Empty(t, pending.PortSettingPath)
+
+	workflowPath := targetPath + "/port-settings/other"
+	workflows.current.WorkflowState = &model.DvpgToSubnetWorkflowState{Status: ptr.To("SUCCESS"), MigrationStatus: &model.DvpgToSubnetMigrationStatus{
+		NsxObject: []model.DvpgToSubnetNsxObjectMigrationStatus{{PolicyPath: &workflowPath, ResourceType: ptr.To("PortConfig"), State: ptr.To("COMPLETED")}},
+	}}
+	_, err = converter.Reconcile(ctx, request)
+	require.ErrorContains(t, err, "but workflow")
+	require.Equal(t, []string{nsxworkflow.DesiredStatePlan}, workflows.puts)
+}
+
+func TestPreparerRejectsMixedDVCBeforeAnyConversion(t *testing.T) {
+	first, second := conversionRequest(), conversionRequest()
+	second.DVPGID = "dvportgroup-2"
+	second.Workflow.DvpgSpec[0].DvpgRef = ptr.To("cm-1:dvportgroup-2")
+	second.Workflow.DvpgSpec[0].DistributedVlanConnectionConfig.DistributedVlanConnectionId = ptr.To("dvc-2")
+	source := testSourceVDN(t, "multi", "source-uid", first.DVPGID, second.DVPGID)
+	publisher, _, _ := testPublisher(t, source)
+	workflows := &conversionWorkflows{}
+	preparer := Preparer{Publisher: publisher, Converter: &Converter{Workflows: workflows, PortSettings: &conversionSettings{}}}
+	_, err := preparer.Reconcile(context.Background(), VDNPlan{SourceName: source.GetName(), SourceUID: source.GetUID(),
+		DVPGs: []DVPGConversion{first, second}})
+	require.ErrorContains(t, err, "requires one DVC")
+	require.Empty(t, workflows.puts)
+}
+
+type settingsByDVPG map[string]*conversionSettings
+
+func (s settingsByDVPG) Find(ctx context.Context, tag model.Tag) ([]model.VpcSubnetPortSetting, error) {
+	return s[*tag.Tag].Find(ctx, tag)
+}
+
+func (s settingsByDVPG) EnsureTag(ctx context.Context, path, dvc string, tag model.Tag, write bool) (bool, error) {
+	return s[*tag.Tag].EnsureTag(ctx, path, dvc, tag, write)
+}
+
+func TestPreparerRecoversMultiDVPGAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	first, second := conversionRequest(), conversionRequest()
+	second.DVPGID = "dvportgroup-2"
+	second.Workflow.DvpgSpec[0].DvpgRef = ptr.To("cm-1:dvportgroup-2")
+	source := testSourceVDN(t, "multi", "source-uid", first.DVPGID, second.DVPGID)
+	subnet := &vpc.Subnet{
+		ObjectMeta: metav1.ObjectMeta{Name: "staging-alias", Namespace: StagingNamespace,
+			Annotations: map[string]string{nsx.AnnotationAssociatedResource: "workload:target:vlan-120"}},
+		Status: vpc.SubnetStatus{Shared: true, Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}}},
+	}
+	publisher, kube, _ := testPublisher(t, source, subnet)
+	settings := settingsByDVPG{
+		"vc-1:dvportgroup-1": {path: targetPath + "/port-settings/first", tagged: true},
+		"vc-1:dvportgroup-2": {path: targetPath + "/port-settings/second"},
+	}
+	workflows := &conversionWorkflows{}
+	plan := VDNPlan{SourceName: source.GetName(), SourceUID: source.GetUID(), DVPGs: []DVPGConversion{first, second}}
+	preparer := Preparer{Publisher: publisher, Converter: &Converter{Workflows: workflows, PortSettings: settings}}
+	pending, err := preparer.Reconcile(ctx, plan)
+	require.NoError(t, err)
+	handle := pending.WorkflowIDs[second.DVPGID]
+	require.NotEmpty(t, handle)
+	require.NotContains(t, pending.WorkflowIDs, first.DVPGID)
+	require.False(t, pending.Ready)
+
+	workflows.current.DesiredState = ptr.To(nsxworkflow.DesiredStateConversion)
+	setting := settings["vc-1:dvportgroup-2"]
+	workflows.current.WorkflowState = &model.DvpgToSubnetWorkflowState{Status: ptr.To("SUCCESS"), MigrationStatus: &model.DvpgToSubnetMigrationStatus{
+		NsxObject: []model.DvpgToSubnetNsxObjectMigrationStatus{{PolicyPath: &setting.path, ResourceType: ptr.To("PortConfig"), State: ptr.To("COMPLETED")}},
+	}}
+	preparer.Converter = &Converter{Workflows: workflows, PortSettings: settings}
+	_, err = preparer.Reconcile(ctx, plan)
+	require.NoError(t, err)
+	published, err := preparer.Reconcile(ctx, plan)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{second.DVPGID: handle}, published.WorkflowIDs)
+
+	mapping := Mapping{SourceName: source.GetName(), SourceUID: source.GetUID(), SubnetPath: targetPath,
+		PortSettings: map[string]string{first.DVPGID: settings["vc-1:dvportgroup-1"].path, second.DVPGID: setting.path}}
+	link, err := newLink(mapping)
+	require.NoError(t, err)
+	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(link), link))
+	require.True(t, matchesMapping(link, mapping))
+	require.Equal(t, []string{nsxworkflow.DesiredStatePlan}, workflows.puts)
+}

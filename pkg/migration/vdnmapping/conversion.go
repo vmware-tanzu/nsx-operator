@@ -85,18 +85,24 @@ func (c *Converter) Reconcile(ctx context.Context, conversion DVPGConversion) (C
 		return ConversionResult{}, fmt.Errorf("reading workflow %s: %w", id, err)
 	}
 	result := ConversionResult{}
+	var taggedPath string
+	if len(settings) == 1 {
+		taggedPath = ptr.Deref(settings[0].Path, "")
+		if !isPortSettingChild(taggedPath, conversion.SubnetPath) {
+			return result, fmt.Errorf("tagged PortSetting %q for DVPG %s is outside expected Subnet %s", taggedPath, conversion.DVPGID, conversion.SubnetPath)
+		}
+	}
 	if err == nil {
 		result.WorkflowID = id
+		if ptr.Deref(workflow.Id, "") != id {
+			return result, fmt.Errorf("NSX returned a different workflow when reading %s", id)
+		}
 		if err := conversion.checkWorkflow(workflow); err != nil {
 			return result, err
 		}
-	}
-	if len(settings) == 1 {
-		path := ptr.Deref(settings[0].Path, "")
-		if !isPortSettingChild(path, conversion.SubnetPath) {
-			return result, fmt.Errorf("tagged PortSetting %q for DVPG %s is outside expected Subnet %s", path, conversion.DVPGID, conversion.SubnetPath)
-		}
-		return c.confirmSetting(ctx, conversion, tag, result, path, false)
+	} else if taggedPath != "" {
+		// A previously committed conversion can outlive its workflow.
+		return c.confirmSetting(ctx, conversion, tag, result, taggedPath, false)
 	}
 	request := conversion.Workflow
 	request.Id = ptr.To(id)
@@ -117,6 +123,9 @@ func (c *Converter) Reconcile(ctx context.Context, conversion DVPGConversion) (C
 		return result, err
 	}
 	if phase == nsxworkflow.DesiredStatePlan {
+		if taggedPath != "" {
+			return result, fmt.Errorf("DVPG %s already has a tagged PortSetting but workflow %s is still in PLAN", conversion.DVPGID, id)
+		}
 		if workflow.Revision == nil || workflow.ConversionPayload == nil {
 			return result, fmt.Errorf("NSX workflow %s completed PLAN without a revision and conversion payload", id)
 		}
@@ -129,7 +138,10 @@ func (c *Converter) Reconcile(ctx context.Context, conversion DVPGConversion) (C
 	if err != nil {
 		return result, err
 	}
-	return c.confirmSetting(ctx, conversion, tag, result, path, true)
+	if taggedPath != "" && taggedPath != path {
+		return result, fmt.Errorf("DVPG %s has tagged PortSetting %q but workflow %s realized %q", conversion.DVPGID, taggedPath, id, path)
+	}
+	return c.confirmSetting(ctx, conversion, tag, result, path, taggedPath == "")
 }
 
 func (conversion DVPGConversion) validate() error {
