@@ -6,6 +6,7 @@ package serviceendpoint
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -17,6 +18,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
@@ -102,6 +104,13 @@ func (r *ServiceEndpointReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 func (r *ServiceEndpointReconciler) handleUpdate(ctx context.Context, obj *v1alpha1.ServiceEndpoint) (ctrl.Result, error) {
 	r.StatusUpdater.IncreaseUpdateTotal()
+	if !controllerutil.ContainsFinalizer(obj, servicecommon.ServiceEndpointFinalizerName) {
+		controllerutil.AddFinalizer(obj, servicecommon.ServiceEndpointFinalizerName)
+		if err := r.Client.Update(ctx, obj); err != nil {
+			r.StatusUpdater.UpdateFail(ctx, obj, err, "Failed to add finalizer", setReadyStatusFalse)
+			return resultRequeue, err
+		}
+	}
 	if err := r.Service.CreateOrUpdateServiceEndpoint(obj); err != nil {
 		r.StatusUpdater.UpdateFail(ctx, obj, err, "", setReadyStatusFalse)
 		return resultRequeue, err
@@ -112,12 +121,49 @@ func (r *ServiceEndpointReconciler) handleUpdate(ctx context.Context, obj *v1alp
 
 func (r *ServiceEndpointReconciler) handleDeletion(ctx context.Context, req ctrl.Request, obj *v1alpha1.ServiceEndpoint) (ctrl.Result, error) {
 	r.StatusUpdater.IncreaseDeleteTotal()
+	hasFinalizer := controllerutil.ContainsFinalizer(obj, servicecommon.ServiceEndpointFinalizerName)
+	if hasFinalizer {
+		consumers, err := r.consumingVPCEndpoints(ctx, obj)
+		if err != nil {
+			r.StatusUpdater.DeleteFail(req.NamespacedName, obj, err)
+			return resultRequeue, err
+		}
+		if len(consumers) > 0 {
+			err := fmt.Errorf("ServiceEndpoint is in use by VPCEndpoint(s): %s", strings.Join(consumers, ", "))
+			r.StatusUpdater.DeleteFail(req.NamespacedName, obj, err)
+			return common.ResultRequeueAfter10sec, nil
+		}
+	}
 	if err := r.Service.DeleteServiceEndpoint(obj); err != nil {
 		r.StatusUpdater.DeleteFail(req.NamespacedName, obj, err)
 		return resultRequeue, err
 	}
+	if hasFinalizer {
+		controllerutil.RemoveFinalizer(obj, servicecommon.ServiceEndpointFinalizerName)
+		if err := r.Client.Update(ctx, obj); err != nil {
+			r.StatusUpdater.DeleteFail(req.NamespacedName, obj, err)
+			return resultRequeue, err
+		}
+	}
 	r.StatusUpdater.DeleteSuccess(req.NamespacedName, obj)
 	return resultNormal, nil
+}
+
+// consumingVPCEndpoints returns the namespace/name of VPCEndpoints referencing the ServiceEndpoint.
+func (r *ServiceEndpointReconciler) consumingVPCEndpoints(ctx context.Context, obj *v1alpha1.ServiceEndpoint) ([]string, error) {
+	veList := &v1alpha1.VPCEndpointList{}
+	if err := r.Client.List(ctx, veList); err != nil {
+		return nil, err
+	}
+	nsxID := r.Service.BuildServiceEndpointID(obj)
+	var consumers []string
+	for _, ve := range veList.Items {
+		parts := strings.Split(ve.Spec.ServiceEndpointName, ":")
+		if len(parts) == 3 && parts[2] == nsxID {
+			consumers = append(consumers, ve.Namespace+"/"+ve.Name)
+		}
+	}
+	return consumers, nil
 }
 
 func (r *ServiceEndpointReconciler) setupWithManager(mgr ctrl.Manager) error {

@@ -167,6 +167,7 @@ const (
 	SubnetFinalizerName                    = "subnet.nsx.vmware.com/finalizer"
 	SubnetSetFinalizerName                 = "subnetset.nsx.vmware.com/finalizer"
 	NetworkResourceTransitionFinalizerName = "migration.network.vmware.com/finalizer"
+	ServiceEndpointFinalizerName           = "serviceendpoint.nsx.vmware.com/finalizer"
 
 	IndexKeySubnetPath          = "IndexKeySubnetPath"
 	IndexKeySegmentPath         = "IndexKeySegmentPath"
