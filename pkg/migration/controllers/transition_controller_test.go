@@ -926,3 +926,38 @@ func TestReconcilePropagatesReadErrors(t *testing.T) {
 	require.ErrorIs(t, err, failure)
 	require.Zero(t, result)
 }
+
+type namespaceGetFailureReader struct {
+	client.Reader
+	err error
+}
+
+func (r namespaceGetFailureReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Namespace); ok {
+		return r.err
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+func TestNamespaceReadFailurePreservesRunningPhase(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 1}, Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, Phase: api.PhaseInfraTransitionComplete, Conditions: []metav1.Condition{{Type: api.ConditionInfraTransitionComplete, Status: metav1.ConditionTrue, ObservedGeneration: 1}}}}}
+	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 2}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 2, ObservedGeneration: 2, Phase: api.PhaseExecuting}}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(batch).WithObjects(infra, batch).Build()
+	failure := errors.New("API timeout")
+	reader := namespaceGetFailureReader{Reader: c, err: failure}
+	calls := 0
+	engine := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{{Stage: transition.Namespaces, Action: api.ActionExecute}: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
+		calls++
+		return transition.Result{}, nil
+	})}}
+	r := Reconciler{Client: c, APIReader: reader, Engine: engine, Stage: transition.Namespaces}
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "batch"}})
+	require.ErrorIs(t, err, failure)
+	require.Zero(t, calls)
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "batch"}, batch))
+	require.Equal(t, api.PhaseExecuting, batch.Status.Phase)
+	require.Equal(t, api.ActionStateRunning, batch.Status.ActionState)
+}

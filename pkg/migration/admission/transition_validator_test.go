@@ -226,3 +226,21 @@ func TestTransitionValidatorRejectsUnexpectedResource(t *testing.T) {
 	req := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{Operation: admissionv1.Update, Resource: metav1.GroupVersionResource{Group: api.GroupVersion.Group, Version: api.GroupVersion.Version, Resource: "unknown"}}}
 	require.False(t, (TransitionValidator{}).Handle(context.Background(), req).Allowed)
 }
+
+func TestNamespaceTransitionReadFailureReturnsUnavailable(t *testing.T) {
+	reader := getErrorReader{Reader: newTestTransitionValidator(t).Reader, err: errors.New("API timeout")}
+	resource := metav1.GroupVersionResource{Group: api.GroupVersion.Group, Version: api.GroupVersion.Version, Resource: "namespacenetworktransitions"}
+	for _, tc := range []struct {
+		name    string
+		request admission.Request
+	}{
+		{"create", admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{Operation: admissionv1.Create, Resource: resource, Object: runtime.RawExtension{Raw: []byte(`{"spec":{"action":"Evaluate","namespaces":["tenant"]}}`)}}}},
+		{"execute", admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{Operation: admissionv1.Update, Resource: resource, OldObject: runtime.RawExtension{Raw: []byte(`{"metadata":{"uid":"batch-uid","generation":1},"spec":{"action":"Evaluate","namespaces":["tenant"]},"status":{"lastAction":"Evaluate","actionState":"Succeeded","actionGeneration":1,"observedGeneration":1}}`)}, Object: runtime.RawExtension{Raw: []byte(`{"spec":{"action":"Execute","namespaces":["tenant"]}}`)}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := (TransitionValidator{Reader: reader}).Handle(context.Background(), tc.request)
+			require.False(t, response.Allowed)
+			require.EqualValues(t, http.StatusServiceUnavailable, response.Result.Code)
+		})
+	}
+}

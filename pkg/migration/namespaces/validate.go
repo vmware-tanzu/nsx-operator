@@ -34,19 +34,22 @@ func unavailable(err error) error { return &UnavailableError{err: err} }
 // These reads are not an atomic transaction with concurrent admission requests.
 func Validate(ctx context.Context, reader client.Reader, names []string) error {
 	if err := validateNames(names); err != nil {
-		return err
+		return unavailable(err)
 	}
 	for _, name := range names {
 		namespace := &corev1.Namespace{}
 		if err := reader.Get(ctx, types.NamespacedName{Name: name}, namespace); err != nil {
-			return unavailable(fmt.Errorf("reading Kubernetes Namespace %q: %w", name, err))
+			if apierrors.IsNotFound(err) {
+				return unavailable(fmt.Errorf("reading Kubernetes Namespace %q: %w", name, err))
+			}
+			return fmt.Errorf("reading Kubernetes Namespace %q: %w", name, err)
 		}
 		if !namespace.DeletionTimestamp.IsZero() {
 			return unavailable(fmt.Errorf("Kubernetes Namespace %q is terminating", name))
 		}
 		supervisorNamespace, err := getSupervisorNamespace(ctx, reader, name)
 		if err != nil {
-			return unavailable(err)
+			return err
 		}
 		if namespace.UID == "" || supervisorNamespace.GetUID() == "" {
 			return unavailable(fmt.Errorf("namespace %q has an empty Kubernetes Namespace or SupervisorNamespace UID", name))
@@ -70,21 +73,29 @@ func validateNames(names []string) error {
 }
 
 func getSupervisorNamespace(ctx context.Context, reader client.Reader, name string) (*unstructured.Unstructured, error) {
-	var lastErr error
+	var lastErr, notFoundErr error
 	for _, version := range []string{"v1alpha2", "v1alpha1"} {
 		object := &unstructured.Unstructured{}
 		object.SetGroupVersionKind(schema.GroupVersionKind{Group: "iaas.vmware.com", Version: version, Kind: "SupervisorNamespace"})
 		err := reader.Get(ctx, types.NamespacedName{Name: name}, object)
 		if err == nil {
 			if !object.GetDeletionTimestamp().IsZero() {
-				return nil, fmt.Errorf("SupervisorNamespace %q is terminating", name)
+				return nil, unavailable(fmt.Errorf("SupervisorNamespace %q is terminating", name))
 			}
 			return object, nil
 		}
 		lastErr = err
-		if !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
-			break
+		if apierrors.IsNotFound(err) {
+			notFoundErr = err
+			continue
 		}
+		if meta.IsNoMatchError(err) {
+			continue
+		}
+		return nil, fmt.Errorf("reading SupervisorNamespace %q: %w", name, err)
+	}
+	if notFoundErr != nil {
+		return nil, unavailable(fmt.Errorf("reading SupervisorNamespace %q: %w", name, notFoundErr))
 	}
 	return nil, fmt.Errorf("reading SupervisorNamespace %q: %w", name, lastErr)
 }
