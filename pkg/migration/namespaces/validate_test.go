@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -41,14 +42,14 @@ func TestValidateNamespaceMembers(t *testing.T) {
 				scheme.AddKnownTypeWithName(gv.WithKind("SupervisorNamespace"), &unstructured.Unstructured{})
 				scheme.AddKnownTypeWithName(gv.WithKind("SupervisorNamespaceList"), &unstructured.UnstructuredList{})
 			}
-			namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}}
+			namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "namespace-uid"}}
 			version := tc.supervisorVersion
 			if version == "" {
 				version = "v1alpha2"
 			}
 			supervisor := &unstructured.Unstructured{Object: map[string]interface{}{
 				"apiVersion": "iaas.vmware.com/" + version, "kind": "SupervisorNamespace",
-				"metadata": map[string]interface{}{"name": "tenant"},
+				"metadata": map[string]interface{}{"name": "tenant", "uid": "supervisor-uid"},
 			}}
 			now := metav1.Now()
 			if tc.terminating == "Namespace" {
@@ -73,6 +74,58 @@ func TestValidateNamespaceMembers(t *testing.T) {
 			} else {
 				require.ErrorContains(t, err, tc.wantError)
 			}
+		})
+	}
+}
+
+func TestValidateRejectsMalformedNamespaceLists(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		names   []string
+		wantErr string
+	}{
+		{name: "empty namespace name", names: []string{""}, wantErr: "empty namespace name"},
+		{name: "duplicate namespace", names: []string{"tenant", "tenant"}, wantErr: `namespace "tenant" appears more than once`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := client.Reader(nil)
+			if tc.name == "duplicate namespace" {
+				reader = liveNamespaceReader()
+			}
+			err := Validate(context.Background(), reader, tc.names)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+	require.NoError(t, Validate(context.Background(), nil, nil), "empty input is a no-op; the CRD independently requires at least one namespace")
+}
+
+func liveNamespaceReader() client.Reader {
+	return namespaceIdentityReader("namespace-uid", "supervisor-uid")
+}
+
+func namespaceIdentityReader(namespaceUID, supervisorUID string) client.Reader {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	gv := schema.GroupVersion{Group: "iaas.vmware.com", Version: "v1alpha2"}
+	scheme.AddKnownTypeWithName(gv.WithKind("SupervisorNamespace"), &unstructured.Unstructured{})
+	scheme.AddKnownTypeWithName(gv.WithKind("SupervisorNamespaceList"), &unstructured.UnstructuredList{})
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: types.UID(namespaceUID)}}
+	supervisor := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace",
+		"metadata": map[string]interface{}{"name": "tenant", "uid": supervisorUID},
+	}}
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(namespace, supervisor).Build()
+}
+
+func TestValidateRejectsEmptyUIDs(t *testing.T) {
+	for _, tc := range []struct{ name, namespaceUID, supervisorUID string }{
+		{"namespace", "", "supervisor-uid"}, {"supervisor", "namespace-uid", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := Validate(context.Background(), namespaceIdentityReader(tc.namespaceUID, tc.supervisorUID), []string{"tenant"})
+			require.ErrorContains(t, err, "empty Kubernetes Namespace or SupervisorNamespace UID")
+			var unavailable *UnavailableError
+			require.ErrorAs(t, err, &unavailable)
 		})
 	}
 }
