@@ -53,3 +53,19 @@ func TestServiceEndpointStoreApply(t *testing.T) {
 	assert.NoError(t, store.Apply(obj))
 	assert.Nil(t, store.GetByKey("se-1"))
 }
+
+func TestGetNSXID(t *testing.T) {
+	service := &ServiceEndpointService{ServiceEndpointStore: buildServiceEndpointStore()}
+	id := "se-1"
+	uid := "uid-1"
+	scope := common.TagScopeServiceEndpointCRUID
+	assert.NoError(t, service.ServiceEndpointStore.Apply(&model.VpcServiceEndpoint{Id: &id, Tags: []model.Tag{{Scope: &scope, Tag: &uid}}}))
+
+	got, err := service.GetNSXID("uid-1")
+	assert.NoError(t, err)
+	assert.Equal(t, "se-1", got)
+
+	got, err = service.GetNSXID("missing")
+	assert.NoError(t, err)
+	assert.Empty(t, got)
+}

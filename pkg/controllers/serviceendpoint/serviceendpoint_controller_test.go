@@ -177,7 +177,7 @@ func TestServiceEndpointReconciler_Reconcile(t *testing.T) {
 	patch.Reset()
 }
 
-func TestServiceEndpointReconciler_DeletionWithFinalizer(t *testing.T) {
+func TestServiceEndpointReconciler_Finalizer(t *testing.T) {
 	mockCtl := gomock.NewController(t)
 	defer mockCtl.Finish()
 	k8sClient := mock_client.NewMockClient(mockCtl)
@@ -185,40 +185,102 @@ func TestServiceEndpointReconciler_DeletionWithFinalizer(t *testing.T) {
 	r := newFakeServiceEndpointReconciler(k8sClient, service)
 	ctx := context.Background()
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns-1", Name: "se1"}}
+	errFake := errors.New("fake error")
 
+	var nsxIDErr, nsxDeleteErr error
+	nsxID := "se1_abc"
 	defer gomonkey.ApplyMethod(reflect.TypeOf(service), "GetNSXID", func(_ *serviceendpoint.ServiceEndpointService, _ types.UID) (string, error) {
-		return "se1_abc", nil
+		return nsxID, nsxIDErr
 	}).Reset()
 	defer gomonkey.ApplyMethod(reflect.TypeOf(service), "DeleteServiceEndpoint", func(_ *serviceendpoint.ServiceEndpointService, _ interface{}) error {
+		return nsxDeleteErr
+	}).Reset()
+	defer gomonkey.ApplyMethod(reflect.TypeOf(service), "CreateOrUpdateServiceEndpoint", func(_ *serviceendpoint.ServiceEndpointService, _ *v1alpha1.ServiceEndpoint) error {
 		return nil
 	}).Reset()
 
-	for _, tc := range []struct {
-		name     string
-		refName  string
-		blocked  bool
-		expected ctrl.Result
-	}{
-		{"in use", "proj:vpc:se1_abc", true, ctrcommon.ResultRequeueAfter10sec},
-		{"not in use", "proj:vpc:other_id", false, resultNormal},
-	} {
+	expectGet := func(deleting bool) {
 		k8sClient.EXPECT().Get(ctx, gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
-			now := metav1.Now()
-			obj.SetDeletionTimestamp(&now)
-			obj.SetFinalizers([]string{servicecommon.ServiceEndpointFinalizerName})
+			if deleting {
+				now := metav1.Now()
+				obj.SetDeletionTimestamp(&now)
+				obj.SetFinalizers([]string{servicecommon.ServiceEndpointFinalizerName})
+			}
 			return nil
 		})
-		k8sClient.EXPECT().List(ctx, gomock.Any()).DoAndReturn(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
-			list.(*v1alpha1.VPCEndpointList).Items = []v1alpha1.VPCEndpoint{{Spec: v1alpha1.VPCEndpointSpec{ServiceEndpointName: tc.refName}}}
-			return nil
-		})
-		if !tc.blocked {
-			k8sClient.EXPECT().Update(ctx, gomock.Any()).Return(nil)
-		}
-		result, err := r.Reconcile(ctx, req)
-		assert.NoError(t, err, tc.name)
-		assert.Equal(t, tc.expected, result, tc.name)
 	}
+	expectList := func(refName string, err error) {
+		k8sClient.EXPECT().List(ctx, gomock.Any()).DoAndReturn(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
+			list.(*v1alpha1.VPCEndpointList).Items = []v1alpha1.VPCEndpoint{{Spec: v1alpha1.VPCEndpointSpec{ServiceEndpointName: refName}}}
+			return err
+		})
+	}
+
+	// add finalizer fails
+	expectGet(false)
+	k8sClient.EXPECT().Update(ctx, gomock.Any()).Return(errFake)
+	k8sClient.EXPECT().Status().Return(fakeStatusWriter{})
+	result, err := r.Reconcile(ctx, req)
+	assert.Equal(t, errFake, err)
+	assert.Equal(t, resultRequeue, result)
+
+	// in use: blocked
+	expectGet(true)
+	expectList("proj:vpc:se1_abc", nil)
+	result, err = r.Reconcile(ctx, req)
+	assert.NoError(t, err)
+	assert.Equal(t, ctrcommon.ResultRequeueAfter10sec, result)
+
+	// list fails
+	expectGet(true)
+	expectList("", errFake)
+	result, err = r.Reconcile(ctx, req)
+	assert.Equal(t, errFake, err)
+	assert.Equal(t, resultRequeue, result)
+
+	// GetNSXID fails
+	nsxIDErr = errFake
+	expectGet(true)
+	result, err = r.Reconcile(ctx, req)
+	assert.Equal(t, errFake, err)
+	assert.Equal(t, resultRequeue, result)
+	nsxIDErr = nil
+
+	// not in use, NSX delete fails
+	nsxDeleteErr = errFake
+	expectGet(true)
+	expectList("proj:vpc:other_id", nil)
+	result, err = r.Reconcile(ctx, req)
+	assert.Equal(t, errFake, err)
+	assert.Equal(t, resultRequeue, result)
+	nsxDeleteErr = nil
+
+	// not in use, remove finalizer fails
+	expectGet(true)
+	expectList("proj:vpc:other_id", nil)
+	k8sClient.EXPECT().Update(ctx, gomock.Any()).Return(errFake)
+	result, err = r.Reconcile(ctx, req)
+	assert.Equal(t, errFake, err)
+	assert.Equal(t, resultRequeue, result)
+
+	// not in use: finalizer removed
+	expectGet(true)
+	expectList("proj:vpc:other_id", nil)
+	k8sClient.EXPECT().Update(ctx, gomock.Any()).DoAndReturn(func(_ context.Context, obj client.Object, _ ...client.UpdateOption) error {
+		assert.Empty(t, obj.GetFinalizers())
+		return nil
+	})
+	result, err = r.Reconcile(ctx, req)
+	assert.NoError(t, err)
+	assert.Equal(t, resultNormal, result)
+
+	// no NSX object: nothing to check, no List call
+	nsxID = ""
+	expectGet(true)
+	k8sClient.EXPECT().Update(ctx, gomock.Any()).Return(nil)
+	result, err = r.Reconcile(ctx, req)
+	assert.NoError(t, err)
+	assert.Equal(t, resultNormal, result)
 }
 
 func TestServiceEndpointReconciler_CollectGarbage(t *testing.T) {
