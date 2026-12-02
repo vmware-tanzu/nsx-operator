@@ -83,4 +83,8 @@ func TestObserveVDNSubnetLink(t *testing.T) {
 	got, err = observe(nil, source)
 	require.NoError(t, err)
 	require.False(t, got.Ready)
+	_, err = observe(newLink(), nil)
+	require.ErrorContains(t, err, "source VDN is missing")
+	_, err = observe(nil, nil)
+	require.ErrorContains(t, err, "source VDN is missing")
 }

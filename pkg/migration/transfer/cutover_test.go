@@ -8,12 +8,13 @@ import (
 
 	"github.com/stretchr/testify/require"
 	netapi "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
-	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
-	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+
+	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
+	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 )
 
 func TestAggregateCutoversForTwoDVPGs(t *testing.T) {
@@ -59,7 +60,50 @@ func TestAggregateCutoversForTwoDVPGs(t *testing.T) {
 	require.False(t, result.Ready)
 	require.True(t, result.Failed())
 	require.Contains(t, result.Failures[0], "PortSetting path mismatch")
+	require.Empty(t, result.Pending)
+	require.Equal(t, api.TransitionPhaseFailed, result.Operations[1].Phase)
+	require.Contains(t, result.Operations[1].Message, "PortSetting path mismatch")
+	child.Status.SubnetPortCutovers[1].Phase = api.TransitionPhaseFailed
+	child.Status.SubnetPortCutovers[1].Message = "backend failure"
+	result = AggregateWithCutoverEvidence(true, expected, children, evidence)
+	require.Contains(t, result.Operations[1].Message, "backend failure")
+	require.Contains(t, result.Operations[1].Message, "PortSetting path mismatch")
+	child.Status.SubnetPortCutovers[1].Phase = api.TransitionPhaseSucceeded
+	child.Status.SubnetPortCutovers[1].Message = ""
 	evidence[1].RealizedPortSettingPath = b
+	result = AggregateWithCutoverEvidence(true, expected, children, evidence[:1])
+	require.True(t, result.Failed())
+	require.Empty(t, result.Pending)
+	require.Equal(t, api.TransitionPhaseFailed, result.Operations[1].Phase)
+	require.Contains(t, result.Operations[1].Message, "missing cutover evidence")
+	result = AggregateWithCutoverEvidence(true, expected, nil, evidence[:1])
+	require.True(t, result.Failed())
+	require.Contains(t, result.Failures[0], "reservation-b")
+	require.Contains(t, result.Failures[0], "port-b")
+	require.Contains(t, result.Failures[0], "missing cutover evidence")
+	missingSource := append([]CutoverEvidence(nil), evidence...)
+	missingSource[1].SourceVDN = nil
+	result = AggregateWithCutoverEvidence(true, expected, children, missingSource)
+	require.True(t, result.Failed())
+	require.Contains(t, result.Operations[1].Message, "source VDN is missing")
+	missingPort := append([]CutoverEvidence(nil), evidence...)
+	missingPort[1].Port = nil
+	result = AggregateWithCutoverEvidence(true, expected, children, missingPort)
+	require.False(t, result.Failed())
+	require.Equal(t, api.TransitionPhaseInProgress, result.Operations[1].Phase)
+	require.NotEmpty(t, result.Pending)
+	result = AggregateWithCutoverEvidence(true, expected, children, append(append([]CutoverEvidence(nil), evidence...), evidence[1]))
+	require.True(t, result.Failed())
+	require.Equal(t, api.TransitionPhaseFailed, result.Operations[1].Phase)
+	require.Contains(t, result.Operations[1].Message, "duplicate cutover evidence")
+	child.Status.SubnetPortCutovers[1].AttachmentID = "other-vif"
+	result = AggregateWithCutoverEvidence(true, expected, children, evidence)
+	require.True(t, result.Failed())
+	require.Equal(t, api.TransitionPhaseFailed, result.Operations[1].Phase)
+	require.Contains(t, result.Operations[1].Message, "attachment ID mismatch")
+	child.Status.SubnetPortCutovers[1].AttachmentID = "vif-b"
+	require.True(t, AggregateWithCutoverEvidence(true, expected, children, evidence).Ready)
+	child.Status.SubnetPortCutovers[1].AttachmentID = ""
 	evidence[1].Port.Status.Attachment.ID = ""
 	result = AggregateWithCutoverEvidence(true, expected, children, evidence)
 	require.False(t, result.Ready)

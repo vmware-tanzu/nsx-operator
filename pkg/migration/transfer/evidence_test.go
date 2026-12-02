@@ -157,6 +157,7 @@ func TestVerifiedMoveIPs(t *testing.T) {
 	ips, ready, err = VerifiedMoveIPs(source, checkpoint, target)
 	require.NoError(t, err)
 	require.True(t, ready)
+	require.Equal(t, []string{"10.0.0.4"}, ips)
 	conflict := *checkpoint
 	conflict.IP = "10.0.0.9"
 	_, _, err = VerifiedMoveIPs(source, &conflict, target)

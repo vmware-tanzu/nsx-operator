@@ -33,13 +33,18 @@ type LinkObservation struct {
 
 // ObserveVDNSubnetLink verifies the supplied live source identity and the complete
 // expected mapping. The caller must independently verify live NSX topology.
+// A nil source means an authoritative lookup confirmed that the VDN is missing;
+// callers must handle incomplete discovery and read errors before calling.
 func ObserveVDNSubnetLink(link *unstructured.Unstructured, source *netapi.VSphereDistributedNetwork, expected LinkMapping) (LinkObservation, error) {
 	var out LinkObservation
 	if expected.SubnetPath == "" || len(expected.DVPGMappings) == 0 || len(expected.DVPGMappings) > 64 {
 		return out, fmt.Errorf("expected subnet and 1 to 64 DVPG mappings must be provided")
 	}
-	if link == nil || source == nil {
-		out.Pending = append(out.Pending, "VDNSubnetLink or source VDN is missing")
+	if source == nil {
+		return out, fmt.Errorf("source VDN is missing")
+	}
+	if link == nil {
+		out.Pending = append(out.Pending, "VDNSubnetLink is missing")
 		return out, nil
 	}
 	if source.Name == "" || source.UID == "" || source.Namespace != "" {
