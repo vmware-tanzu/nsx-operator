@@ -10,8 +10,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -228,6 +230,66 @@ func TestNamespaceCommitRechecksConsumersAfterCheckpoint(t *testing.T) {
 			require.Equal(t, []string{"workflow-a"}, deleted)
 		})
 	}
+}
+
+func TestNamespaceCommitBlocksUnverifiedSharedConsumers(t *testing.T) {
+	ctx := context.Background()
+	var deleted []string
+	f := newCommitFixture(t, workflowCleanupStub{check: func(string) (bool, error) { return true, nil }, delete: func(id string) error { deleted = append(deleted, id); return nil }})
+	f.checkpoint(t, ctx)
+	other := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "other", UID: "other-uid"}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"other-namespace"}}}
+	require.NoError(t, f.client.Create(ctx, other))
+	_, err := f.reconcile(ctx)
+	require.ErrorContains(t, err, "cannot verify shared workflow consumers")
+	require.Empty(t, deleted)
+	other.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning}}
+	require.NoError(t, f.client.Status().Update(ctx, other))
+	_, err = f.reconcile(ctx)
+	require.ErrorContains(t, err, "cannot verify shared workflow consumers")
+	require.Empty(t, deleted)
+}
+
+func TestCompletedIndependentBatchesCanCommitInEitherOrder(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	require.NoError(t, netop.AddToScheme(scheme))
+	batch := func(name, namespace, vdn, workflow string) *api.NamespaceNetworkTransition {
+		return &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name), Generation: 1}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{namespace}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, Phase: api.PhaseCompleted, NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: vdn, WorkflowID: workflow}}}}}
+	}
+	a := batch("a", "ns-a", "vdn-a", "workflow-a")
+	b := batch("b", "ns-b", "vdn-b", "workflow-b")
+	v1 := &netop.VSphereDistributedNetwork{ObjectMeta: metav1.ObjectMeta{Name: "vdn-a"}, Spec: netop.VSphereDistributedNetworkSpec{PortGroupID: "dvpg-1"}}
+	v2 := &netop.VSphereDistributedNetwork{ObjectMeta: metav1.ObjectMeta{Name: "vdn-b"}, Spec: netop.VSphereDistributedNetworkSpec{PortGroupID: "dvpg-2"}}
+	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(a, b, v1, v2).Build()
+	require.NoError(t, checkWorkflowConsumers(ctx, reader, a, []string{"workflow-a"}))
+	require.NoError(t, checkWorkflowConsumers(ctx, reader, b, []string{"workflow-b"}))
+	v2.Spec.PortGroupID = "dvpg-1"
+	reader = fake.NewClientBuilder().WithScheme(scheme).WithObjects(a, b, v1, v2).Build()
+	require.ErrorContains(t, checkWorkflowConsumers(ctx, reader, a, []string{"workflow-a"}), "share DVPG")
+	require.ErrorContains(t, checkWorkflowConsumers(ctx, reader, b, []string{"workflow-b"}), "share DVPG")
+	reader = fake.NewClientBuilder().WithScheme(scheme).WithObjects(a, b, v1).Build()
+	require.ErrorContains(t, checkWorkflowConsumers(ctx, reader, a, []string{"workflow-a"}), "vdn-b")
+	v2.Spec.PortGroupID = ""
+	reader = fake.NewClientBuilder().WithScheme(scheme).WithObjects(a, b, v1, v2).Build()
+	require.ErrorContains(t, checkWorkflowConsumers(ctx, reader, a, []string{"workflow-a"}), "no available DVPG identity")
+	b.Status.NSXWorkflows[0].VDNName = "vdn-a"
+	reader = fake.NewClientBuilder().WithScheme(scheme).WithObjects(a, b).Build()
+	require.ErrorContains(t, checkWorkflowConsumers(ctx, reader, a, []string{"workflow-a"}), "VDN")
+}
+
+func TestNamespaceCommitAllowsMetadataOnlyChange(t *testing.T) {
+	ctx := context.Background()
+	var deleted []string
+	f := newCommitFixture(t, workflowCleanupStub{check: func(string) (bool, error) { return true, nil }, delete: func(id string) error { deleted = append(deleted, id); return nil }})
+	f.checkpoint(t, ctx)
+	var live api.NamespaceNetworkTransition
+	require.NoError(t, f.client.Get(ctx, client.ObjectKeyFromObject(f.batch), &live))
+	live.Labels = map[string]string{"review": "approved"}
+	require.NoError(t, f.client.Update(ctx, &live))
+	_, err := f.reconcile(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []string{"workflow-a"}, deleted)
 }
 
 func TestNamespaceCommitRejectsInvalidPreflight(t *testing.T) {

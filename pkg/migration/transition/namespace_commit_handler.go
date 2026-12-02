@@ -150,10 +150,13 @@ func (h *NamespaceCommitHandler) checkCurrentCommit(ctx context.Context, batch *
 	if err := h.Reader.Get(ctx, client.ObjectKeyFromObject(batch), &live); err != nil {
 		return fmt.Errorf("reading current namespace Commit request: %w", err)
 	}
-	if live.UID != batch.UID || live.ResourceVersion != batch.ResourceVersion || live.Generation != req.Generation ||
+	if live.UID != batch.UID || live.Generation != req.Generation ||
 		!live.DeletionTimestamp.IsZero() || live.Spec.Action != api.ActionCommit || live.Status == nil ||
-		live.Status.LastAction != api.ActionCommit || live.Status.ActionGeneration != req.Generation ||
+		live.Status.LastAction != api.ActionCommit || live.Status.ActionState != batch.Status.ActionState || live.Status.ActionGeneration != req.Generation ||
+		live.Status.Phase != batch.Status.Phase || live.Status.ObservedGeneration != batch.Status.ObservedGeneration ||
 		live.Status.IrreversibleAction != req.Status.IrreversibleAction ||
+		!equality.Semantic.DeepEqual(live.Spec, batch.Spec) ||
+		!equality.Semantic.DeepEqual(live.Status.NamespaceStatuses, batch.Status.NamespaceStatuses) ||
 		!equality.Semantic.DeepEqual(live.Status.Commit, batch.Status.Commit) ||
 		!equality.Semantic.DeepEqual(live.Status.NSXWorkflows, req.Status.NSXWorkflows) {
 		return fmt.Errorf("namespace transition %q changed before workflow cleanup or lacks a current Commit checkpoint", batch.Name)

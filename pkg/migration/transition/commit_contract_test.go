@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 )
@@ -119,7 +120,7 @@ func TestCompletedCheckpointCannotBypassActionScope(t *testing.T) {
 func TestIrreversibleCheckpointCannotMoveToNewGeneration(t *testing.T) {
 	for _, tc := range []Key{{Namespaces, api.ActionCommit}, {Infrastructure, api.ActionFinalize}} {
 		t.Run(string(tc.Action), func(t *testing.T) {
-			status := &api.TransitionStatus{LastAction: tc.Action, ActionState: api.ActionStateFailed, ActionGeneration: 2, IrreversibleAction: string(tc.Action)}
+			status := &api.TransitionStatus{Phase: "Committing", LastAction: tc.Action, ActionState: api.ActionStateFailed, ActionGeneration: 2, IrreversibleAction: string(tc.Action)}
 			engine := Engine{Enabled: true, Handlers: map[Key]Handler{tc: handlerFunc(func(context.Context, Request) (Result, error) {
 				t.Fatal("dispatch with a stale irreversible checkpoint")
 				return Result{}, nil
@@ -127,7 +128,29 @@ func TestIrreversibleCheckpointCannotMoveToNewGeneration(t *testing.T) {
 			_, err := engine.Reconcile(context.Background(), Request{Stage: tc.Stage, Action: tc.Action, Generation: 3, Status: status})
 			require.NoError(t, err)
 			require.EqualValues(t, 2, status.ActionGeneration)
+			require.Equal(t, "Committing", status.Phase)
 			require.Equal(t, "IrreversibleCheckpointMismatch", meta.FindStatusCondition(status.Conditions, "Ready").Reason)
 		})
+	}
+}
+
+func TestIrreversibleCheckpointPreservesPhaseOnOtherAction(t *testing.T) {
+	for _, phase := range []string{"Committing", "Committed"} {
+		status := &api.TransitionStatus{Phase: phase, LastAction: api.ActionCommit, ActionGeneration: 2, IrreversibleAction: string(api.ActionCommit)}
+		_, err := (&Engine{Enabled: true}).Reconcile(context.Background(), Request{Stage: Namespaces, Action: api.ActionRollback, Generation: 3, Status: status})
+		require.NoError(t, err)
+		require.Equal(t, phase, status.Phase)
+	}
+}
+
+func TestFinalizeCheckpointPreservesPhaseOnMismatch(t *testing.T) {
+	for _, phase := range []string{"Finalizing", "Finalized"} {
+		for _, action := range []api.Action{api.ActionFinalize, api.ActionRollback} {
+			status := &api.TransitionStatus{Phase: phase, LastAction: api.ActionFinalize, ActionGeneration: 2, IrreversibleAction: string(api.ActionFinalize)}
+			_, err := (&Engine{Enabled: true}).Reconcile(context.Background(), Request{Stage: Infrastructure, Action: action, Generation: 3, Status: status})
+			require.NoError(t, err)
+			require.Equal(t, phase, status.Phase)
+			require.Equal(t, metav1.ConditionFalse, meta.FindStatusCondition(status.Conditions, "Ready").Status)
+		}
 	}
 }

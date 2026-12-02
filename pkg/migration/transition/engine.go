@@ -294,7 +294,9 @@ func failureMessage(action api.Action, err error) string {
 // Block records a current prerequisite failure while preserving the last action and its execution state.
 func Block(status *api.TransitionStatus, generation int64, reason, message string) {
 	observeGeneration(status, generation)
-	status.Phase = "Blocked"
+	if status.IrreversibleAction == "" {
+		status.Phase = "Blocked"
+	}
 	condition(status, generation, metav1.ConditionFalse, reason, message)
 }
 
