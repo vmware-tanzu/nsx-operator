@@ -54,18 +54,19 @@ func TestServiceEndpointStoreApply(t *testing.T) {
 	assert.Nil(t, store.GetByKey("se-1"))
 }
 
-func TestGetNSXID(t *testing.T) {
+func TestGetPath(t *testing.T) {
 	service := &ServiceEndpointService{ServiceEndpointStore: buildServiceEndpointStore()}
 	id := "se-1"
+	path := "/orgs/default/projects/proj/vpcs/vpc-1/vpc-service-endpoints/se-1"
 	uid := "uid-1"
 	scope := common.TagScopeServiceEndpointCRUID
-	assert.NoError(t, service.ServiceEndpointStore.Apply(&model.VpcServiceEndpoint{Id: &id, Tags: []model.Tag{{Scope: &scope, Tag: &uid}}}))
+	assert.NoError(t, service.ServiceEndpointStore.Apply(&model.VpcServiceEndpoint{Id: &id, Path: &path, Tags: []model.Tag{{Scope: &scope, Tag: &uid}}}))
 
-	got, err := service.GetNSXID("uid-1")
+	got, err := service.GetPath("uid-1")
 	assert.NoError(t, err)
-	assert.Equal(t, "se-1", got)
+	assert.Equal(t, path, got)
 
-	got, err = service.GetNSXID("missing")
+	got, err = service.GetPath("missing")
 	assert.NoError(t, err)
 	assert.Empty(t, got)
 }
