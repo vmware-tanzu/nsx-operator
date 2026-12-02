@@ -171,6 +171,7 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 		"vspheredistributednetworks":    {"get", "list"},
 		"ippools":                       {"get", "list"},
 		"workloadnetworkconfigurations": {"get"},
+		"vdnsubnetlinks":                {"get", "list", "watch"},
 	}
 	actualResources := make([]string, 0, len(sourcePermissions))
 	for resource := range sourcePermissions {
@@ -189,4 +190,41 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 		require.ElementsMatch(t, expectedVerbs, actualVerbs, "unexpected verbs for %s", resource)
 	}
 	require.True(t, statusPatches)
+}
+
+func containsResource(resources []string, resource string) bool {
+	for _, item := range resources {
+		if item == resource {
+			return true
+		}
+	}
+	return false
+}
+
+func TestTransferObservationRBACIsReadOnly(t *testing.T) {
+	var role rbacv1.ClusterRole
+	for _, doc := range readManifestDocuments(t, "../../build/yaml/migration/rbac/role.yaml") {
+		var resource struct{ Kind string }
+		require.NoError(t, json.Unmarshal(doc, &resource))
+		if resource.Kind == "ClusterRole" {
+			require.NoError(t, json.Unmarshal(doc, &role))
+		}
+	}
+	for group, resources := range map[string][]string{
+		"":                             {"namespaces"},
+		"migration.network.vmware.com": {"networkresourcetransitions"},
+		"netoperator.vmware.com":       {"vdnsubnetlinks"},
+		"crd.nsx.vmware.com":           {"subnetipreservations", "subnetports", "ipaddressallocations"},
+	} {
+		for _, resource := range resources {
+			found := false
+			for _, rule := range role.Rules {
+				if containsResource(rule.APIGroups, group) && containsResource(rule.Resources, resource) {
+					found = true
+					require.ElementsMatch(t, []string{"get", "list", "watch"}, rule.Verbs, "%s/%s", group, resource)
+				}
+			}
+			require.True(t, found, "%s/%s", group, resource)
+		}
+	}
 }
