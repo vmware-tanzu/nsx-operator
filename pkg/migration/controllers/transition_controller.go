@@ -196,84 +196,109 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 	return ctrl.Result{RequeueAfter: result.RequeueAfter}, reconcileErr
 }
 
-// namespaceExecuteBlock closes the race in admission's list check. The reconcile
-// lock stays held through this live read, the Execute checkpoint, and its status
-// write, so simultaneous requests cannot both claim the namespace Execute slot.
+// Mutation arbitration uses the same ordering at preflight and dispatch. Unknown
+// or completed states are not eligible for arbitration and remain protected.
+type mutationDecision int
+
+const (
+	mutationUnknown mutationDecision = iota
+	mutationProceed
+	mutationWait
+)
+
+type mutationState int
+
+const (
+	mutationStateUnknown mutationState = iota
+	mutationPendingExecute
+	mutationPendingRollback
+	mutationOwner
+)
+
+func namespaceMutationState(batch *api.NamespaceNetworkTransition) mutationState {
+	if batch == nil || batch.Status == nil {
+		return mutationStateUnknown
+	}
+	status := &batch.Status.TransitionStatus
+	if (batch.Spec.Action == api.ActionExecute && namespaceExecuteStarted(status, batch.Generation)) ||
+		(batch.Spec.Action == api.ActionRollback && rollbackStarted(status, batch.Generation)) {
+		return mutationOwner
+	}
+	if isPendingNamespaceExecute(batch) {
+		return mutationPendingExecute
+	}
+	if isPendingNamespaceRollback(batch) {
+		return mutationPendingRollback
+	}
+	return mutationStateUnknown
+}
+
+func arbitrateNamespaceMutations(current, other *api.NamespaceNetworkTransition) mutationDecision {
+	a, b := namespaceMutationState(current), namespaceMutationState(other)
+	if a == mutationStateUnknown || b == mutationStateUnknown {
+		return mutationUnknown
+	}
+	if a == mutationOwner && b != mutationOwner {
+		return mutationProceed
+	}
+	if b == mutationOwner {
+		return mutationWait
+	}
+	// Recovery of a previous Execute takes precedence over a new Execute.
+	if a != b {
+		if a == mutationPendingRollback {
+			return mutationProceed
+		}
+		return mutationWait
+	}
+	// Same-priority pending requests use ascending name order: the smaller
+	// name wins at both preflight and the global execution gate.
+	if current.Name < other.Name {
+		return mutationProceed
+	}
+	return mutationWait
+}
+
+// The reconcile lock covers the live list, checkpoint and status update.
+// Completed actions release the global execution slot; preflight separately
+// protects their unresolved shared resources until Commit or Rollback.
+func (r *Reconciler) namespaceMutationBlock(ctx context.Context, current *api.NamespaceNetworkTransition) (string, error) {
+	var batches api.NamespaceNetworkTransitionList
+	if err := r.reader().List(ctx, &batches); err != nil {
+		return "", fmt.Errorf("listing NamespaceNetworkTransition objects to check mutation exclusivity: %w", err)
+	}
+	for i := range batches.Items {
+		other := &batches.Items[i]
+		if other.Name == current.Name || !other.DeletionTimestamp.IsZero() ||
+			(other.Spec.Action != api.ActionExecute && other.Spec.Action != api.ActionRollback) {
+			continue
+		}
+		var status *api.TransitionStatus
+		if other.Status != nil {
+			status = &other.Status.TransitionStatus
+		}
+		if (other.Spec.Action == api.ActionExecute && completedExecute(status, other.Generation)) ||
+			(other.Spec.Action == api.ActionRollback && completedRollback(status, other.Generation)) {
+			continue
+		}
+		if arbitrateNamespaceMutations(current, other) != mutationProceed {
+			return fmt.Sprintf("NamespaceNetworkTransition %q has an unfinished %s; %q must wait", other.Name, other.Spec.Action, current.Name), nil
+		}
+	}
+	return "", nil
+}
+
 func (r *Reconciler) namespaceExecuteBlock(ctx context.Context, current *api.NamespaceNetworkTransition, status *api.TransitionStatus) (string, error) {
-	currentStarted := namespaceExecuteStarted(status, current.Generation)
-	var namespaces api.NamespaceNetworkTransitionList
-	if err := r.reader().List(ctx, &namespaces); err != nil {
-		return "", fmt.Errorf("listing NamespaceNetworkTransition objects to check Execute exclusivity: %w", err)
+	// Some callers supply the status separately from the object.
+	if status != nil && current.Status == nil {
+		current = current.DeepCopy()
+		current.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: *status}
 	}
-	for i := range namespaces.Items {
-		other := &namespaces.Items[i]
-		if other.Name == current.Name || !other.DeletionTimestamp.IsZero() {
-			continue
-		}
-		var otherStatus *api.TransitionStatus
-		if other.Status != nil {
-			otherStatus = &other.Status.TransitionStatus
-		}
-		if other.Spec.Action == api.ActionRollback && !completedRollback(otherStatus, other.Generation) {
-			// A pending Rollback must not strand an Execute that already owns the
-			// execution slot. The Rollback reconciler will wait for this Execute,
-			// then checkpoint and run Rollback.
-			if rollbackStarted(otherStatus, other.Generation) || !currentStarted {
-				return fmt.Sprintf("NamespaceNetworkTransition %q has an unfinished Rollback; %q must wait", other.Name, current.Name), nil
-			}
-			continue
-		}
-		if other.Spec.Action != api.ActionExecute {
-			continue
-		}
-		if namespaceExecuteStarted(otherStatus, other.Generation) {
-			return fmt.Sprintf("NamespaceNetworkTransition %q has an unfinished Execute; %q must wait", other.Name, current.Name), nil
-		}
-		if completedExecute(otherStatus, other.Generation) {
-			continue
-		}
-		// Both requests may have passed admission before either status checkpoint
-		// was written. Let exactly one stable name claim the slot.
-		if !currentStarted && canRequestExecute(otherStatus) && other.Name < current.Name {
-			return fmt.Sprintf("NamespaceNetworkTransition %q has priority under simultaneous Execute requests; %q must wait", other.Name, current.Name), nil
-		}
-	}
-	return "", nil
+	return r.namespaceMutationBlock(ctx, current)
 }
 
-// namespaceRollbackBlock prevents Rollback from overlapping another batch's
-// active Execute. The shared reconcile lock ensures that one pending action
-// persists its checkpoint before another request is arbitrated.
 func (r *Reconciler) namespaceRollbackBlock(ctx context.Context, current *api.NamespaceNetworkTransition) (string, error) {
-	var namespaces api.NamespaceNetworkTransitionList
-	if err := r.reader().List(ctx, &namespaces); err != nil {
-		return "", fmt.Errorf("listing NamespaceNetworkTransition objects to check Rollback exclusivity: %w", err)
-	}
-	for i := range namespaces.Items {
-		other := &namespaces.Items[i]
-		if other.Name == current.Name || !other.DeletionTimestamp.IsZero() || other.Spec.Action != api.ActionExecute {
-			continue
-		}
-		var otherStatus *api.TransitionStatus
-		if other.Status != nil {
-			otherStatus = &other.Status.TransitionStatus
-		}
-		if namespaceExecuteStarted(otherStatus, other.Generation) {
-			return fmt.Sprintf("NamespaceNetworkTransition %q has an unfinished Execute; Rollback for %q must wait", other.Name, current.Name), nil
-		}
-	}
-	return "", nil
-}
-
-func canRequestExecute(status *api.TransitionStatus) bool {
-	if status == nil {
-		return false
-	}
-	if status.LastAction == api.ActionEvaluate && status.ActionState == api.ActionStateSucceeded {
-		return true
-	}
-	return status.LastAction == api.ActionExecute &&
-		(status.ActionState == api.ActionStateRunning || status.ActionState == api.ActionStateFailed || status.ActionState == api.ActionStateSucceeded)
+	return r.namespaceMutationBlock(ctx, current)
 }
 
 func namespaceExecuteStarted(status *api.TransitionStatus, generation int64) bool {

@@ -296,7 +296,7 @@ func TestNamespaceExecuteWaitsForPendingNewGeneration(t *testing.T) {
 	r := Reconciler{Client: c}
 	waiting, err := r.namespaceExecuteBlock(context.Background(), current, nil)
 	require.NoError(t, err)
-	require.Contains(t, waiting, "has priority under simultaneous Execute requests")
+	require.Contains(t, waiting, "batch-a")
 }
 
 func TestNamespaceExecuteWaitsForRollbackToComplete(t *testing.T) {

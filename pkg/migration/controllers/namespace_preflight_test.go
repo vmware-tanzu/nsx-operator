@@ -5,6 +5,8 @@ package controllers
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,7 +21,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
+
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/inspection"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/topology"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/transition"
 )
@@ -351,6 +356,116 @@ func TestRollbackPreflightAllowsProviderRestorePropagation(t *testing.T) {
 	}
 }
 
+func TestNamespacePreflightRediscoversRetainedBackingAfterCutover(t *testing.T) {
+	ctx := context.Background()
+	scheme := preflightTestScheme(t)
+	member := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "tenant-uid"}}
+	settings := &netop.NetworkSettings{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: member.Name}, Provider: netop.NetworkProviderVSphereDistributed}
+	source := &netop.Network{
+		ObjectMeta: metav1.ObjectMeta{Name: "source", Namespace: member.Name},
+		Spec: netop.NetworkSpec{Type: netop.NetworkTypeVDS, ProviderRef: netop.NetworkProviderReference{
+			APIGroup: netop.GroupName, Kind: "VSphereDistributedNetwork", Name: "source-vdn",
+		}},
+	}
+	vdn := &netop.VSphereDistributedNetwork{
+		ObjectMeta: metav1.ObjectMeta{Name: "source-vdn"},
+		Spec:       netop.VSphereDistributedNetworkSpec{PortGroupID: "dvpg-1", IPAssignmentMode: netop.IPAssignmentModeDHCP},
+		Status: netop.VSphereDistributedNetworkStatus{DefaultPortConfig: &netop.VSphereDistributedPortConfig{
+			Vlan: &netop.VlanSpec{Type: netop.VLANTypeStandard},
+		}},
+	}
+	batch := &api.NamespaceNetworkTransition{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch", UID: "batch-uid", Generation: 3},
+		Spec: api.NamespaceNetworkTransitionSpec{
+			TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{member.Name},
+			NetworkConfiguration: &api.NamespaceNetworkConfiguration{NamespaceDHCPNetworks: []api.DHCPNetworkConfiguration{{
+				VDNName: vdn.Name, SubnetMask: "255.255.255.0", GatewayAddress: "192.0.2.1",
+				DHCPRange: &api.IPAddressRange{Start: "192.0.2.10", End: "192.0.2.20"},
+			}}},
+		},
+		Status: &api.NamespaceNetworkTransitionStatus{
+			TransitionStatus:  api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 3, ObservedGeneration: 3},
+			NamespaceStatuses: []api.NamespaceStatus{{Name: member.Name, Phase: api.PhaseExecuting}},
+		},
+	}
+	desired := newSupervisorNamespace(member.Name, true)
+	deps := preflightDependencyObjects(false)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		batch, member, settings, source, vdn, desired, readyStage1Transition(), deps[0], deps[2],
+	).Build()
+	discoverer := topology.InspectionDiscoverer{
+		Service: inspection.Service{
+			Inventory:       inspection.KubernetesInventory{Reader: c, Topology: preflightPortGroupReader{}},
+			TargetInventory: preflightTargetInventory{},
+		},
+		Graph: preflightGraphFunc(func(_ context.Context, _ *api.NamespaceNetworkTransition, networks []inspection.Network) ([]topology.ResourceIdentity, []topology.ConsumerIdentity, error) {
+			if len(networks) != 1 || networks[0].Source.VDNName != vdn.Name || len(networks[0].Source.Topologies) != 1 || networks[0].Source.Topologies[0].PortGroupID != vdn.Spec.PortGroupID {
+				t.Fatalf("wrong source topology: %+v", networks)
+			}
+			return nil, nil, nil
+		}),
+	}
+	checkExecute := func() {
+		t.Helper()
+		outcome, err := checkNamespaceBatchPrerequisites(ctx, c, batch, discoverer)
+		if err != nil || !outcome.ready || len(outcome.topologySnapshot.Resources) != 1 || outcome.topologySnapshot.Resources[0].Key != "vc:dvpg-1" {
+			t.Fatalf("Execute preflight = %+v, err = %v", outcome, err)
+		}
+	}
+	checkExecute()
+	target := &netop.Network{ObjectMeta: metav1.ObjectMeta{Name: "target", Namespace: member.Name}, Spec: netop.NetworkSpec{Type: netop.NetworkTypeNSXTVPC}}
+	if err := c.Create(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	checkExecute()
+	settings.Provider, settings.LegacyProvider = netop.NetworkProviderVPC, netop.NetworkProviderVSphereDistributed
+	if err := c.Update(ctx, settings); err != nil {
+		t.Fatal(err)
+	}
+	checkExecute()
+	batch.Spec.Action = api.ActionRollback
+	batch.Generation++
+	discoverer.Service.TargetInventory = nil
+	outcome, err := checkNamespaceRollbackPrerequisites(ctx, c, batch, discoverer)
+	if err != nil || !outcome.ready {
+		t.Fatalf("Rollback preflight = %+v, err = %v", outcome, err)
+	}
+	if err := c.Delete(ctx, vdn); err != nil {
+		t.Fatal(err)
+	}
+	_, err = checkNamespaceRollbackPrerequisites(ctx, c, batch, discoverer)
+	if err == nil || !strings.Contains(err.Error(), "resolve source VDN source-vdn") {
+		t.Fatalf("missing VDN backing error = %v", err)
+	}
+	// Batch-wide workflow names cannot prove the original member's backing.
+	batch.Status.NSXWorkflows = []api.NSXWorkflowStatus{{VDNName: vdn.Name, WorkflowID: "workflow"}}
+	if err := c.Delete(ctx, source); err != nil {
+		t.Fatal(err)
+	}
+	_, err = checkNamespaceRollbackPrerequisites(ctx, c, batch, discoverer)
+	if err == nil || !strings.Contains(err.Error(), "namespace tenant has no source Networks") {
+		t.Fatalf("missing retained source error = %v", err)
+	}
+}
+
+type preflightPortGroupReader struct{}
+
+func (preflightPortGroupReader) ResolvePortGroup(_ context.Context, id string) (inspection.Topology, error) {
+	return inspection.Topology{VCenterUUID: "vc", PortGroupID: id, SwitchID: "switch", SwitchUUID: "switch-uuid", ClusterIDs: []string{"cluster"}, ZoneIDs: []string{"zone"}}, nil
+}
+
+type preflightTargetInventory struct{}
+
+func (preflightTargetInventory) ListTopology(context.Context) ([]inspection.TargetTopology, error) {
+	return nil, nil
+}
+
+type preflightGraphFunc func(context.Context, *api.NamespaceNetworkTransition, []inspection.Network) ([]topology.ResourceIdentity, []topology.ConsumerIdentity, error)
+
+func (f preflightGraphFunc) DiscoverShared(ctx context.Context, batch *api.NamespaceNetworkTransition, networks []inspection.Network) ([]topology.ResourceIdentity, []topology.ConsumerIdentity, error) {
+	return f(ctx, batch, networks)
+}
+
 func TestFindActiveNamespaceBatchConflictsOnSharedDVPG(t *testing.T) {
 	current := &api.NamespaceNetworkTransition{
 		ObjectMeta: metav1.ObjectMeta{Name: "batch-a", UID: "uid-a", Generation: 1},
@@ -388,8 +503,40 @@ func TestFindActiveNamespaceBatchConflictsOnSharedDVPG(t *testing.T) {
 	if err != nil {
 		t.Fatalf("checkNamespaceBatchPrerequisites() error = %v", err)
 	}
-	if outcome.ready || outcome.reason != "ConflictingBatch" {
-		t.Fatalf("preflight = (ready=%t, reason=%q), want blocked with ConflictingBatch", outcome.ready, outcome.reason)
+	if !outcome.ready {
+		t.Fatalf("read-only Evaluate blocked on shared DVPG: reason=%q", outcome.reason)
+	}
+}
+
+func TestSharedVDNOnlyConflictsWhenResourcesAreMutated(t *testing.T) {
+	current := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "current"}, Spec: api.NamespaceNetworkTransitionSpec{
+		TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"a"},
+		NetworkConfiguration: &api.NamespaceNetworkConfiguration{NamespaceDHCPNetworks: []api.DHCPNetworkConfiguration{{VDNName: "shared"}}},
+	}}
+	other := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "other"}, Spec: api.NamespaceNetworkTransitionSpec{
+		TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"b"},
+	}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "shared"}}}}}
+	c := fake.NewClientBuilder().WithScheme(preflightTestScheme(t)).WithObjects(current, other).Build()
+	dvpg := topology.ResourceIdentity{Kind: topology.ResourceDVPG, Key: "vc:dvpg"}
+	for _, tc := range []struct {
+		name         string
+		resources    []topology.ResourceIdentity
+		wantConflict bool
+	}{
+		{"reuse", nil, false}, {"modify", []topology.ResourceIdentity{dvpg}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			discoverer := &topologyDiscovererFunc{fn: func(context.Context, *api.NamespaceNetworkTransition) (topology.BatchSnapshot, error) {
+				return topology.BatchSnapshot{Complete: true, Resources: []topology.ResourceIdentity{dvpg}}, nil
+			}}
+			conflicts, err := findActiveNamespaceBatchConflicts(context.Background(), c, current, topology.BatchSnapshot{Complete: true, Resources: tc.resources}, discoverer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (len(conflicts) != 0) != tc.wantConflict {
+				t.Fatalf("conflicts = %v, want conflict=%t", conflicts, tc.wantConflict)
+			}
+		})
 	}
 }
 
@@ -397,11 +544,15 @@ func TestPendingExecuteConflictPolicy(t *testing.T) {
 	tests := []struct {
 		name          string
 		currentAction api.Action
+		currentName   string
 		mutate        func(*api.NamespaceNetworkTransition)
 		wantConflict  bool
 	}{
 		{name: "Rollback can pass a pending Execute", currentAction: api.ActionRollback},
-		{name: "Execute still waits for a pending Execute", currentAction: api.ActionExecute, wantConflict: true},
+		{name: "name takes precedence over creation order", currentAction: api.ActionExecute, wantConflict: false, mutate: func(b *api.NamespaceNetworkTransition) {
+			b.CreationTimestamp = metav1.NewTime(time.Unix(10, 0))
+		}},
+		{name: "later pending Execute waits for the winner", currentAction: api.ActionExecute, currentName: "z-current", wantConflict: true},
 		{name: "Evaluate still waits for a pending Execute", currentAction: api.ActionEvaluate, wantConflict: true},
 		{name: "missing status is not proof of pending Execute", currentAction: api.ActionRollback, wantConflict: true, mutate: func(b *api.NamespaceNetworkTransition) { b.Status = nil }},
 		{name: "failed Evaluate is not proof of pending Execute", currentAction: api.ActionRollback, wantConflict: true, mutate: func(b *api.NamespaceNetworkTransition) { b.Status.ActionState = api.ActionStateFailed }},
@@ -431,11 +582,26 @@ func TestPendingExecuteConflictPolicy(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			currentName := tt.currentName
+			if currentName == "" {
+				currentName = "current"
+			}
 			current := &api.NamespaceNetworkTransition{
-				ObjectMeta: metav1.ObjectMeta{Name: "current", UID: "current-uid"},
+				ObjectMeta: metav1.ObjectMeta{Name: currentName, UID: "current-uid", Generation: 3, CreationTimestamp: metav1.NewTime(time.Unix(20, 0))},
 				Spec: api.NamespaceNetworkTransitionSpec{
 					TransitionSpec: api.TransitionSpec{Action: tt.currentAction}, Namespaces: []string{"tenant"},
 				},
+			}
+			if tt.currentAction == api.ActionExecute {
+				current.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+					LastAction: api.ActionEvaluate, ActionState: api.ActionStateSucceeded,
+					ActionGeneration: 2, ObservedGeneration: 3, Phase: api.PhaseBlocked,
+				}}
+			}
+			if tt.currentAction == api.ActionRollback {
+				current.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+					LastAction: api.ActionExecute, ActionState: api.ActionStateFailed, ActionGeneration: 2,
+				}}
 			}
 			other := &api.NamespaceNetworkTransition{
 				ObjectMeta: metav1.ObjectMeta{Name: "other", UID: "other-uid", Generation: 3},
@@ -459,6 +625,212 @@ func TestPendingExecuteConflictPolicy(t *testing.T) {
 				t.Fatalf("conflicts = %v, want conflict=%t", conflicts, tt.wantConflict)
 			}
 		})
+	}
+}
+
+func TestMutationArbitrationMatrix(t *testing.T) {
+	makeBatch := func(name string, action api.Action, started bool) *api.NamespaceNetworkTransition {
+		last, generation, state := api.ActionEvaluate, int64(2), api.ActionStateSucceeded
+		if action == api.ActionRollback {
+			last = api.ActionExecute
+		}
+		if started {
+			last, generation, state = action, 3, api.ActionStateRunning
+		}
+		return &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name), Generation: 3},
+			Spec:   api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: action}, Namespaces: []string{"tenant"}},
+			Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: last, ActionGeneration: generation, ActionState: state}}}
+	}
+	for _, tc := range []struct {
+		name               string
+		actionA, actionB   api.Action
+		startedA, startedB bool
+		allowA, allowB     bool
+	}{
+		{"pending executes", api.ActionExecute, api.ActionExecute, false, false, true, false},
+		{"execute owner", api.ActionExecute, api.ActionExecute, true, false, true, false},
+		{"rollback owner and execute", api.ActionRollback, api.ActionExecute, true, false, true, false},
+		{"pending rollback and execute", api.ActionRollback, api.ActionExecute, false, false, true, false},
+		{"execute waits for pending rollback", api.ActionExecute, api.ActionRollback, false, false, false, true},
+		{"execute owner and rollback", api.ActionExecute, api.ActionRollback, true, false, true, false},
+		{"rollback owner", api.ActionRollback, api.ActionRollback, true, false, true, false},
+		{"pending rollbacks", api.ActionRollback, api.ActionRollback, false, false, true, false},
+		{"two execute owners", api.ActionExecute, api.ActionExecute, true, true, false, false},
+		{"two rollback owners", api.ActionRollback, api.ActionRollback, true, true, false, false},
+		{"execute and rollback owners", api.ActionExecute, api.ActionRollback, true, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := makeBatch("a", tc.actionA, tc.startedA), makeBatch("b", tc.actionB, tc.startedB)
+			c := fake.NewClientBuilder().WithScheme(preflightTestScheme(t)).WithObjects(a, b).Build()
+			r := &Reconciler{Client: c}
+			for _, item := range []struct {
+				batch *api.NamespaceNetworkTransition
+				allow bool
+			}{{a, tc.allowA}, {b, tc.allowB}} {
+				conflicts, err := findActiveNamespaceBatchConflicts(context.Background(), c, item.batch, topology.BatchSnapshot{Complete: true}, emptyTopologyDiscoverer())
+				if err != nil {
+					t.Fatal(err)
+				}
+				allowed := len(conflicts) == 0
+				if allowed {
+					var waiting string
+					if item.batch.Spec.Action == api.ActionExecute {
+						waiting, err = r.namespaceExecuteBlock(context.Background(), item.batch, &item.batch.Status.TransitionStatus)
+					} else {
+						waiting, err = r.namespaceRollbackBlock(context.Background(), item.batch)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					allowed = waiting == ""
+				}
+				if allowed != item.allow {
+					t.Errorf("%s allowed=%t, want %t (conflicts %v)", item.batch.Name, allowed, item.allow, conflicts)
+				}
+			}
+		})
+	}
+}
+
+func TestMutationDecisionConservativelyHandlesUnknownStatus(t *testing.T) {
+	owner := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "owner", Generation: 3},
+		Spec:   api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}},
+		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 3}}}
+	unknown := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "unknown", Generation: 3},
+		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionRollback}}}
+	if got := arbitrateNamespaceMutations(owner, unknown); got != mutationUnknown {
+		t.Fatalf("owner versus unknown = %v, want unknown", got)
+	}
+	if got := arbitrateNamespaceMutations(unknown, owner); got != mutationUnknown {
+		t.Fatalf("unknown versus owner = %v, want unknown", got)
+	}
+}
+
+func TestMutationArbitrationCompletedAndStaleStates(t *testing.T) {
+	for _, tc := range []struct {
+		name                                          string
+		action                                        api.Action
+		status                                        api.TransitionStatus
+		rollbackComplete                              bool
+		sharedConflict, separateConflict, slotBlocked bool
+	}{
+		{"completed execute protects shared resources", api.ActionExecute, api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 3, ObservedGeneration: 3, Phase: api.PhaseCompleted}, false, true, false, false},
+		{"completed rollback releases resources", api.ActionRollback, api.TransitionStatus{LastAction: api.ActionRollback, ActionState: api.ActionStateSucceeded, ActionGeneration: 3, ObservedGeneration: 3, Phase: api.PhaseRolledBack}, true, false, false, false},
+		{"evaluate after rollback releases resources", api.ActionEvaluate, api.TransitionStatus{LastAction: api.ActionRollback, ActionState: api.ActionStateSucceeded, ActionGeneration: 2, ObservedGeneration: 2, Phase: api.PhaseRolledBack}, true, false, false, false},
+		{"stale execute remains protected", api.ActionExecute, api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 2, ObservedGeneration: 2, Phase: api.PhaseCompleted}, false, true, false, true},
+		{"stale running execute remains protected", api.ActionExecute, api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 2, ObservedGeneration: 2, Phase: api.PhaseExecuting}, false, true, false, true},
+		{"stale rollback waits at execution gate", api.ActionRollback, api.TransitionStatus{LastAction: api.ActionRollback, ActionState: api.ActionStateSucceeded, ActionGeneration: 2, ObservedGeneration: 2, Phase: api.PhaseRolledBack}, true, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "current", UID: "current", Generation: 3},
+				Spec:   api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}},
+				Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionEvaluate, ActionState: api.ActionStateSucceeded, ActionGeneration: 2}}}
+			other := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "other", UID: "other", Generation: 3},
+				Spec:   api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: tc.action}, Namespaces: []string{"tenant"}},
+				Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: tc.status, RollbackComplete: tc.rollbackComplete}}
+			for _, shared := range []bool{true, false} {
+				peer := other.DeepCopy()
+				if !shared {
+					peer.Spec.Namespaces = []string{"other-tenant"}
+				}
+				c := fake.NewClientBuilder().WithScheme(preflightTestScheme(t)).WithObjects(current, peer).Build()
+				conflicts, err := findActiveNamespaceBatchConflicts(context.Background(), c, current, topology.BatchSnapshot{Complete: true}, emptyTopologyDiscoverer())
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantConflict := tc.separateConflict
+				if shared {
+					wantConflict = tc.sharedConflict
+				}
+				if (len(conflicts) > 0) != wantConflict {
+					t.Errorf("shared=%t: conflicts=%v, want conflict=%t", shared, conflicts, wantConflict)
+				}
+				r := &Reconciler{Client: c}
+				waiting, err := r.namespaceMutationBlock(context.Background(), current)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if (waiting != "") != tc.slotBlocked {
+					t.Errorf("shared=%t: waiting=%q, want blocked=%t", shared, waiting, tc.slotBlocked)
+				}
+			}
+		})
+	}
+}
+
+func TestReconcileEvaluateAfterCompletedRollback(t *testing.T) {
+	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", UID: "batch", Generation: 3},
+		Spec:   api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionEvaluate}, Namespaces: []string{"tenant"}},
+		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionRollback, ActionState: api.ActionStateSucceeded, ActionGeneration: 2, ObservedGeneration: 2, Phase: api.PhaseRolledBack}, RollbackComplete: true}}
+	objects := []client.Object{batch, readyStage1Transition(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "tenant-uid"}}}
+	objects = append(objects, preflightDependencyObjects(false)...)
+	c := fake.NewClientBuilder().WithScheme(preflightTestScheme(t)).WithStatusSubresource(&api.NamespaceNetworkTransition{}).WithObjects(objects...).Build()
+	calls := 0
+	engine := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{
+		{Stage: transition.Namespaces, Action: api.ActionEvaluate}: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
+			calls++
+			return transition.Result{Outcome: transition.OutcomeInProgress}, nil
+		}),
+	}}
+	r := &Reconciler{Client: c, APIReader: c, Engine: engine, Stage: transition.Namespaces, TopologyDiscoverer: emptyTopologyDiscoverer()}
+	for i := 0; i < 2; i++ {
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: batch.Name}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("Evaluate handler calls = %d, want 1", calls)
+	}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: batch.Name}, batch); err != nil {
+		t.Fatal(err)
+	}
+	if batch.Status.LastAction != api.ActionEvaluate || batch.Status.ActionGeneration != batch.Generation {
+		t.Fatalf("Evaluate checkpoint = %+v", batch.Status.TransitionStatus)
+	}
+}
+
+func TestStartedExecuteProceedsPastPendingExecute(t *testing.T) {
+	for _, sameNamespace := range []bool{true, false} {
+		for _, state := range []api.ActionState{api.ActionStateRunning, api.ActionStateFailed} {
+			t.Run(fmt.Sprintf("sameNamespace=%t/state=%s", sameNamespace, state), func(t *testing.T) {
+				owner := &api.NamespaceNetworkTransition{
+					ObjectMeta: metav1.ObjectMeta{Name: "z-owner", UID: "owner", Generation: 3},
+					Spec: api.NamespaceNetworkTransitionSpec{
+						TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant-a"},
+					},
+					Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+						LastAction: api.ActionExecute, ActionState: state, ActionGeneration: 3,
+					}},
+				}
+				peerNamespace := "tenant-b"
+				if sameNamespace {
+					peerNamespace = "tenant-a"
+				}
+				pending := &api.NamespaceNetworkTransition{
+					ObjectMeta: metav1.ObjectMeta{Name: "a-pending", UID: "pending", Generation: 3},
+					Spec: api.NamespaceNetworkTransitionSpec{
+						TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{peerNamespace},
+					},
+					Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+						LastAction: api.ActionEvaluate, ActionState: api.ActionStateSucceeded, ActionGeneration: 2,
+					}},
+				}
+				resource := topology.ResourceIdentity{Kind: topology.ResourceDVPG, Key: "vc:shared"}
+				snapshot := topology.BatchSnapshot{Complete: true, Resources: []topology.ResourceIdentity{resource}}
+				discoverer := &topologyDiscovererFunc{fn: func(context.Context, *api.NamespaceNetworkTransition) (topology.BatchSnapshot, error) {
+					return snapshot, nil
+				}}
+				c := fake.NewClientBuilder().WithScheme(preflightTestScheme(t)).WithObjects(owner, pending).Build()
+				conflicts, err := findActiveNamespaceBatchConflicts(context.Background(), c, owner, snapshot, discoverer)
+				if err != nil || len(conflicts) != 0 {
+					t.Fatalf("owner conflicts = %v, error = %v; want no conflict", conflicts, err)
+				}
+				conflicts, err = findActiveNamespaceBatchConflicts(context.Background(), c, pending, snapshot, discoverer)
+				if err != nil || len(conflicts) != 1 || conflicts[0] != owner.Name {
+					t.Fatalf("pending conflicts = %v, error = %v; want owner", conflicts, err)
+				}
+			})
+		}
 	}
 }
 
@@ -636,10 +1008,12 @@ func preflightTestScheme(t *testing.T) *runtime.Scheme {
 	if err := api.AddToScheme(scheme); err != nil {
 		t.Fatalf("register migration API types: %v", err)
 	}
+	if err := netop.AddToScheme(scheme); err != nil {
+		t.Fatalf("register Net Operator API types: %v", err)
+	}
 	for _, entry := range []struct{ group, version, kind string }{
 		{group: "iaas.vmware.com", version: "v1alpha2", kind: "SupervisorNamespace"},
 		{group: "iaas.vmware.com", version: "v1alpha1", kind: "SupervisorNamespace"},
-		{group: "netoperator.vmware.com", version: "v1alpha1", kind: "NetworkSettings"},
 	} {
 		gvk := schema.GroupVersionKind{Group: entry.group, Version: entry.version, Kind: entry.kind}
 		scheme.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
