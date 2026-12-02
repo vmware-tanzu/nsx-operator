@@ -45,9 +45,11 @@ spec:
             properties:
               serviceEndpointIP:
                 description: ServiceEndpointIP is the IP address of the VPC service
-                  endpoint.
+                  endpoint. It must be a valid IPv4 or IPv6 address.
                 type: string
                 x-kubernetes-validations:
+                - message: must be a valid IP address
+                  rule: isIP(self)
                 - message: Value is immutable
                   rule: self == oldSelf
             required:
@@ -114,6 +116,8 @@ spec:
                   type: object
                 type: array
             type: object
+        required:
+        - spec
         type: object
     served: true
     storage: true

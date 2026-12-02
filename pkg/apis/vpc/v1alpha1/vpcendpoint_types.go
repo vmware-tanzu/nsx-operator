@@ -16,6 +16,8 @@ type VPCEndpointSpec struct {
 
 	// IPAllocationName defines the IPAddressAllocation CR name that supplies the IP of VPC endpoint.
 	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="Value is immutable"
 	IPAllocationName string `json:"ipAllocationName"`
 }
@@ -37,7 +39,8 @@ type VPCEndpoint struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   VPCEndpointSpec   `json:"spec,omitempty"`
+	// +kubebuilder:validation:Required
+	Spec   VPCEndpointSpec   `json:"spec"`
 	Status VPCEndpointStatus `json:"status,omitempty"`
 }
 
