@@ -112,35 +112,55 @@ func TestSNATPreparationRetriesAndReusesResources(t *testing.T) {
 	service, err := NewSNATPreparationService(SNATPreparationDependencies{Cluster: "cluster", IPBlocks: blocks, Profiles: profiles, Allocations: allocations, LBServices: lbs, Realizer: realizer})
 	require.NoError(t, err)
 	req := SNATPreparationRequest{Identity: "transition", VPCPath: "/orgs/o/projects/p/vpcs/v", ProfilePath: profilePath, IPAddress: "192.0.2.5", LBSize: "SMALL"}
-	_, err = service.Prepare(context.Background(), req)
+	store := &coordinatorCheckpointStoreStub{}
+	key := CheckpointKey{TransitionUID: "transition", ActionGeneration: 1, Identity: "snat"}
+	_, err = store.Save(context.Background(), PreparationCheckpoint{Key: key}, "")
+	require.NoError(t, err)
+	ctx := WithPreparationCheckpoint(context.Background(), store, key)
+	_, err = service.Prepare(ctx, req)
 	require.ErrorContains(t, err, "response lost")
 	require.Equal(t, []string{"192.0.2.5/32"}, blocks.object.Cidrs)
 	realizer.ready = false
-	result, err := service.Prepare(context.Background(), req)
+	result, err := service.Prepare(ctx, req)
 	require.NoError(t, err)
 	require.Equal(t, Kind("snat-ip-block"), result.Pending.Kind)
 	require.Equal(t, 1, blocks.writes)
 	realizer.ready = true
 	for _, kind := range []Kind{"snat-profile", "snat-ip-allocation", "snat-lb-service"} {
-		result, err = service.Prepare(context.Background(), req)
+		result, err = service.Prepare(ctx, req)
 		require.NoError(t, err)
 		require.Equal(t, kind, result.Pending.Kind)
 	}
-	result, err = service.Prepare(context.Background(), req)
+	result, err = service.Prepare(ctx, req)
 	require.NoError(t, err)
 	require.True(t, result.Ready)
-	result, err = service.Prepare(context.Background(), req)
+	result, err = service.Prepare(ctx, req)
 	require.NoError(t, err)
 	require.True(t, result.Ready)
 	require.Equal(t, []int{1, 1, 1, 1}, []int{blocks.writes, profiles.writes, allocations.writes, lbs.writes})
+	require.Len(t, result.Resources, 3)
+	require.Equal(t, ResourceOriginUnknown, result.Resources[0].Origin)
+	require.Equal(t, IPBlock, result.Resources[0].Kind)
+	require.Equal(t, ResourceOriginCreated, result.Resources[1].Origin)
+	require.Equal(t, ResourceOriginCreated, result.Resources[2].Origin)
+	adoptKey := CheckpointKey{TransitionUID: "new-transition", ActionGeneration: 1, Identity: "snat"}
+	_, err = store.Save(context.Background(), PreparationCheckpoint{Key: adoptKey}, "")
+	require.NoError(t, err)
+	adopted, err := service.Prepare(WithPreparationCheckpoint(context.Background(), store, adoptKey), req)
+	require.NoError(t, err)
+	require.Len(t, adopted.Resources, 3)
+	for _, resource := range adopted.Resources {
+		require.Equal(t, ResourceOriginAdopted, resource.Origin)
+	}
+
 	allocations.object.AllocationIp = ptr.To("192.0.2.6")
-	_, err = service.Prepare(context.Background(), req)
+	_, err = service.Prepare(ctx, req)
 	var conflict *ConflictError
 	require.ErrorAs(t, err, &conflict)
 	require.Equal(t, Kind("snat-ip-allocation"), conflict.Kind)
 	allocations.object.AllocationIp = ptr.To(req.IPAddress)
 	profiles.object.MarkedForDelete = ptr.To(true)
-	_, err = service.Prepare(context.Background(), req)
+	_, err = service.Prepare(ctx, req)
 	require.ErrorAs(t, err, &conflict)
 	require.Equal(t, Profile, conflict.Kind)
 	require.Equal(t, 1, profiles.writes)
@@ -166,4 +186,16 @@ func TestSNATPreparationRejectsInvalidInputsBeforeNSXCalls(t *testing.T) {
 		_, _, err = buildSNATPlan(req, "cluster", SNATPreparationResult{})
 		require.NoError(t, err, size)
 	}
+}
+
+func TestSNATCheckpointFailurePreventsWrite(t *testing.T) {
+	blocks := &snatBlocks{}
+	profile := "/orgs/o/projects/p/vpc-connectivity-profiles/profile"
+	service, err := NewSNATPreparationService(SNATPreparationDependencies{Cluster: "cluster", IPBlocks: blocks, Profiles: &snatProfiles{}, Allocations: &snatAllocations{}, LBServices: &snatLBs{}, Realizer: &snatReady{ready: true}})
+	require.NoError(t, err)
+	key := CheckpointKey{TransitionUID: "t", ActionGeneration: 1, Identity: "snat"}
+	ctx := WithPreparationCheckpoint(context.Background(), rejectingCheckpointStore{checkpoint: PreparationCheckpoint{Key: key}}, key)
+	_, err = service.Prepare(ctx, SNATPreparationRequest{Identity: "t", VPCPath: "/orgs/o/projects/p/vpcs/v", ProfilePath: profile, IPAddress: "192.0.2.5", LBSize: "SMALL"})
+	require.ErrorContains(t, err, "checkpoint conflict")
+	require.Zero(t, blocks.writes)
 }

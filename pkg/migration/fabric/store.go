@@ -21,12 +21,68 @@ import (
 )
 
 // InitializeStore loads complete NSX model objects into the requested stores.
-// Initialization remains locked for its entire duration; Prepare cannot see a partial inventory.
+// Network discovery runs on private stores; complete snapshots are published under the lock.
 // With no kinds, all stores are initialized for callers that need a full inventory.
 func (s *FabricService) InitializeStore(ctx context.Context, requested ...Kind) error {
+	if len(requested) == 0 {
+		requested = allFabricKinds[:]
+	}
+	if s.query == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.initializeStoreLocked(ctx, requested...)
+	}
+	// Search into private stores outside the lock; publish only complete snapshots.
+	fresh := NewStores()
+	for _, kind := range requested {
+		var a ResourceAccess
+		switch kind {
+		case TGW:
+			a = TransitGatewayService{Store: fresh.TGWs}
+		case IPBlock:
+			a = IPBlockService{Store: fresh.Blocks}
+		case Profile:
+			a = ConnectivityProfileService{Store: fresh.Profiles}
+		case VPC:
+			a = VPCService{Store: fresh.VPCs}
+		case Attachment:
+			a = AttachmentService{Store: fresh.Attachments}
+		default:
+			return fmt.Errorf("unsupported fabric resource kind %q", kind)
+		}
+		if err := a.initializeStore(ctx, s.query, s.cluster); err != nil {
+			return fmt.Errorf("initialize %s store: %w", kind, translateNSXError(err))
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.initializeStoreLocked(ctx, requested...)
+	if s.initializedKinds == nil {
+		s.initializedKinds = make(map[Kind]bool)
+	}
+	for _, kind := range requested {
+		if s.initializedKinds[kind] {
+			continue
+		}
+		var err error
+		switch kind {
+		case TGW:
+			err = replaceStore(s.TransitGateways.Store, fresh.TGWs)
+		case IPBlock:
+			err = replaceStore(s.IPBlocks.Store, fresh.Blocks)
+		case Profile:
+			err = replaceStore(s.Profiles.Store, fresh.Profiles)
+		case VPC:
+			err = replaceStore(s.VPCs.Store, fresh.VPCs)
+		case Attachment:
+			err = replaceStore(s.Attachments.Store, fresh.Attachments)
+		}
+		if err != nil {
+			return err
+		}
+		s.initializedKinds[kind] = true
+	}
+	s.initialized = len(s.initializedKinds) == len(allFabricKinds)
+	return nil
 }
 
 func (s *FabricService) initializeStoreLocked(ctx context.Context, requested ...Kind) error {

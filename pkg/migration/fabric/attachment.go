@@ -13,6 +13,7 @@ import (
 	"github.com/vmware/vsphere-automation-sdk-go/runtime/data"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/search"
+	"k8s.io/utils/ptr"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 )
@@ -49,8 +50,53 @@ func (s AttachmentService) Get(ctx context.Context, r Resource) (Resource, bool,
 	}
 	return attachmentResource(x)
 }
+
+// findForVPC checks Policy for the VPC's attachment before authorizing a create.
+// Existing attachments may use an ID other than the creation default.
+func (s AttachmentService) findForVPC(ctx context.Context, vpcPath string) (Resource, bool, error) {
+	vpc, err := parseVPCPath(vpcPath)
+	if err != nil {
+		return Resource{}, false, err
+	}
+	var actual Resource
+	var found bool
+	var cursor *string
+	seen := make(map[string]bool)
+	includeInactive := true
+	for {
+		if err := ctx.Err(); err != nil {
+			return Resource{}, false, err
+		}
+		page, err := s.Client.List(vpc.OrgID, vpc.ProjectID, vpc.VPCID, cursor, &includeInactive, &includeInactive, nil, nil, nil, nil)
+		if err != nil {
+			return Resource{}, false, fmt.Errorf("list attachments for VPC %s: %w", vpcPath, err)
+		}
+		for _, attachment := range page.Results {
+			if found {
+				return Resource{}, false, fmt.Errorf("VPC %s has multiple Policy attachments", vpcPath)
+			}
+			actual, found, err = attachmentResource(attachment)
+			if err != nil {
+				return Resource{}, false, err
+			}
+			if !validResourceID(actual.ID) || actual.Parent != vpcPath || actual.Path != vpcPath+"/attachments/"+actual.ID {
+				return Resource{}, false, fmt.Errorf("VPC %s returned an attachment with inconsistent identity %q", vpcPath, actual.Path)
+			}
+		}
+		next := value(page.Cursor)
+		if next == "" {
+			return actual, found, nil
+		}
+		if seen[next] {
+			return Resource{}, false, fmt.Errorf("list attachments for VPC %s: repeated cursor", vpcPath)
+		}
+		seen[next] = true
+		cursor = page.Cursor
+	}
+}
+
 func attachmentResource(x model.VpcAttachment) (Resource, bool, error) {
-	if x.MarkedForDelete != nil && *x.MarkedForDelete {
+	if ptr.Deref(x.MarkedForDelete, false) || ptr.Deref(x.HasConflict, false) {
 		return Resource{}, false, &ConflictError{Kind: Attachment, Path: value(x.Path)}
 	}
 	out := resourceFrom(Attachment, value(x.Id), value(x.Path), value(x.ParentPath))

@@ -7,9 +7,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
+	"sync"
 
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects"
@@ -43,7 +45,7 @@ type SNATPreparationService struct {
 	allocations vpcs.IpAddressAllocationsClient
 	lbServices  vpcs.VpcLbsClient
 	realizer    Realizer
-	stores      *Stores
+	profileMu   *sync.Mutex
 }
 
 type SNATPreparationRequest struct {
@@ -64,6 +66,7 @@ type SNATPreparationResult struct {
 	AllocationPath string
 	LBServicePath  string
 	Ready          bool
+	Resources      []ResourceCheckpoint
 }
 
 func NewSNATPreparationService(deps SNATPreparationDependencies) (*SNATPreparationService, error) {
@@ -77,8 +80,21 @@ func NewSNATPreparationService(deps SNATPreparationDependencies) (*SNATPreparati
 // Prepare configures the accepted Evaluate address in the target LB VPC. Each
 // call reads by deterministic identity, patches only a missing resource, then
 // waits for realization before progressing to its dependent resource.
-func (s *SNATPreparationService) Prepare(ctx context.Context, req SNATPreparationRequest) (SNATPreparationResult, error) {
-	result := SNATPreparationResult{Identity: req.Identity, IPAddress: req.IPAddress, State: PreparationPending}
+func (s *SNATPreparationService) Prepare(ctx context.Context, req SNATPreparationRequest) (result SNATPreparationResult, resultErr error) {
+	defer func() {
+		if checkpoint, ok := ctx.Value(checkpointContextKey{}).(checkpointContext); ok {
+			cp, _, found, err := checkpoint.store.Load(ctx, checkpoint.key)
+			if err != nil {
+				resultErr = errors.Join(resultErr, fmt.Errorf("load SNAT resource provenance: %w", err))
+			} else if !found {
+				resultErr = errors.Join(resultErr, fmt.Errorf("fabric checkpoint missing"))
+			} else {
+				result.Resources = append([]ResourceCheckpoint(nil), cp.Resources...)
+			}
+		}
+		resultErr = translateNSXError(resultErr)
+	}()
+	result = SNATPreparationResult{Identity: req.Identity, IPAddress: req.IPAddress, State: PreparationPending}
 	if s == nil {
 		return result, fmt.Errorf("SNAT preparation service is required")
 	}
@@ -166,12 +182,22 @@ func buildSNATPlan(req SNATPreparationRequest, cluster string, result SNATPrepar
 func (s *SNATPreparationService) prepareIPBlock(ctx context.Context, plan snatPlan) (bool, error) {
 	block, err := s.ipBlocks.Get(plan.vpc.OrgID, plan.vpc.ProjectID, plan.blockID, nil)
 	if absent(err) {
+		resource := Resource{Kind: IPBlock, Path: plan.blockPath}
+		newIntent, err := recordOrigin(ctx, resource, ResourceOriginUnknown)
+		if err != nil {
+			return false, fmt.Errorf("persist SNAT resource intent: %w", err)
+		}
 		cidr := plan.ip.String() + "/32"
 		displayName := plan.blockID
 		visibility := model.IpAddressBlock_VISIBILITY_EXTERNAL
 		desired := model.IpAddressBlock{Id: &plan.blockID, DisplayName: &displayName, Cidrs: []string{cidr}, Visibility: &visibility, Tags: plan.tags}
 		if err := s.ipBlocks.Patch(plan.vpc.OrgID, plan.vpc.ProjectID, plan.blockID, desired); err != nil {
 			return false, fmt.Errorf("create SNAT IPBlock %s: %w", plan.blockPath, err)
+		}
+		if newIntent {
+			if _, err := recordOrigin(ctx, resource, ResourceOriginCreated); err != nil {
+				return false, fmt.Errorf("persist created SNAT resource: %w", err)
+			}
 		}
 		return false, nil
 	}
@@ -181,14 +207,19 @@ func (s *SNATPreparationService) prepareIPBlock(ctx context.Context, plan snatPl
 	if !sameSNATBlock(block, plan.blockID, plan.blockPath, plan.ip.String()+"/32", plan.req.Identity, s.cluster) {
 		return false, &ConflictError{Kind: IPBlock, Path: plan.blockPath}
 	}
+	if _, err := recordOrigin(ctx, Resource{Kind: IPBlock, Path: plan.blockPath}, ResourceOriginAdopted); err != nil {
+		return false, fmt.Errorf("persist adopted SNAT resource: %w", err)
+	}
 	return s.realizer.Ready(ctx, plan.blockPath)
 }
 
 func (s *SNATPreparationService) prepareProfile(ctx context.Context, plan snatPlan) (bool, error) {
-	profile, err := s.profiles.Get(plan.vpc.OrgID, plan.vpc.ProjectID, plan.profileID)
-	if s.stores != nil {
-		s.stores.Profiles.Delete(plan.req.ProfilePath)
+	if s.profileMu != nil {
+		s.profileMu.Lock()
+		defer s.profileMu.Unlock()
 	}
+	// SNAT reads Policy directly. Fabric owns and refreshes its discovery snapshot.
+	profile, err := s.profiles.Get(plan.vpc.OrgID, plan.vpc.ProjectID, plan.profileID)
 	if err != nil {
 		return false, fmt.Errorf("get target connectivity profile %s: %w", plan.req.ProfilePath, err)
 	}
@@ -215,6 +246,11 @@ func (s *SNATPreparationService) prepareProfile(ctx context.Context, plan snatPl
 func (s *SNATPreparationService) prepareAllocation(ctx context.Context, plan snatPlan) (bool, error) {
 	allocation, err := s.allocations.Get(plan.vpc.OrgID, plan.vpc.ProjectID, plan.vpc.VPCID, plan.allocationID)
 	if absent(err) {
+		resource := Resource{Kind: Kind("snat-ip-allocation"), Path: plan.allocationPath}
+		newIntent, err := recordOrigin(ctx, resource, ResourceOriginUnknown)
+		if err != nil {
+			return false, fmt.Errorf("persist SNAT resource intent: %w", err)
+		}
 		displayName := plan.allocationID
 		visibility := model.VpcIpAddressAllocation_IP_ADDRESS_BLOCK_VISIBILITY_EXTERNAL
 		ipType := model.VpcIpAddressAllocation_IP_ADDRESS_TYPE_IPV4
@@ -226,6 +262,11 @@ func (s *SNATPreparationService) prepareAllocation(ctx context.Context, plan sna
 		if err := s.allocations.Patch(plan.vpc.OrgID, plan.vpc.ProjectID, plan.vpc.VPCID, plan.allocationID, desired); err != nil {
 			return false, fmt.Errorf("create SNAT VPC IP allocation %s: %w", plan.allocationPath, err)
 		}
+		if newIntent {
+			if _, err := recordOrigin(ctx, resource, ResourceOriginCreated); err != nil {
+				return false, fmt.Errorf("persist created SNAT resource: %w", err)
+			}
+		}
 		return false, nil
 	}
 	if err != nil {
@@ -234,18 +275,31 @@ func (s *SNATPreparationService) prepareAllocation(ctx context.Context, plan sna
 	if !sameSNATAllocation(allocation, plan.allocationID, plan.allocationPath, plan.req.VPCPath, plan.ip.String(), plan.req.Identity, s.cluster) {
 		return false, &ConflictError{Kind: Kind("snat-ip-allocation"), Path: plan.allocationPath}
 	}
+	if _, err := recordOrigin(ctx, Resource{Kind: Kind("snat-ip-allocation"), Path: plan.allocationPath}, ResourceOriginAdopted); err != nil {
+		return false, fmt.Errorf("persist adopted SNAT resource: %w", err)
+	}
 	return s.realizer.Ready(ctx, plan.allocationPath)
 }
 
 func (s *SNATPreparationService) prepareLBService(ctx context.Context, plan snatPlan) (bool, error) {
 	lb, err := s.lbServices.Get(plan.vpc.OrgID, plan.vpc.ProjectID, plan.vpc.VPCID, lbServiceID)
 	if absent(err) {
+		resource := Resource{Kind: Kind("snat-lb-service"), Path: plan.lbPath}
+		newIntent, err := recordOrigin(ctx, resource, ResourceOriginUnknown)
+		if err != nil {
+			return false, fmt.Errorf("persist SNAT resource intent: %w", err)
+		}
 		displayName := lbServiceID
 		desired := model.LBService{Id: common.String(lbServiceID), DisplayName: &displayName,
 			ConnectivityPath: &plan.req.VPCPath, Size: &plan.req.LBSize,
 			Tags: append(append([]model.Tag(nil), plan.tags...), model.Tag{Scope: common.String(common.TagScopeCreatedFor), Tag: common.String(common.TagValueSLB)})}
 		if err := s.lbServices.Patch(plan.vpc.OrgID, plan.vpc.ProjectID, plan.vpc.VPCID, lbServiceID, desired, nil); err != nil {
 			return false, fmt.Errorf("create SNAT LBService %s: %w", plan.lbPath, err)
+		}
+		if newIntent {
+			if _, err := recordOrigin(ctx, resource, ResourceOriginCreated); err != nil {
+				return false, fmt.Errorf("persist created SNAT resource: %w", err)
+			}
 		}
 		return false, nil
 	}
@@ -254,6 +308,9 @@ func (s *SNATPreparationService) prepareLBService(ctx context.Context, plan snat
 	}
 	if !sameSNATLB(lb, lbServiceID, plan.lbPath, plan.req.VPCPath, plan.req.LBSize, plan.req.Identity, s.cluster) {
 		return false, &ConflictError{Kind: Kind("snat-lb-service"), Path: plan.lbPath}
+	}
+	if _, err := recordOrigin(ctx, Resource{Kind: Kind("snat-lb-service"), Path: plan.lbPath}, ResourceOriginAdopted); err != nil {
+		return false, fmt.Errorf("persist adopted SNAT resource: %w", err)
 	}
 	return s.realizer.Ready(ctx, plan.lbPath)
 }

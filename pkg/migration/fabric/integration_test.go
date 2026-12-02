@@ -8,6 +8,7 @@ package fabric
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -113,11 +114,17 @@ type chainAttachment struct {
 	writes int
 }
 
-func (c *chainAttachment) Get(_, _, _, _ string) (model.VpcAttachment, error) {
-	if c.obj == nil {
+func (c *chainAttachment) Get(_, _, _, id string) (model.VpcAttachment, error) {
+	if c.obj == nil || value(c.obj.Id) != id {
 		return model.VpcAttachment{}, vapierrors.NotFound{}
 	}
 	return *c.obj, nil
+}
+func (c *chainAttachment) List(_, _, _ string, _ *string, _, _ *bool, _ *string, _ *int64, _ *bool, _ *string) (model.VpcAttachmentListResult, error) {
+	if c.obj == nil {
+		return model.VpcAttachmentListResult{}, nil
+	}
+	return model.VpcAttachmentListResult{Results: []model.VpcAttachment{*c.obj}}, nil
 }
 func (c *chainAttachment) Patch(o, p, v, id string, x model.VpcAttachment) error {
 	c.writes++
@@ -329,6 +336,21 @@ func TestRecoverReusedNonDefaultResourcesAfterSNAT(t *testing.T) {
 	require.NoError(t, restarted.Profiles.Store.Put(*profiles.obj.Path, profiles.obj))
 	require.NoError(t, restarted.VPCs.Store.Put(*vpc.obj.Path, vpc.obj))
 	require.NoError(t, restarted.Attachments.Store.Put(*attach.obj.Path, attach.obj))
+	// Discovery can find an unrelated compatible profile and another VPC sharing
+	// the same profile. Neither changes the accepted SNAT target.
+	otherProfile := *profiles.obj
+	otherProfile.Id = ptr.To("other-profile")
+	otherProfile.Path = ptr.To(req.ProjectPath + "/vpc-connectivity-profiles/other-profile")
+	require.NoError(t, restarted.Profiles.Store.Put(*otherProfile.Path, &otherProfile))
+	otherVPC := *vpc.obj
+	otherVPC.Id = ptr.To("other-vpc")
+	otherVPC.Path = ptr.To(req.ProjectPath + "/vpcs/other-vpc")
+	require.NoError(t, restarted.VPCs.Store.Put(*otherVPC.Path, &otherVPC))
+	otherAttachment := *attach.obj
+	otherAttachment.ParentPath = otherVPC.Path
+	otherAttachment.Path = ptr.To(*otherVPC.Path + "/attachments/default")
+	require.NoError(t, restarted.Attachments.Store.Put(*otherAttachment.Path, &otherAttachment))
+
 	retry := FabricPreparationRequest{ProjectPath: req.ProjectPath, Identity: "new-transition", VPCPurpose: VPCPurposeLoadBalancer, Zones: req.Zones, SNAT: &snatReq}
 	after, err := restarted.Prepare(ctx, retry)
 	require.NoError(t, err)
@@ -338,6 +360,200 @@ func TestRecoverReusedNonDefaultResourcesAfterSNAT(t *testing.T) {
 	require.Equal(t, before.VPC.Path, after.VPC.Path)
 	require.Equal(t, before.Attachment.Path, after.Attachment.Path)
 	require.Equal(t, []int{1, 1, 1, 1}, []int{tgw.writes, profiles.writes - 1, vpc.writes, attach.writes})
+
+	frozen := retry
+	frozen.Frozen = &after.Identities
+	ids, err := restarted.ResolveIdentities(ctx, frozen)
+	require.NoError(t, err)
+	require.Equal(t, after.Identities, ids)
+	mismatched := after.Identities
+	mismatched.ProfileID = *otherProfile.Id
+	frozen.Frozen = &mismatched
+	_, err = restarted.ResolveIdentities(ctx, frozen)
+	require.ErrorContains(t, err, "SNAT paths conflict with frozen identities")
+
+	wrongAttachment := *attach.obj
+	wrongAttachment.VpcConnectivityProfile = otherProfile.Path
+	require.NoError(t, restarted.Attachments.Store.Put(*wrongAttachment.Path, &wrongAttachment))
+	_, err = restarted.ResolveIdentities(ctx, retry)
+	require.ErrorContains(t, err, "attachment references connectivity profile")
+}
+
+func TestSNATProfileWritePreservesFabricDiscovery(t *testing.T) {
+	ctx := context.Background()
+	project := "/orgs/o/projects/p"
+	vpcPath := project + "/vpcs/lb"
+	profilePath := project + "/vpc-connectivity-profiles/accepted"
+	attachPath := vpcPath + "/attachments/default"
+	ordinaryBlock := project + "/infra/ip-blocks/ordinary"
+	plan, _, err := buildSNATPlan(SNATPreparationRequest{
+		Identity: "transition", VPCPath: vpcPath, ProfilePath: profilePath, IPAddress: "198.51.100.5", LBSize: "SMALL",
+	}, "cluster", SNATPreparationResult{})
+	require.NoError(t, err)
+	profiles := &chainProfile{obj: &model.VpcConnectivityProfile{
+		Id: ptr.To("accepted"), Path: &profilePath, ParentPath: &project, ExternalIpBlocks: []string{ordinaryBlock},
+		TransitGatewayPath: ptr.To(project + "/transit-gateways/tgw"), Tags: []model.Tag{{Scope: ptr.To(common.TagScopeCluster), Tag: ptr.To("cluster")}},
+	}}
+	attached := &model.VpcAttachment{Id: ptr.To("default"), Path: &attachPath, ParentPath: &vpcPath, VpcConnectivityProfile: &profilePath}
+	s := chainService(&chainTGW{}, &chainBlock{}, profiles, &chainVPC{}, &chainAttachment{})
+	var profileMu sync.Mutex
+	s.profileMu = &profileMu
+	snat := &SNATPreparationService{cluster: "cluster", profiles: profiles, realizer: &snatReady{ready: true}, profileMu: &profileMu}
+	require.NoError(t, s.Profiles.Store.Put(profilePath, profiles.obj))
+	require.NoError(t, s.Attachments.Store.Put(attachPath, attached))
+
+	for _, wantReady := range []bool{false, true} {
+		ready, err := snat.prepareProfile(ctx, plan)
+		require.NoError(t, err)
+		require.Equal(t, wantReady, ready)
+		ids, err := s.ResolveIdentities(ctx, FabricPreparationRequest{
+			ProjectPath: project, Identity: "transition", Zones: []string{"zone"}, TGWID: "tgw", VPCID: "lb", VPCPurpose: VPCPurposeLoadBalancer,
+		})
+		require.NoError(t, err)
+		require.Equal(t, "accepted", ids.ProfileID)
+	}
+	require.Equal(t, 1, profiles.writes)
+	live, found, err := s.Profiles.Get(ctx, Resource{Kind: Profile, ID: "accepted", Path: profilePath, Parent: project})
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, []string{ordinaryBlock, plan.blockPath}, live.Blocks)
+}
+
+func TestPrepareSNATUsesLiveAttachmentIdentity(t *testing.T) {
+	ctx := context.Background()
+	project := "/orgs/o/projects/p"
+	tgw, blocks, profile, vpc, attachment := &chainTGW{}, &chainBlock{}, &chainProfile{}, &chainVPC{}, &chainAttachment{}
+	seed := chainService(tgw, blocks, profile, vpc, attachment)
+	req := FabricPreparationRequest{ProjectPath: project, Identity: "lb", TGWID: "tgw", VPCID: "lb", Zones: []string{"zone"}, VPCPurpose: VPCPurposeLoadBalancer}
+	var prepared Result
+	for i := 0; i < 5; i++ {
+		var err error
+		prepared, err = seed.Prepare(ctx, req)
+		require.NoError(t, err)
+	}
+	require.True(t, prepared.Ready)
+	req.SNAT = &SNATPreparationRequest{Identity: req.Identity, VPCPath: prepared.VPC.Path, ProfilePath: prepared.Profile.Path, IPAddress: "198.51.100.5", LBSize: "SMALL"}
+	attachment.obj.Id = ptr.To("existing")
+	attachment.obj.Path = ptr.To(prepared.VPC.Path + "/attachments/existing")
+	attachment.writes = 0
+	s := chainService(tgw, blocks, profile, vpc, attachment)
+	checker := &recordingRealizer{}
+	s.Attachments.Realizer = checker
+	require.Empty(t, s.Attachments.Store.List(), "search has not returned the live attachment")
+
+	got, err := s.Prepare(ctx, req)
+	require.NoError(t, err)
+	require.False(t, got.Ready)
+	require.Equal(t, "existing", got.Attachment.ID)
+	require.Equal(t, *attachment.obj.Path, got.Pending.Path)
+	require.Equal(t, []string{*attachment.obj.Path}, checker.paths)
+	require.Zero(t, attachment.writes)
+
+	checker.ready = true
+	got, err = s.Prepare(ctx, req)
+	require.NoError(t, err)
+	require.True(t, got.Ready)
+	require.Equal(t, *attachment.obj.Path, got.Attachment.Path)
+	require.Zero(t, attachment.writes)
+
+	attachment.obj.VpcConnectivityProfile = ptr.To(project + "/vpc-connectivity-profiles/other")
+	got, err = s.Prepare(ctx, req)
+	var conflict *ConflictError
+	require.ErrorAs(t, err, &conflict)
+	require.Equal(t, Attachment, conflict.Kind)
+	require.Equal(t, *attachment.obj.Path, conflict.Path)
+	require.False(t, got.Ready)
+	require.Zero(t, attachment.writes)
+}
+
+func TestPrepareSNATRejectsLiveConflictsOnDiscoveryMiss(t *testing.T) {
+	ctx := context.Background()
+	project := "/orgs/o/projects/p"
+	profilePath := project + "/vpc-connectivity-profiles/accepted"
+	vpcPath := project + "/vpcs/lb"
+	req := FabricPreparationRequest{
+		ProjectPath: project, Identity: "transition", TGWID: "tgw", Zones: []string{"zone"}, VPCPurpose: VPCPurposeLoadBalancer,
+		SNAT: &SNATPreparationRequest{Identity: "transition", ProfilePath: profilePath, VPCPath: vpcPath, IPAddress: "198.51.100.5", LBSize: "SMALL"},
+	}
+	fixtures := &FabricService{cluster: "cluster"}
+	tgw := &chainTGW{}
+	tgwService := TransitGatewayService{Client: tgw}
+	expectedTGW := tgwService.expected(req, project, req.TGWID)
+	require.NoError(t, tgwService.Create(ctx, expectedTGW, fixtures.tags(TGW, "", req.VPCPurpose)))
+
+	for _, tc := range []struct {
+		name          string
+		wantConflict  Kind
+		changeProfile func(*model.VpcConnectivityProfile)
+		changeVPC     func(*model.Vpc)
+	}{
+		{name: "compatible live resources"},
+		{name: "profile ID mismatch", wantConflict: Profile, changeProfile: func(p *model.VpcConnectivityProfile) {
+			p.Id = ptr.To("other")
+		}},
+		{name: "profile TGW mismatch", wantConflict: Profile, changeProfile: func(p *model.VpcConnectivityProfile) {
+			p.TransitGatewayPath = ptr.To(project + "/transit-gateways/other")
+		}},
+		{name: "profile has a cross-project block", wantConflict: Profile, changeProfile: func(p *model.VpcConnectivityProfile) {
+			p.ExternalIpBlocks = []string{"/orgs/o/projects/other/infra/ip-blocks/block"}
+		}},
+		{name: "VPC path mismatch", wantConflict: VPC, changeVPC: func(v *model.Vpc) {
+			v.Path = ptr.To(project + "/vpcs/other")
+		}},
+		{name: "VPC parent mismatch", wantConflict: VPC, changeVPC: func(v *model.Vpc) {
+			v.ParentPath = ptr.To("/orgs/o/projects/other")
+		}},
+		{name: "VPC purpose mismatch", wantConflict: VPC, changeVPC: func(v *model.Vpc) {
+			v.Tags = fixtures.tags(VPC, "", VPCPurposePrimary)
+		}},
+		{name: "VPC is owned by a namespace", wantConflict: VPC, changeVPC: func(v *model.Vpc) {
+			v.Tags = append(v.Tags, model.Tag{Scope: ptr.To(common.TagScopeNamespaceUID), Tag: ptr.To("tenant")})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			profile := &model.VpcConnectivityProfile{Id: ptr.To("accepted"), Path: &profilePath, ParentPath: &project,
+				TransitGatewayPath: &expectedTGW.Path, Tags: fixtures.tags(Profile, "", req.VPCPurpose)}
+			vpc := &model.Vpc{Id: ptr.To("lb"), Path: &vpcPath, ParentPath: &project, Tags: fixtures.tags(VPC, "", req.VPCPurpose)}
+			if tc.changeProfile != nil {
+				tc.changeProfile(profile)
+			}
+			if tc.changeVPC != nil {
+				tc.changeVPC(vpc)
+			}
+			profiles := &chainProfile{obj: profile}
+			vpcs := &chainVPC{obj: vpc}
+			attachment := &chainAttachment{obj: &model.VpcAttachment{Id: ptr.To("default"), Path: ptr.To(vpcPath + "/attachments/default"),
+				ParentPath: &vpcPath, VpcConnectivityProfile: &profilePath, Tags: fixtures.tags(Attachment, "", req.VPCPurpose)}}
+			s := chainService(tgw, &chainBlock{}, profiles, vpcs, attachment)
+			checker := &recordingRealizer{ready: true}
+			s.Profiles.Realizer = checker
+			s.VPCs.Realizer = checker
+			require.Empty(t, s.Profiles.Store.List())
+			require.Empty(t, s.VPCs.Store.List())
+
+			result, err := s.Prepare(ctx, req)
+			require.Zero(t, profiles.writes)
+			require.Zero(t, vpcs.writes)
+			require.Zero(t, attachment.writes)
+			if tc.wantConflict == "" {
+				require.NoError(t, err)
+				require.True(t, result.Ready)
+				require.Equal(t, []string{profilePath, vpcPath}, checker.paths)
+				return
+			}
+			wantPath := vpcPath
+			if tc.wantConflict == Profile {
+				wantPath = profilePath
+				require.Empty(t, checker.paths)
+			} else {
+				require.Equal(t, []string{profilePath}, checker.paths)
+			}
+			var conflict *ConflictError
+			require.ErrorAs(t, err, &conflict)
+			require.Equal(t, &ConflictError{Kind: tc.wantConflict, Path: wantPath}, conflict)
+			require.False(t, result.Ready)
+		})
+	}
 }
 
 func TestPrepareResourceChecksConflictBeforeRealization(t *testing.T) {

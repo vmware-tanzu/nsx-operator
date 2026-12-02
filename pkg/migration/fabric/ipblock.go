@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sort"
+	"strings"
 
 	"github.com/vmware/vsphere-automation-sdk-go/runtime/data"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
@@ -17,6 +18,60 @@ import (
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 )
+
+const ipBlockScopeTag = "migration.network.vmware.com/ipblock-scope"
+const ipBlockGatewayTag = "migration.network.vmware.com/ipblock-gateway"
+
+// FindScopedIPBlock consults the live selected profile and its block paths.
+func (s *FabricService) FindScopedIPBlock(ctx context.Context, project string, identities FrozenIdentities, cidr, blockScope, gateway string) (string, error) {
+	profile := s.Profiles.expected(project, identities.ProfileID, Resource{}, nil)
+	actual, found, err := s.Profiles.Get(ctx, profile)
+	if err != nil || !found {
+		return "", err
+	}
+	if actual.ID != identities.ProfileID || actual.Path != profile.Path || actual.Parent != project || actual.Gateway != project+"/transit-gateways/"+identities.TGWID || tagValue(actual.Tags, common.TagScopeCluster) != s.cluster {
+		return "", &ConflictError{Kind: Profile, Path: profile.Path}
+	}
+	var match string
+	for _, path := range actual.Blocks {
+		// Provider-scoped blocks are preserved by the profile but cannot be
+		// queried through the project-scoped IP block client.
+		if strings.HasPrefix(path, "/infra/ip-blocks/") && validResourceID(strings.TrimPrefix(path, "/infra/ip-blocks/")) {
+			continue
+		}
+		prefix := project + "/infra/ip-blocks/"
+		id := strings.TrimPrefix(path, prefix)
+		if id == path || !validResourceID(id) {
+			return "", &ConflictError{Kind: Profile, Path: profile.Path}
+		}
+		org, projectID, err := scope(Resource{Kind: IPBlock, ID: id, Path: path, Parent: project + "/infra"}, IPBlock)
+		if err != nil {
+			return "", err
+		}
+		raw, err := s.IPBlocks.Client.Get(org, projectID, id, nil)
+		if err != nil {
+			return "", fmt.Errorf("read profile block %s: %w", path, err)
+		}
+		if tagValue(raw.Tags, common.TagScopeCluster) != s.cluster || tagValue(raw.Tags, ipBlockScopeTag) != blockScope {
+			continue
+		}
+		block, exists, err := ipBlockResource(raw)
+		if err != nil {
+			return "", err
+		}
+		if !exists || block.ID != id || block.Path != path || block.Parent != project+"/infra" {
+			return "", &ConflictError{Kind: IPBlock, Path: path}
+		}
+		if block.CIDR != cidr || tagValue(block.Tags, ipBlockGatewayTag) != gateway {
+			return "", &ConflictError{Kind: IPBlock, Path: path}
+		}
+		if match != "" && match != id {
+			return "", &ConflictError{Kind: IPBlock, Path: path}
+		}
+		match = id
+	}
+	return match, nil
+}
 
 func (s IPBlockService) initializeStore(ctx context.Context, query search.QueryClient, cluster string) error {
 	return initializeResourceStore(ctx, query, cluster, IPBlock, common.ResourceTypeIPBlock, s.StoreQueryResult)
@@ -107,6 +162,63 @@ func (s IPBlockService) Create(ctx context.Context, r Resource, tags []model.Tag
 	return s.Client.Patch(o, p, r.ID, model.IpAddressBlock{Id: &r.ID, DisplayName: &r.ID, Cidrs: []string{r.CIDR}, ExcludedIps: excluded, SubnetExclusive: &r.SubnetExclusive, Visibility: &visibility, Tags: tags})
 }
 
+// UpdateExclusions updates a previously identified block only if its live
+// configuration still matches the caller's authoritative previous plan.
+// The complete NSX object, including its revision, is retained in the patch.
+func (s IPBlockService) UpdateExclusions(ctx context.Context, previous, desired Resource, reservationsComplete bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	o, p, err := scope(previous, IPBlock)
+	if err != nil {
+		return err
+	}
+	if previous.Kind != desired.Kind || previous.ID != desired.ID || previous.Path != desired.Path || previous.Parent != desired.Parent || previous.CIDR != desired.CIDR || previous.SubnetExclusive != desired.SubnetExclusive {
+		return &ConflictError{Kind: IPBlock, Path: previous.Path}
+	}
+	ranges, err := normalizeExclusions(desired.CIDR, desired.ExcludedIPs)
+	if err != nil {
+		return err
+	}
+	current, err := s.Client.Get(o, p, previous.ID, nil)
+	if err != nil {
+		return err
+	}
+	live, found, err := ipBlockResource(current)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return &ConflictError{Kind: IPBlock, Path: previous.Path}
+	}
+	for _, tag := range previous.Tags {
+		v, ok := findTag(live.Tags, value(tag.Scope))
+		if !ok || v != value(tag.Tag) {
+			return &ConflictError{Kind: IPBlock, Path: previous.Path}
+		}
+	}
+	desired.ExcludedIPs = ranges
+	if compatible(desired, live) {
+		return nil
+	}
+	if !compatible(previous, live) {
+		return &ConflictError{Kind: IPBlock, Path: previous.Path}
+	}
+	removed, err := subtractRanges(live.CIDR, live.ExcludedIPs, ranges)
+	if err != nil {
+		return err
+	}
+	if len(removed) != 0 && !reservationsComplete {
+		return fmt.Errorf("IP block %s expansion requires complete reservations", previous.Path)
+	}
+	current.ExcludedIps = make([]model.IpPoolRange, 0, len(ranges))
+	for _, item := range ranges {
+		start, end := item.Start, item.End
+		current.ExcludedIps = append(current.ExcludedIps, model.IpPoolRange{Start: &start, End: &end})
+	}
+	return s.Client.Patch(o, p, previous.ID, current)
+}
+
 func (s IPBlockService) expected(req FabricPreparationRequest, project string) Resource {
 	if req.IPBlockID == "" {
 		return Resource{}
@@ -159,7 +271,14 @@ func requestIPBlockExclusions(req FabricPreparationRequest) ([]IPRange, error) {
 			ranges = append(ranges, IPRange{Start: ip.String(), End: ip.String()})
 		}
 	}
-	return normalizeExclusions(req.IPBlockCIDR, ranges)
+	merged, err := normalizeExclusions(req.IPBlockCIDR, ranges)
+	if err != nil {
+		return nil, err
+	}
+	if len(merged) == 1 && merged[0].Start == first.String() && merged[0].End == last.String() {
+		return nil, fmt.Errorf("IP block %s has no available addresses", req.IPBlockCIDR)
+	}
+	return merged, nil
 }
 
 func prefixLastAddress(prefix netip.Prefix) netip.Addr {
@@ -176,6 +295,45 @@ func prefixLastAddress(prefix netip.Prefix) netip.Addr {
 		b[bit/8] |= byte(1 << (7 - bit%8))
 	}
 	return netip.AddrFrom16(b)
+}
+
+// subtractRanges removes inclusive ranges from a normalized address set.
+func subtractRanges(cidr string, base, remove []IPRange) ([]IPRange, error) {
+	base, err := normalizeExclusions(cidr, base)
+	if err != nil {
+		return nil, err
+	}
+	remove, err = normalizeExclusions(cidr, remove)
+	if err != nil {
+		return nil, err
+	}
+	var result []IPRange
+	for _, b := range base {
+		start, _ := netip.ParseAddr(b.Start)
+		end, _ := netip.ParseAddr(b.End)
+		for _, r := range remove {
+			rstart, _ := netip.ParseAddr(r.Start)
+			rend, _ := netip.ParseAddr(r.End)
+			if rend.Less(start) {
+				continue
+			}
+			if end.Less(rstart) {
+				break
+			}
+			if start.Less(rstart) {
+				result = append(result, IPRange{Start: start.String(), End: rstart.Prev().String()})
+			}
+			if rend.Compare(end) >= 0 {
+				start = netip.Addr{}
+				break
+			}
+			start = rend.Next()
+		}
+		if start.IsValid() {
+			result = append(result, IPRange{Start: start.String(), End: end.String()})
+		}
+	}
+	return result, nil
 }
 
 func normalizeExclusions(cidr string, ranges []IPRange) ([]IPRange, error) {
@@ -204,13 +362,17 @@ func normalizeExclusions(cidr string, ranges []IPRange) ([]IPRange, error) {
 	})
 	merged := make([]pair, 0, len(parsed))
 	for _, r := range parsed {
-		if len(merged) != 0 && r.start.Compare(merged[len(merged)-1].end) <= 0 {
-			if merged[len(merged)-1].end.Less(r.end) {
-				merged[len(merged)-1].end = r.end
+		if len(merged) != 0 {
+			last := &merged[len(merged)-1]
+			adjacent := last.end.Is4() == r.start.Is4() && last.end.Next() == r.start
+			if r.start.Compare(last.end) <= 0 || adjacent {
+				if last.end.Less(r.end) {
+					last.end = r.end
+				}
+				continue
 			}
-		} else {
-			merged = append(merged, r)
 		}
+		merged = append(merged, r)
 	}
 	out := make([]IPRange, 0, len(merged))
 	for _, r := range merged {

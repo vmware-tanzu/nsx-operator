@@ -92,7 +92,7 @@ func fabricResourcePath(obj interface{}) (string, error) {
 	return *path, nil
 }
 
-// Stores is shared by the fabric and SNAT services for one provider.
+// Stores groups the resource inventories populated by Fabric discovery.
 type Stores struct {
 	TGWs        *ResourceStore[model.TransitGateway]
 	Blocks      *ResourceStore[model.IpAddressBlock]

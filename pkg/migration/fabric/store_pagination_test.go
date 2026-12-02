@@ -5,12 +5,15 @@ package fabric
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/vmware/vsphere-automation-sdk-go/runtime/data"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/vpcs"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/search"
+	"k8s.io/utils/ptr"
 
 	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
 )
@@ -54,4 +57,41 @@ func TestRefreshStoreRepeatsDiscovery(t *testing.T) {
 	require.NoError(t, service.refreshStoreLocked(context.Background(), TGW))
 	require.NoError(t, service.refreshStoreLocked(context.Background(), TGW))
 	require.Len(t, query.calls, 4)
+}
+
+type attachmentPages struct {
+	vpcs.AttachmentsClient
+	list func(*string, *bool, *bool) (model.VpcAttachmentListResult, error)
+}
+
+func (c attachmentPages) List(_, _, _ string, cursor *string, conflicts, deleting *bool, _ *string, _ *int64, _ *bool, _ *string) (model.VpcAttachmentListResult, error) {
+	return c.list(cursor, conflicts, deleting)
+}
+
+func TestAttachmentDiscoveryRequiresCompletePolicyList(t *testing.T) {
+	vpcPath := "/orgs/o/projects/p/vpcs/v"
+	attachment := model.VpcAttachment{Id: ptr.To("existing"), Path: ptr.To(vpcPath + "/attachments/existing"), ParentPath: &vpcPath}
+	for _, fail := range []bool{false, true} {
+		client := attachmentPages{list: func(cursor *string, conflicts, deleting *bool) (model.VpcAttachmentListResult, error) {
+			require.True(t, ptr.Deref(conflicts, false))
+			require.True(t, ptr.Deref(deleting, false))
+			if cursor == nil {
+				return model.VpcAttachmentListResult{Cursor: ptr.To("next")}, nil
+			}
+			require.Equal(t, "next", *cursor)
+			if fail {
+				return model.VpcAttachmentListResult{}, errors.New("later page unavailable")
+			}
+			return model.VpcAttachmentListResult{Results: []model.VpcAttachment{attachment}}, nil
+		}}
+		actual, found, err := (AttachmentService{Client: client}).findForVPC(context.Background(), vpcPath)
+		if fail {
+			require.ErrorContains(t, err, "later page unavailable")
+			require.False(t, found)
+		} else {
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, *attachment.Path, actual.Path)
+		}
+	}
 }

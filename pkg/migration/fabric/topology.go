@@ -38,45 +38,121 @@ func (s *FabricService) reusableIDs(req FabricPreparationRequest, project, reque
 		return "", "", "", err
 	}
 	tgwPath := project + "/transit-gateways/" + tgwID
+	if req.SNAT != nil {
+		profileID, vpcID, err := s.snatTargetIDs(req, project, tgwPath)
+		if err != nil {
+			return "", "", "", err
+		}
+		return tgwID, profileID, vpcID, nil
+	}
 	profileBlocks, err := profileBlockPaths(req, project)
 	if err != nil {
 		return "", "", "", err
 	}
-	profileID, err := s.Profiles.reusableID(s.cluster, project, tgwID, tgwPath, profileBlocks, requestedProfile, snatBlock)
-	if err != nil {
-		return "", "", "", err
+	profileID := ""
+	if req.VPCID != "" {
+		profileID, err = attachedProfileForVPC(s.Attachments, s.Profiles, project, req.VPCID, tgwPath, s.cluster)
+		if err != nil {
+			return "", "", "", err
+		}
 	}
-	if req.SNAT != nil {
-		expected := project + "/vpc-connectivity-profiles/"
-		frozenProfileID := strings.TrimPrefix(req.SNAT.ProfilePath, expected)
-		if !strings.HasPrefix(req.SNAT.ProfilePath, expected) || !validResourceID(frozenProfileID) {
-			return "", "", "", fmt.Errorf("invalid frozen SNAT profile path %q", req.SNAT.ProfilePath)
+	if profileID == "" {
+		profileID, err = s.Profiles.reusableID(s.cluster, project, tgwID, tgwPath, profileBlocks, requestedProfile, snatBlock)
+		if err != nil {
+			return "", "", "", err
 		}
-		if profileID != requestedProfile && profileID != frozenProfileID {
-			return "", "", "", fmt.Errorf("existing profile %q conflicts with frozen profile %q", profileID, frozenProfileID)
-		}
-		profileID = frozenProfileID
 	}
 	profilePath := project + "/vpc-connectivity-profiles/" + profileID
 	vpcID, err := s.VPCs.reusableID(s.Attachments, req, s.cluster, project, profileID, profilePath, requestedVPC)
 	if err != nil {
 		return "", "", "", err
 	}
-	if req.SNAT != nil {
-		frozenVPC, err := parseVPCPath(req.SNAT.VPCPath)
-		if err != nil || req.SNAT.VPCPath != project+"/vpcs/"+frozenVPC.VPCID {
-			return "", "", "", fmt.Errorf("invalid frozen SNAT VPC path %q", req.SNAT.VPCPath)
-		}
-		frozenID := frozenVPC.VPCID
-		if vpcID != requestedVPC && vpcID != frozenID {
-			return "", "", "", fmt.Errorf("selected VPC %q conflicts with frozen SNAT VPC %q", vpcID, frozenID)
-		}
-		if req.VPCID != "" && req.VPCID != frozenID {
-			return "", "", "", fmt.Errorf("requested VPC %q conflicts with frozen SNAT VPC %q", req.VPCID, frozenID)
-		}
-		vpcID = frozenID
-	}
 	return tgwID, profileID, vpcID, nil
+}
+
+func (s *FabricService) snatTargetIDs(req FabricPreparationRequest, project, tgwPath string) (string, string, error) {
+	profilePath, vpcPath := req.SNAT.ProfilePath, req.SNAT.VPCPath
+	profilePrefix := project + "/vpc-connectivity-profiles/"
+	profileID := strings.TrimPrefix(profilePath, profilePrefix)
+	if profileID == profilePath || !validResourceID(profileID) {
+		return "", "", fmt.Errorf("invalid frozen SNAT profile path %q", profilePath)
+	}
+	vpc, err := parseVPCPath(vpcPath)
+	if err != nil || vpcPath != project+"/vpcs/"+vpc.VPCID {
+		return "", "", fmt.Errorf("invalid frozen SNAT VPC path %q", vpcPath)
+	}
+	if req.VPCID != "" && req.VPCID != vpc.VPCID {
+		return "", "", fmt.Errorf("requested VPC %q conflicts with frozen SNAT VPC %q", req.VPCID, vpc.VPCID)
+	}
+	attachedPath, err := attachedProfilePath(s.Attachments, vpcPath, vpc.VPCID)
+	if err != nil {
+		return "", "", err
+	}
+	if attachedPath != "" && attachedPath != profilePath {
+		return "", "", fmt.Errorf("VPC %q attachment references connectivity profile %q, expected %q", vpc.VPCID, attachedPath, profilePath)
+	}
+	if profile, found := s.Profiles.Store.Get(profilePath); found {
+		actual, _, err := profileResource(*profile)
+		if err != nil {
+			return "", "", err
+		}
+		// Existing in-scope blocks are retained when Prepare extends the profile.
+		expected := s.Profiles.expected(project, profileID, Resource{Path: tgwPath}, actual.Blocks)
+		expected.Tags = s.tags(Profile, req.NamespaceUID, vpcPurpose(req))
+		if resourceConflicts(expected, actual) || !compatible(expected, actual) {
+			return "", "", &ConflictError{Kind: Profile, Path: profilePath}
+		}
+	}
+	if candidate, found := s.VPCs.Store.Get(vpcPath); found {
+		actual, _, err := vpcResource(*candidate)
+		if err != nil {
+			return "", "", err
+		}
+		expected := s.VPCs.expected(project, vpc.VPCID, vpcPurpose(req))
+		expected.Tags = s.tags(VPC, req.NamespaceUID, vpcPurpose(req))
+		if !compatible(expected, actual) {
+			return "", "", &ConflictError{Kind: VPC, Path: vpcPath}
+		}
+	}
+	return profileID, vpc.VPCID, nil
+}
+
+func attachedProfileForVPC(attachments AttachmentService, profiles ConnectivityProfileService, project, vpcID, tgwPath, cluster string) (string, error) {
+	vpcPath := project + "/vpcs/" + vpcID
+	profilePath, err := attachedProfilePath(attachments, vpcPath, vpcID)
+	if err != nil || profilePath == "" {
+		return "", err
+	}
+	profile, found := profiles.Store.Get(profilePath)
+	if !found || profile == nil {
+		return "", fmt.Errorf("VPC %q attachment references an unresolved connectivity profile %q", vpcID, profilePath)
+	}
+	profileID := value(profile.Id)
+	if profileID == "" || value(profile.Path) != profilePath || value(profile.ParentPath) != project ||
+		value(profile.TransitGatewayPath) != tgwPath ||
+		(profile.MarkedForDelete != nil && *profile.MarkedForDelete) || !ownedByCluster(profile.Tags, cluster) {
+		return "", &ConflictError{Kind: Profile, Path: profilePath}
+	}
+	return profileID, nil
+}
+
+func attachedProfilePath(attachments AttachmentService, vpcPath, vpcID string) (string, error) {
+	var profilePath string
+	for _, attachment := range attachments.Store.List() {
+		if attachment == nil || value(attachment.ParentPath) != vpcPath ||
+			(attachment.MarkedForDelete != nil && *attachment.MarkedForDelete) {
+			continue
+		}
+		candidate := value(attachment.VpcConnectivityProfile)
+		if candidate == "" {
+			continue
+		}
+		if profilePath != "" && profilePath != candidate {
+			return "", fmt.Errorf("VPC %q has conflicting live connectivity profile attachments", vpcID)
+		}
+		profilePath = candidate
+	}
+	return profilePath, nil
 }
 
 // validResourceID validates one path segment used as an NSX resource identity.
@@ -129,14 +205,23 @@ func validate(r FabricPreparationRequest) error {
 	if r.Identity == "" || len(r.Zones) == 0 {
 		return fmt.Errorf("stable identity and zone span are required")
 	}
-	if r.VPCPurpose != "" && r.VPCPurpose != VPCPurposePrimary && r.VPCPurpose != VPCPurposeLoadBalancer {
+	if r.VPCPurpose != "" && r.VPCPurpose != VPCPurposePrimary && r.VPCPurpose != VPCPurposeLoadBalancer && r.VPCPurpose != VPCPurposeWorkload {
 		return fmt.Errorf("unsupported VPC purpose %q", r.VPCPurpose)
 	}
 	if r.SNAT != nil && vpcPurpose(r) != VPCPurposeLoadBalancer {
 		return fmt.Errorf("SNAT preparation requires load-balancer VPC purpose")
 	}
+	if r.SNAT != nil {
+		plan, _, err := buildSNATPlan(*r.SNAT, "validation", SNATPreparationResult{})
+		if err != nil {
+			return err
+		}
+		if r.ProjectPath != "/orgs/"+plan.vpc.OrgID+"/projects/"+plan.vpc.ProjectID {
+			return fmt.Errorf("SNAT VPC is outside target project")
+		}
+	}
 	for _, z := range r.Zones {
-		if z == "" {
+		if strings.TrimSpace(z) == "" {
 			return fmt.Errorf("zone identity must not be empty")
 		}
 	}
@@ -157,6 +242,15 @@ func validate(r FabricPreparationRequest) error {
 	}
 	if (r.IPBlockID == "") != (r.IPBlockCIDR == "") {
 		return fmt.Errorf("IP block ID and CIDR must be supplied together")
+	}
+	if r.IPBlockScope != "" {
+		gateway, err := netip.ParseAddr(r.IPBlockGateway)
+		prefix, prefixErr := netip.ParsePrefix(r.IPBlockCIDR)
+		if r.IPBlockID == "" || err != nil || prefixErr != nil || !prefix.Contains(gateway) {
+			return fmt.Errorf("scoped IP block requires a gateway within its CIDR")
+		}
+	} else if r.IPBlockGateway != "" {
+		return fmt.Errorf("IP block gateway requires a scope")
 	}
 	if r.IPBlockID == "" && (len(r.IPBlockAllowedIPs) != 0 || len(r.IPBlockExcludedIPs) != 0 || r.IPBlockSubnetExclusive) {
 		return fmt.Errorf("IP block exclusions and subnet-exclusive flag require an IP block")
@@ -209,6 +303,11 @@ func subset(values, set []string) bool {
 	return true
 }
 
+// containsAll reports whether the actual set contains every required value.
+func containsAll(actual, required []string) bool {
+	return subset(required, actual)
+}
+
 func profileBlockPaths(req FabricPreparationRequest, project string) ([]string, error) {
 	ids := append([]string(nil), req.ProfileIPBlockIDs...)
 	if req.IPBlockID != "" {
@@ -230,10 +329,13 @@ func profileBlockPaths(req FabricPreparationRequest, project string) ([]string, 
 	return paths, nil
 }
 func compatible(a, b Resource) bool {
-	if a.Kind != b.Kind || a.ID != b.ID || a.Path != b.Path || a.Parent != b.Parent || a.Gateway != b.Gateway || a.Profile != b.Profile || a.CIDR != b.CIDR || a.SubnetExclusive != b.SubnetExclusive || !slices.Equal(a.ExcludedIPs, b.ExcludedIPs) || !equalSet(a.Zones, b.Zones) || !equalSet(a.VDS, b.VDS) || !equalSet(a.Blocks, b.Blocks) {
+	if a.Kind != b.Kind || a.ID != b.ID || a.Path != b.Path || a.Parent != b.Parent || a.Gateway != b.Gateway || a.Profile != b.Profile || a.CIDR != b.CIDR || a.SubnetExclusive != b.SubnetExclusive || !slices.Equal(a.ExcludedIPs, b.ExcludedIPs) || !equalSet(a.Zones, b.Zones) || !equalSet(a.Blocks, b.Blocks) {
 		return false
 	}
-	if a.Kind == VPC {
+	if a.Kind == TGW && !containsAll(b.VDS, a.VDS) || a.Kind != TGW && !equalSet(a.VDS, b.VDS) {
+		return false
+	}
+	if a.Kind == VPC && !a.NamespaceShared {
 		expectedNamespaceUID := tagValue(a.Tags, common.TagScopeNamespaceUID)
 		if expectedNamespaceUID == "" {
 			if hasTagScope(b.Tags, common.TagScopeNamespaceUID) {

@@ -3,7 +3,10 @@
 
 package fabric
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 // CheckpointKey identifies one preparation within one transition incarnation.
 // Identity distinguishes multiple fabric preparations in the same transition.
@@ -39,12 +42,13 @@ type ResourceCheckpoint struct {
 // origin during retry, restart, cancellation, or concurrent reconciliation.
 type PreparationCheckpoint struct {
 	Key        CheckpointKey        `json:"key"`
+	PlanDigest string               `json:"planDigest,omitempty"`
 	Identities *FrozenIdentities    `json:"identities,omitempty"`
 	Resources  []ResourceCheckpoint `json:"resources,omitempty"`
 }
 
 // PreparationCheckpointStore is the integration contract for durable state.
-// This package does not provide a store or use it in Prepare yet. Execute must
+// The coordinator uses this contract; Execute must
 // select an authoritative durable backing that satisfies this contract before
 // enabling mutation; an in-memory implementation is insufficient.
 //
@@ -58,4 +62,48 @@ type PreparationCheckpoint struct {
 type PreparationCheckpointStore interface {
 	Load(ctx context.Context, key CheckpointKey) (checkpoint PreparationCheckpoint, revision string, found bool, err error)
 	Save(ctx context.Context, checkpoint PreparationCheckpoint, expectedRevision string) (revision string, err error)
+}
+
+// WithPreparationCheckpoint supplies the durable checkpoint for direct fabric
+// preparation calls. The checkpoint must already exist and its identities must
+// be frozen before the first write. The backing store must enforce CAS.
+func WithPreparationCheckpoint(ctx context.Context, store PreparationCheckpointStore, key CheckpointKey) context.Context {
+	return context.WithValue(ctx, checkpointContextKey{}, checkpointContext{store: store, key: key})
+}
+
+type checkpointContextKey struct{}
+type checkpointContext struct {
+	store CoordinatorCheckpointStore
+	key   CheckpointKey
+}
+
+// recordOrigin uses compare-and-swap. An existing Unknown intent remains
+// unknown after an ambiguous write; observing the object cannot prove origin.
+func recordOrigin(ctx context.Context, resource Resource, origin ResourceOrigin) (bool, error) {
+	c, ok := ctx.Value(checkpointContextKey{}).(checkpointContext)
+	if !ok {
+		return false, nil
+	}
+	checkpoint, revision, found, err := c.store.Load(ctx, c.key)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, fmt.Errorf("fabric checkpoint missing")
+	}
+	for i, item := range checkpoint.Resources {
+		if item.Kind == resource.Kind && item.Path == resource.Path {
+			if item.Origin == ResourceOriginUnknown && origin == ResourceOriginCreated {
+				checkpoint.Resources = append([]ResourceCheckpoint(nil), checkpoint.Resources...)
+				checkpoint.Resources[i].Origin = origin
+				_, err = c.store.Save(ctx, checkpoint, revision)
+				return false, err
+			}
+			return false, nil
+		}
+	}
+
+	checkpoint.Resources = append(checkpoint.Resources, ResourceCheckpoint{Kind: resource.Kind, Path: resource.Path, Origin: origin})
+	_, err = c.store.Save(ctx, checkpoint, revision)
+	return err == nil, err
 }
