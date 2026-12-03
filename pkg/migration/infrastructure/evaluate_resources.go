@@ -26,6 +26,7 @@ import (
 const (
 	EvaluateResourcesAnnotation = "migration.network.vmware.com/evaluate-resources"
 	evaluateResourcesFinalizer  = "migration.network.vmware.com/evaluate-resources"
+	evaluateRetryAnnotation     = "migration.network.vmware.com/retry-evaluate"
 )
 
 // +kubebuilder:rbac:groups=migration.network.vmware.com,resources=controlplanenetworktransitions,verbs=patch
@@ -37,6 +38,11 @@ type evaluateResources struct {
 	Workflows  []string `json:"workflows,omitempty"`
 	VIPPool    string   `json:"vipPool,omitempty"`
 	NextVIP    int      `json:"nextVIP,omitempty"`
+	RetryToken string   `json:"retryToken,omitempty"`
+}
+
+func newEvaluateResources(resource *api.ControlPlaneNetworkTransition) *evaluateResources {
+	return &evaluateResources{Generation: resource.Generation, RetryToken: resource.Annotations[evaluateRetryAnnotation]}
 }
 
 func readEvaluateResources(resource *api.ControlPlaneNetworkTransition) (evaluateResources, error) {
@@ -86,7 +92,9 @@ func (handler RuntimeEvaluateHandler) ReconcileResources(ctx context.Context, re
 		return false, err
 	}
 	superseded := !evaluating || state.Generation != resource.Generation
-	completed, retryDVPGs := recordedEvaluateOutcome(resource)
+	completed, failedDVPGs := recordedEvaluateOutcome(resource)
+	retryToken := resource.Annotations[evaluateRetryAnnotation]
+	retryDVPGs := failedDVPGs && retryToken != "" && retryToken != state.RetryToken
 	if !superseded && !completed && !retryDVPGs {
 		return false, nil
 	}
@@ -113,19 +121,17 @@ func (handler RuntimeEvaluateHandler) ReconcileResources(ctx context.Context, re
 	case !evaluating || completed:
 		return false, patchEvaluateResources(ctx, handler.KubernetesClient, resource, nil)
 	case superseded:
-		return false, patchEvaluateResources(ctx, handler.KubernetesClient, resource, &evaluateResources{Generation: resource.Generation})
+		return false, patchEvaluateResources(ctx, handler.KubernetesClient, resource, newEvaluateResources(resource))
 	default:
-		if len(state.Workflows) == 0 {
-			return false, nil
-		}
 		state.Workflows = nil
+		state.RetryToken = retryToken
 		return false, patchEvaluateResources(ctx, handler.KubernetesClient, resource, &state)
 	}
 }
 
-// Clean up completed workflows only after the controller has persisted the
-// outcome. A partial deletion can then retry without restarting validation.
-func recordedEvaluateOutcome(resource *api.ControlPlaneNetworkTransition) (completed, retryDVPGs bool) {
+// Use the persisted outcome to keep failed validation available for review
+// until the request is superseded or the administrator asks to retry it.
+func recordedEvaluateOutcome(resource *api.ControlPlaneNetworkTransition) (completed, failedDVPGs bool) {
 	status := resource.Status
 	if status == nil || status.LastAction != api.ActionEvaluate || status.ActionGeneration != resource.Generation ||
 		status.ObservedGeneration != resource.Generation {

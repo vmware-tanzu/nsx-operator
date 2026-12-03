@@ -379,12 +379,18 @@ the infrastructure prerequisite checks.
 
 The controller records validation workflow IDs before creating them and retains
 the workflows while Evaluate waits for DHCP inputs. It removes recorded
-workflows after persisting a successful Evaluate, before retrying a failed DVPG
-validation, or when the Evaluate request changes or is deleted. Cleanup after
-success or a superseded request also removes unaccepted source allocations. An allocation already
-accepted in status is retained because it can back the migrated load balancer.
-When the FLB VIP ranges constrain allocation, the handler records its probe
-position across retries and deletes each rejected allocation before continuing.
+workflows after persisting a successful Evaluate or when the Evaluate request
+changes or is deleted. Failed DVPG validation waits for a new generation or a
+change to the `migration.network.vmware.com/retry-evaluate` annotation with a
+new nonempty value. An explicit retry removes the failed validation workflows
+before starting new ones.
+
+Cleanup after success or a superseded request removes unaccepted source
+allocations. Cleanup preserves the accepted allocation because it can back the
+migrated load balancer. The handler releases failed allocation requests before
+retrying. When the FLB VIP ranges constrain allocation, it records its probe
+position and releases each rejected allocation before continuing. After a full
+scan finds no free address, the next retry starts a new scan.
 
 ## Design contract
 

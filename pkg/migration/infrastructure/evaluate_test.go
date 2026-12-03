@@ -246,8 +246,14 @@ func TestEvaluateHandlerRejectsIncompatibleDVPGBeforeSNAT(t *testing.T) {
 		SNAT:          snat,
 	}
 
-	_, err := handler.Reconcile(context.Background(), evaluationRequest(resource))
-	require.ErrorContains(t, err, "incompatible")
+	engine := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{
+		{Stage: transition.Infrastructure, Action: api.ActionEvaluate}: handler,
+	}}
+	result, err := engine.Reconcile(t.Context(), evaluationRequest(resource))
+	require.NoError(t, err)
+	require.Zero(t, result, "an incompatible DVPG must not schedule another attempt")
+	require.Equal(t, api.ActionStateFailed, resource.Status.ActionState)
+	require.Equal(t, api.PhaseEvaluationFailed, resource.Status.Phase)
 	require.Equal(t, 0, snat.calls)
 	require.Equal(t, metav1.ConditionFalse, meta.FindStatusCondition(resource.Status.Conditions, ConditionDVPGConversionValidated).Status)
 }

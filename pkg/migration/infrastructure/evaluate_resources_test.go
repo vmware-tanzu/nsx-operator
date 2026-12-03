@@ -110,6 +110,12 @@ func TestEvaluateResourcesCleanUp(t *testing.T) {
 			inProgress, err := handler.ReconcileResources(ctx, resource)
 			require.NoError(t, err)
 			if test.validationFailed {
+				require.False(t, inProgress)
+				require.Zero(t, deleted.Load(), "retain a failed workflow until the administrator requests a retry")
+				resource.Annotations[evaluateRetryAnnotation] = "retry-1"
+				require.NoError(t, kubeClient.Update(ctx, resource))
+				inProgress, err = handler.ReconcileResources(ctx, resource)
+				require.NoError(t, err)
 				require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(pending), pending))
 			} else {
 				require.True(t, inProgress)
@@ -130,7 +136,14 @@ func TestEvaluateResourcesCleanUp(t *testing.T) {
 			state, err := readEvaluateResources(resource)
 			require.NoError(t, err)
 			if test.validationFailed {
-				require.Equal(t, evaluateResources{Generation: generation, VIPPool: "old", NextVIP: 1}, state)
+				require.Equal(t, evaluateResources{Generation: generation, VIPPool: "old", NextVIP: 1, RetryToken: "retry-1"}, state)
+				// The same token must never delete a replacement workflow while
+				// the previous failed status is still stored in Kubernetes.
+				require.NoError(t, handler.trackWorkflows(ctx, resource, []string{workflowID}))
+				inProgress, err := handler.ReconcileResources(ctx, resource)
+				require.NoError(t, err)
+				require.False(t, inProgress)
+				require.EqualValues(t, 1, deleted.Load())
 			} else {
 				require.Equal(t, evaluateResources{Generation: generation + 1}, state)
 			}

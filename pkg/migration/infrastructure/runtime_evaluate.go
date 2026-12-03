@@ -95,7 +95,7 @@ func (handler RuntimeEvaluateHandler) Reconcile(ctx context.Context, request tra
 		if pending {
 			return transition.Result{Outcome: transition.OutcomeInProgress, RequeueAfter: 5 * time.Second}, nil
 		}
-		if err := patchEvaluateResources(ctx, handler.KubernetesClient, resource, &evaluateResources{Generation: request.Generation}); err != nil {
+		if err := patchEvaluateResources(ctx, handler.KubernetesClient, resource, newEvaluateResources(resource)); err != nil {
 			return transition.Result{}, logEvaluationFailure(ctx, "initialize Evaluate resource tracking", err)
 		}
 	}

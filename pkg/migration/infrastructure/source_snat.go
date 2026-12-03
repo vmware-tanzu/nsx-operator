@@ -28,7 +28,10 @@ const (
 	sourceSNATNetworkLabel = "migration.network.vmware.com/source-network-uid"
 )
 
-var errVIPUnavailable = newEvaluationDiagnostic("Net Operator could not reserve the requested IPv4 address", nil)
+var (
+	errVIPUnavailable         = newEvaluationDiagnostic("Net Operator could not reserve the requested IPv4 address", nil)
+	errSourceAllocationFailed = newEvaluationDiagnostic("Net Operator reported a failed IPAddressAllocation", nil)
+)
 
 // +kubebuilder:rbac:groups=netoperator.vmware.com,resources=ipaddressallocations,verbs=get;list;create;delete
 
@@ -50,22 +53,11 @@ func (service NetOperatorSNAT) Ensure(ctx context.Context, transition *api.Contr
 	if service.Client == nil || service.Reader == nil || transition == nil || transition.UID == "" {
 		return api.IPAllocationStatus{}, false, fmt.Errorf("source SNAT allocation services and transition identity are required")
 	}
+	if decision.Selection == inspection.ReuseAcceptedLBSNATIP {
+		return service.reuseAcceptedAllocation(ctx, transition, decision)
+	}
 	if transition.Status != nil && len(transition.Status.LBSNATIPAllocations) > 0 {
-		accepted := transition.Status.LBSNATIPAllocations[0]
-		if accepted.AllocationRef == nil {
-			return accepted, true, nil
-		}
-		allocation, err := service.readAllocation(ctx, transition, client.ObjectKey{Namespace: accepted.AllocationRef.Namespace, Name: accepted.AllocationRef.Name})
-		if err != nil {
-			return api.IPAllocationStatus{}, false, err
-		}
-		if allocation.Status.IPAddress != accepted.IPAddress {
-			return api.IPAllocationStatus{}, false, newEvaluationDiagnostic("accepted LB SNAT source allocation changed address", nil)
-		}
-		if !sourceAllocationReady(allocation) {
-			return api.IPAllocationStatus{}, false, newEvaluationDiagnostic("accepted LB SNAT source allocation is no longer Ready", nil)
-		}
-		return accepted, true, nil
+		return api.IPAllocationStatus{}, false, fmt.Errorf("LB SNAT decision conflicts with the accepted source reservation")
 	}
 	configured := decision.Selection == inspection.UseConfiguredLBSNATIP
 	if configured {
@@ -115,6 +107,37 @@ func (service NetOperatorSNAT) Ensure(ctx context.Context, transition *api.Contr
 	return service.ensureVIPAllocation(ctx, transition, &network, decision.VIPRanges)
 }
 
+func (service NetOperatorSNAT) reuseAcceptedAllocation(ctx context.Context, transition *api.ControlPlaneNetworkTransition, decision inspection.LBSNATDecision) (api.IPAllocationStatus, bool, error) {
+	if transition.Status == nil || len(transition.Status.LBSNATIPAllocations) != 1 {
+		return api.IPAllocationStatus{}, false, fmt.Errorf("exactly one accepted LB SNAT source reservation is required for reuse")
+	}
+	accepted := transition.Status.LBSNATIPAllocations[0]
+	if decision.IPAddress != accepted.IPAddress || !reflect.DeepEqual(decision.AllocationRef, accepted.AllocationRef) {
+		return api.IPAllocationStatus{}, false, fmt.Errorf("LB SNAT decision conflicts with the accepted source reservation")
+	}
+	if ip, err := netip.ParseAddr(accepted.IPAddress); err != nil || !ip.Is4() {
+		return api.IPAllocationStatus{}, false, fmt.Errorf("accepted LB SNAT address must be IPv4")
+	}
+	if accepted.AllocationRef == nil {
+		config := transition.Spec.NetworkConfiguration
+		if config == nil || len(config.LBSNATIPs) != 1 || config.LBSNATIPs[0] != accepted.IPAddress {
+			return api.IPAllocationStatus{}, false, fmt.Errorf("configured LB SNAT address does not match the accepted address")
+		}
+		return accepted, true, nil
+	}
+	allocation, err := service.readAllocation(ctx, transition, client.ObjectKey{Namespace: accepted.AllocationRef.Namespace, Name: accepted.AllocationRef.Name})
+	if err != nil {
+		return api.IPAllocationStatus{}, false, err
+	}
+	if allocation.Status.IPAddress != accepted.IPAddress {
+		return api.IPAllocationStatus{}, false, newEvaluationDiagnostic("accepted LB SNAT source allocation changed address", nil)
+	}
+	if !sourceAllocationReady(allocation) {
+		return api.IPAllocationStatus{}, false, newEvaluationDiagnostic("accepted LB SNAT source allocation is no longer Ready", nil)
+	}
+	return accepted, true, nil
+}
+
 func (service NetOperatorSNAT) ensureVIPAllocation(ctx context.Context, transition *api.ControlPlaneNetworkTransition, network *netop.Network, ranges []inspection.VIPRange) (api.IPAllocationStatus, bool, error) {
 	// Net Operator can allocate from the whole Network pool. RequestedIP is
 	// required here because the FLB VIP ranges can be a subset of that pool.
@@ -146,7 +169,7 @@ func (service NetOperatorSNAT) ensureVIPAllocation(ctx context.Context, transiti
 				return api.IPAllocationStatus{}, false, fmt.Errorf("previous VIP probe does not belong to this source Network")
 			}
 			status, ready, err := sourceAllocationResult(previous, previousIP)
-			if previous.DeletionTimestamp.IsZero() && !errors.Is(err, errVIPUnavailable) {
+			if previous.DeletionTimestamp.IsZero() && !allocationFailed(err) {
 				return status, ready, err
 			}
 			return api.IPAllocationStatus{}, false, deleteSourceAllocation(ctx, service.Client, previous)
@@ -156,6 +179,13 @@ func (service NetOperatorSNAT) ensureVIPAllocation(ctx context.Context, transiti
 		}
 	}
 	if state.NextVIP == len(candidates) {
+		// Return a failure so the normal error backoff applies before scanning again.
+		if state.NextVIP != 0 {
+			state.NextVIP = 0
+			if err := patchEvaluateResources(ctx, service.Client, transition, &state); err != nil {
+				return api.IPAllocationStatus{}, false, err
+			}
+		}
 		return api.IPAllocationStatus{}, false, newEvaluationDiagnostic("no free IPv4 address remains in the FLB VIP ranges", nil)
 	}
 	requestedIP := candidates[state.NextVIP]
@@ -165,7 +195,7 @@ func (service NetOperatorSNAT) ensureVIPAllocation(ctx context.Context, transiti
 	}
 	status, ready, err := sourceAllocationResult(allocation, requestedIP)
 	if !errors.Is(err, errVIPUnavailable) {
-		return status, ready, err
+		return status, ready, service.releaseFailedAllocation(ctx, allocation, err)
 	}
 	state.Generation = transition.Generation
 	state.NextVIP++
@@ -214,7 +244,21 @@ func (service NetOperatorSNAT) ensureAllocation(ctx context.Context, transition 
 	if err != nil || allocation == nil {
 		return api.IPAllocationStatus{}, false, err
 	}
-	return sourceAllocationResult(allocation, requestedIP)
+	status, ready, err := sourceAllocationResult(allocation, requestedIP)
+	return status, ready, service.releaseFailedAllocation(ctx, allocation, err)
+}
+
+func (service NetOperatorSNAT) releaseFailedAllocation(ctx context.Context, allocation *netop.IPAddressAllocation, err error) error {
+	if allocationFailed(err) {
+		if deleteErr := deleteSourceAllocation(ctx, service.Client, allocation); deleteErr != nil {
+			return newEvaluationDiagnostic("could not release the failed Net Operator IPAddressAllocation", deleteErr)
+		}
+	}
+	return err
+}
+
+func allocationFailed(err error) bool {
+	return errors.Is(err, errVIPUnavailable) || errors.Is(err, errSourceAllocationFailed)
 }
 
 func (service NetOperatorSNAT) getOrCreateAllocation(ctx context.Context, transition *api.ControlPlaneNetworkTransition, network *netop.Network, requestedIP string) (*netop.IPAddressAllocation, error) {
@@ -237,11 +281,14 @@ func (service NetOperatorSNAT) getOrCreateAllocation(ctx context.Context, transi
 	case err != nil:
 		return nil, newEvaluationDiagnostic("could not read the Net Operator IPAddressAllocation", err)
 	}
-	if !isSourceAllocation(allocation, transition) || allocation.Labels[sourceSNATNetworkLabel] != string(network.UID) || !allocation.DeletionTimestamp.IsZero() {
+	if !isSourceAllocation(allocation, transition) || allocation.Labels[sourceSNATNetworkLabel] != string(network.UID) {
 		return nil, fmt.Errorf("source allocation is not owned by this transition on the selected live Network")
 	}
 	if !reflect.DeepEqual(allocation.Spec, desired) {
 		return nil, fmt.Errorf("source allocation request conflicts with the existing allocation")
+	}
+	if !allocation.DeletionTimestamp.IsZero() {
+		return nil, nil
 	}
 	return allocation, nil
 }
@@ -252,7 +299,7 @@ func sourceAllocationResult(allocation *netop.IPAddressAllocation, requestedIP s
 			if condition.Reason == netop.IPAddressAllocationConditionFailureReasonCannotAllocIP && requestedIP != "" {
 				return api.IPAllocationStatus{}, false, errVIPUnavailable
 			}
-			return api.IPAllocationStatus{}, false, newEvaluationDiagnostic("Net Operator reported a failed IPAddressAllocation", nil)
+			return api.IPAllocationStatus{}, false, errSourceAllocationFailed
 		}
 	}
 	if !sourceAllocationReady(allocation) {

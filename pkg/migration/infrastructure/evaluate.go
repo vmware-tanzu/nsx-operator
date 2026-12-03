@@ -134,6 +134,9 @@ func (handler EvaluateHandler) Reconcile(ctx context.Context, request transition
 	if validation.InProgress {
 		return transition.Result{Outcome: transition.OutcomeInProgress, RequeueAfter: 5 * time.Second}, nil
 	}
+	if len(validation.Problems) > 0 {
+		return transition.Result{}, transition.TerminalFailure(fmt.Errorf("source network configuration is incompatible; inspect DVPGConversionValidated"))
+	}
 	if len(findings.Problems) > 0 {
 		return transition.Result{}, fmt.Errorf("source network configuration is incompatible; inspect NetworkInputsValidated")
 	}

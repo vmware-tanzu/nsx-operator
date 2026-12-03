@@ -74,7 +74,14 @@ func TestNetOperatorSNATReusesReadySourceAllocation(t *testing.T) {
 	require.Equal(t, "192.0.2.10", allocation.IPAddress)
 	require.Equal(t, stored.Name, allocation.AllocationRef.Name)
 	resource.Status.LBSNATIPAllocations = []api.IPAllocationStatus{allocation}
-	allocation, ready, err = service.Ensure(ctx, resource, inspection.LBSNATDecision{Selection: inspection.ReuseAcceptedLBSNATIP})
+	reuse := inspection.LBSNATDecision{
+		Selection: inspection.ReuseAcceptedLBSNATIP, IPAddress: allocation.IPAddress, AllocationRef: allocation.AllocationRef,
+	}
+	conflicting := inspection.LBSNATDecision{Selection: inspection.UseConfiguredLBSNATIP, IPAddress: "192.0.2.11"}
+	_, ready, err = service.Ensure(ctx, resource, conflicting)
+	require.ErrorContains(t, err, "conflicts with the accepted source reservation")
+	require.False(t, ready)
+	allocation, ready, err = service.Ensure(ctx, resource, reuse)
 	require.NoError(t, err)
 	require.True(t, ready)
 	require.Equal(t, "192.0.2.10", allocation.IPAddress)
@@ -83,20 +90,20 @@ func TestNetOperatorSNATReusesReadySourceAllocation(t *testing.T) {
 
 	stored.Status.IPAddress = "192.0.2.11"
 	require.NoError(t, kubeClient.Status().Update(ctx, stored))
-	_, ready, err = service.Ensure(ctx, resource, inspection.LBSNATDecision{Selection: inspection.ReuseAcceptedLBSNATIP})
+	_, ready, err = service.Ensure(ctx, resource, reuse)
 	require.ErrorContains(t, err, "accepted LB SNAT source allocation changed address")
 	require.False(t, ready)
 
 	stored.Status.IPAddress = "192.0.2.10"
 	stored.Status.Conditions = nil
 	require.NoError(t, kubeClient.Status().Update(ctx, stored))
-	_, ready, err = service.Ensure(ctx, resource, inspection.LBSNATDecision{Selection: inspection.ReuseAcceptedLBSNATIP})
+	_, ready, err = service.Ensure(ctx, resource, reuse)
 	require.ErrorContains(t, err, "accepted LB SNAT source allocation is no longer Ready")
 	require.False(t, ready)
 
 	stored.Labels[sourceSNATOwnerLabel] = "different-transition"
 	require.NoError(t, kubeClient.Update(ctx, stored))
-	_, ready, err = service.Ensure(ctx, resource, inspection.LBSNATDecision{Selection: inspection.ReuseAcceptedLBSNATIP})
+	_, ready, err = service.Ensure(ctx, resource, reuse)
 	require.ErrorContains(t, err, "source allocation is not owned by this transition")
 	require.False(t, ready)
 }
@@ -191,12 +198,99 @@ func TestNetOperatorSNATTriesNextVIPWhenFirstIsUnavailable(t *testing.T) {
 	_, ready, err = service.Ensure(ctx, resource, decision)
 	require.NoError(t, err)
 	require.False(t, ready)
-	for range 2 {
-		_, ready, err = service.Ensure(ctx, resource, decision)
-		require.ErrorContains(t, err, "no free IPv4 address remains")
-		require.False(t, ready)
-	}
+	_, ready, err = service.Ensure(ctx, resource, decision)
+	require.ErrorContains(t, err, "no free IPv4 address remains")
+	require.False(t, ready)
 	require.NoError(t, kubeClient.List(ctx, &allocations))
 	require.Empty(t, allocations.Items)
-	require.Equal(t, []string{"192.0.2.100", "192.0.2.101"}, created)
+
+	// A VIP that becomes free is usable after a complete scan, at the same generation.
+	require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(resource), resource))
+	_, ready, err = service.Ensure(ctx, resource, decision)
+	require.NoError(t, err)
+	require.False(t, ready)
+	require.Equal(t, []string{"192.0.2.100", "192.0.2.101", "192.0.2.100"}, created)
+	require.NoError(t, kubeClient.List(ctx, &allocations))
+	require.Len(t, allocations.Items, 1)
+	retried := &allocations.Items[0]
+	retried.Status.IPAddress = "192.0.2.100"
+	retried.Status.Conditions = []netop.IPAddressAllocationCondition{{Type: netop.IPAddressAllocationReady, Status: corev1.ConditionTrue}}
+	require.NoError(t, kubeClient.Status().Update(ctx, retried))
+	accepted, ready, err := service.Ensure(ctx, resource, decision)
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.Equal(t, "192.0.2.100", accepted.IPAddress)
+}
+
+func TestNetOperatorSNATReusesConfiguredCheckpointOnlyWhenItMatches(t *testing.T) {
+	resource := evaluationTransition()
+	resource.Spec.NetworkConfiguration = &api.ControlPlaneNetworkConfiguration{LBSNATIPs: []string{"192.0.2.10"}}
+	resource.Status.LBSNATIPAllocations = []api.IPAllocationStatus{{IPAddress: "192.0.2.10"}}
+	kubeClient := fake.NewClientBuilder().Build()
+	service := NetOperatorSNAT{Client: kubeClient, Reader: kubeClient}
+	decision := inspection.LBSNATDecision{Selection: inspection.ReuseAcceptedLBSNATIP, IPAddress: "192.0.2.10"}
+
+	accepted, ready, err := service.Ensure(t.Context(), resource, decision)
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.Equal(t, "192.0.2.10", accepted.IPAddress)
+
+	resource.Spec.NetworkConfiguration.LBSNATIPs[0] = "192.0.2.11"
+	_, ready, err = service.Ensure(t.Context(), resource, decision)
+	require.ErrorContains(t, err, "configured LB SNAT address does not match the accepted address")
+	require.False(t, ready)
+}
+
+func TestNetOperatorSNATRetriesFailedBackendAllocations(t *testing.T) {
+	for _, decision := range []inspection.LBSNATDecision{
+		{Selection: inspection.AllocateFromBackendNetwork, AllocationSource: "backend"},
+		{Selection: inspection.UseConfiguredLBSNATIP, AllocationSource: "backend", IPAddress: "192.0.2.10"},
+	} {
+		t.Run(string(decision.Selection), func(t *testing.T) {
+			ctx := t.Context()
+			resource := evaluationTransition()
+			scheme := runtime.NewScheme()
+			require.NoError(t, api.AddToScheme(scheme))
+			require.NoError(t, netop.AddToScheme(scheme))
+			network := &netop.Network{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "vmware-system-netop", Name: "backend", UID: "backend-uid"},
+				Spec:       netop.NetworkSpec{Type: netop.NetworkTypeVDS},
+			}
+			kubeClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&netop.IPAddressAllocation{}).WithObjects(resource, network).Build()
+			service := NetOperatorSNAT{Client: kubeClient, Reader: kubeClient, Networks: fixedSourceNetwork{key: client.ObjectKeyFromObject(network)}}
+			_, ready, err := service.Ensure(ctx, resource, decision)
+			require.NoError(t, err)
+			require.False(t, ready)
+
+			var allocations netop.IPAddressAllocationList
+			require.NoError(t, kubeClient.List(ctx, &allocations))
+			require.Len(t, allocations.Items, 1)
+			failed := &allocations.Items[0]
+			failed.Status.Conditions = []netop.IPAddressAllocationCondition{{
+				Type: netop.IPAddressAllocationFail, Status: corev1.ConditionTrue, Reason: netop.IPAddressAllocationConditionFailureReasonCannotAllocIP,
+			}}
+			require.NoError(t, kubeClient.Status().Update(ctx, failed))
+			_, ready, err = service.Ensure(ctx, resource, decision)
+			require.Error(t, err)
+			require.False(t, ready)
+			require.NoError(t, kubeClient.List(ctx, &allocations))
+			require.Empty(t, allocations.Items)
+
+			_, ready, err = service.Ensure(ctx, resource, decision)
+			require.NoError(t, err)
+			require.False(t, ready)
+			require.NoError(t, kubeClient.List(ctx, &allocations))
+			require.Len(t, allocations.Items, 1)
+			retried := &allocations.Items[0]
+			require.Equal(t, failed.Name, retried.Name)
+			retried.Status.IPAddress = "192.0.2.10"
+			retried.Status.Conditions = []netop.IPAddressAllocationCondition{{Type: netop.IPAddressAllocationReady, Status: corev1.ConditionTrue}}
+			require.NoError(t, kubeClient.Status().Update(ctx, retried))
+			accepted, ready, err := service.Ensure(ctx, resource, decision)
+			require.NoError(t, err)
+			require.True(t, ready)
+			require.Equal(t, "192.0.2.10", accepted.IPAddress)
+		})
+	}
 }
