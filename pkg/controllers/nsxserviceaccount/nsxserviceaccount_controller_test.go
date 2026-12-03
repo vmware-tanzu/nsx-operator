@@ -154,7 +154,7 @@ func TestNSXServiceAccountReconciler_Reconcile(t *testing.T) {
 				return patches
 			},
 			args:    requestArgs,
-			want:    ResultRequeue,
+			want:    ResultNormal,
 			wantErr: true,
 			expectedCR: &nsxvmwarecomv1alpha1.NSXServiceAccount{
 				ObjectMeta: metav1.ObjectMeta{
@@ -196,7 +196,7 @@ func TestNSXServiceAccountReconciler_Reconcile(t *testing.T) {
 				return patches
 			},
 			args:    requestArgs,
-			want:    ResultRequeue,
+			want:    ResultNormal,
 			wantErr: true,
 			expectedCR: &nsxvmwarecomv1alpha1.NSXServiceAccount{
 				ObjectMeta: metav1.ObjectMeta{
@@ -332,7 +332,7 @@ func TestNSXServiceAccountReconciler_Reconcile(t *testing.T) {
 				return patches
 			},
 			args:    requestArgs,
-			want:    ResultRequeue,
+			want:    ResultNormal,
 			wantErr: true,
 			expectedCR: &nsxvmwarecomv1alpha1.NSXServiceAccount{
 				ObjectMeta: metav1.ObjectMeta{
@@ -450,7 +450,7 @@ func TestNSXServiceAccountReconciler_Reconcile(t *testing.T) {
 				return patches
 			},
 			args:    requestArgs,
-			want:    ResultRequeue,
+			want:    ResultNormal,
 			wantErr: true,
 			expectedCR: &nsxvmwarecomv1alpha1.NSXServiceAccount{
 				ObjectMeta: metav1.ObjectMeta{
@@ -492,7 +492,7 @@ func TestNSXServiceAccountReconciler_Reconcile(t *testing.T) {
 				return patches
 			},
 			args:    requestArgs,
-			want:    ResultRequeue,
+			want:    ResultNormal,
 			wantErr: true,
 			expectedCR: &nsxvmwarecomv1alpha1.NSXServiceAccount{
 				ObjectMeta: metav1.ObjectMeta{

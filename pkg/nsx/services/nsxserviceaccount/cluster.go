@@ -24,8 +24,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/legacy/v1alpha1"
@@ -59,8 +61,9 @@ var (
 	readerPath      = "/"
 	readerRole      = "cluster_info_reader"
 
-	antreaClusterResourceType = "AntreaClusterControlPlane"
-	revision1                 = int64(1)
+	antreaClusterResourceType  = "AntreaClusterControlPlane"
+	revision1                  = int64(1)
+	principalAlreadyExistsCode = int64(2039)
 
 	proxyLabels = map[string]string{"mgmt-proxy.antrea-nsx.vmware.com": ""}
 )
@@ -367,15 +370,24 @@ func (s *NSXServiceAccountService) RestoreRealizedNSXServiceAccount(ctx context.
 	cert := secret.Data[SecretCertName]
 
 	if hasPI && hasCCP && piObj != nil && ccpObj != nil {
-		if string(cert) == "" {
+		ccp := ccpObj.(*model.ClusterControlPlane)
+		if !principalOwnedByAccount(pi, obj.UID) || !ccpOwnedByAccount(ccp, obj.UID) {
+			return fmt.Errorf("principal identity %q or cluster control plane %q for cluster %q is not owned by NSXServiceAccount %s/%s (UID %s)",
+				ptr.Deref(pi.Id, ""), ptr.Deref(ccp.Id, ""), normalizedClusterName, obj.Namespace, obj.Name, obj.UID)
+		}
+		if len(cert) == 0 {
+			log.Error(fmt.Errorf("missing %s in Secret %s/%s", SecretCertName, secretNamespace, secretName),
+				"Skipping principal identity certificate verification for realized NSXServiceAccount",
+				"nsxserviceaccount", client.ObjectKeyFromObject(obj), "uid", obj.UID, "cluster", normalizedClusterName)
 			return nil
 		}
 		same, err := s.piHasCertificate(pi, string(cert))
 		if err != nil {
-			return err
+			return fmt.Errorf("failed to read certificate %q for principal identity %q in cluster %q: %w",
+				ptr.Deref(pi.CertificateId, ""), ptr.Deref(pi.Id, ""), normalizedClusterName, err)
 		}
 		if !same {
-			return s.updatePICert(pi, normalizedClusterName, string(cert))
+			return s.updatePICert(pi, normalizedClusterName, string(cert), obj.UID)
 		}
 		return nil
 	}
@@ -383,9 +395,13 @@ func (s *NSXServiceAccountService) RestoreRealizedNSXServiceAccount(ctx context.
 	// store. Resume that partial restore, but reject conflicting ownership and
 	// other inconsistent store states.
 	partialRestore := hasPI && pi != nil && !hasCCP && ccpObj == nil &&
-		nsxutil.FindTag(common.ConvertMPTagsToTags(pi.Tags), common.TagScopeNSXServiceAccountCRUID) == string(obj.UID)
+		principalOwnedByAccount(pi, obj.UID)
 	if !partialRestore && (hasPI || hasCCP || piObj != nil || ccpObj != nil) {
 		return fmt.Errorf("PI/CCP doesn't match")
+	}
+	if len(cert) == 0 {
+		return fmt.Errorf("cannot restore cluster %q for NSXServiceAccount %s: missing %s in Secret %s/%s",
+			normalizedClusterName, client.ObjectKeyFromObject(obj), SecretCertName, secretNamespace, secretName)
 	}
 
 	if requeueAfter, skip := CCPConnectionCapacityFullBackoffRequeue(time.Now()); skip {
@@ -418,10 +434,17 @@ func (s *NSXServiceAccountService) RestoreRealizedNSXServiceAccount(ctx context.
 }
 
 func (s *NSXServiceAccountService) createPIAndCCP(normalizedClusterName string, vpcPath string, cert string, existingClusterId *string, obj *v1alpha1.NSXServiceAccount) (string, error) {
+	account := client.ObjectKeyFromObject(obj)
 	hasCCP := len(s.ClusterControlPlaneStore.GetByIndex(common.TagScopeNSXServiceAccountCRUID, string(obj.UID))) > 0
 	ccpObj := s.ClusterControlPlaneStore.GetByKey(normalizedClusterName)
 	if !hasCCP != (ccpObj == nil) {
 		return "", fmt.Errorf("old CCP exists")
+	}
+	if ccpObj != nil {
+		ccp := ccpObj.(*model.ClusterControlPlane)
+		if !ccpOwnedByAccount(ccp, obj.UID) {
+			return "", fmt.Errorf("cluster control plane %q is not owned by NSXServiceAccount %s (UID %s)", normalizedClusterName, account, obj.UID)
+		}
 	}
 	// Only new CCPs consume capacity. Allow credential updates for existing
 	// accounts even when another account has exhausted the connection limit.
@@ -431,10 +454,10 @@ func (s *NSXServiceAccountService) createPIAndCCP(normalizedClusterName string, 
 		}
 	}
 	// create PI
-	log.Debug("createPIAndCCP")
 	hasPI := len(s.PrincipalIdentityStore.GetByIndex(common.TagScopeNSXServiceAccountCRUID, string(obj.UID))) > 0
 	if piObj := s.PrincipalIdentityStore.GetByKey(normalizedClusterName); !hasPI && piObj == nil {
-		log.Debug("create PI")
+		log.Info("Creating principal identity for NSXServiceAccount", "nsxserviceaccount", account,
+			"uid", obj.UID, "cluster", normalizedClusterName, "hasCCPForUID", hasCCP, "hasCCPForCluster", ccpObj != nil)
 		pi, err := s.NSXClient.WithCertificateClient.Create(mpmodel.PrincipalIdentityWithCertificate{
 			IsProtected: &isProtectedTrue,
 			Name:        &normalizedClusterName,
@@ -456,14 +479,37 @@ func (s *NSXServiceAccountService) createPIAndCCP(normalizedClusterName string, 
 		})
 		err = nsxutil.TransNSXApiError(err)
 		if err != nil {
+			if !nsxutil.HasAnyErrorCode(err, principalAlreadyExistsCode) {
+				return "", err
+			}
+			// NSX may have committed the PI before a failed response reached us.
+			// Only adopt an exact identity owned by this NSXServiceAccount.
+			existing, findErr := s.findOwnedPrincipalIdentity(normalizedClusterName, obj)
+			if findErr != nil {
+				return "", fmt.Errorf("failed to create principal identity %q for NSXServiceAccount %s (UID %s) due to an existing identity, then failed to recover it: %w",
+					normalizedClusterName, account, obj.UID, findErr)
+			}
+			log.Info("Recovering existing principal identity after duplicate create", "nsxserviceaccount", account,
+				"uid", obj.UID, "cluster", normalizedClusterName, "principalIdentityID", *existing.Id)
+			if err := s.PrincipalIdentityStore.Add(existing); err != nil {
+				return "", err
+			}
+			if findErr = s.updatePICert(existing, normalizedClusterName, cert, obj.UID); findErr != nil {
+				return "", findErr
+			}
+		} else if err := s.PrincipalIdentityStore.Add(&pi); err != nil {
 			return "", err
 		}
-		s.PrincipalIdentityStore.Add(&pi)
 	} else if !hasPI != (piObj == nil) {
-		log.Error(fmt.Errorf("conflicting old PI exists"), "Failed to create PI and CCPN", "!hasPI", !hasPI, "piObj == nil", piObj == nil)
+		log.Error(fmt.Errorf("conflicting old PI exists"), "Failed to create PI and CCP",
+			"nsxserviceaccount", account, "uid", obj.UID, "cluster", normalizedClusterName,
+			"hasPIForUID", hasPI, "hasPIForCluster", piObj != nil)
 		return "", fmt.Errorf("old PI exists")
 	} else if hasPI && (piObj != nil) {
 		pi := piObj.(*mpmodel.PrincipalIdentity)
+		if !principalOwnedByAccount(pi, obj.UID) {
+			return "", fmt.Errorf("principal identity %q is not owned by NSXServiceAccount %s (UID %s)", normalizedClusterName, account, obj.UID)
+		}
 		// The cert is reused from the Secret across reconciles, so the PI may already
 		// hold it (e.g. a duplicate reconcile right after a successful one). NSX rejects
 		// importing the same certificate again with MP2038, so only update on a change.
@@ -474,8 +520,9 @@ func (s *NSXServiceAccountService) createPIAndCCP(normalizedClusterName string, 
 		if same {
 			log.Info("PI already has the certificate, skip updating it", "PrincipalIdentity", normalizedClusterName)
 		} else {
-			log.Info("Update PI with new cert", "PrincipalIdentity", normalizedClusterName)
-			if err := s.updatePICert(pi, normalizedClusterName, cert); err != nil {
+			log.Info("Updating existing principal identity certificate", "nsxserviceaccount", account,
+				"uid", obj.UID, "cluster", normalizedClusterName, "principalIdentityID", ptr.Deref(pi.Id, ""))
+			if err := s.updatePICert(pi, normalizedClusterName, cert, obj.UID); err != nil {
 				return "", err
 			}
 		}
@@ -518,8 +565,136 @@ func (s *NSXServiceAccountService) createPIAndCCP(normalizedClusterName string, 
 	}
 	// Preserve the node ID in the cache when NSX omits it from the response.
 	updated.NodeId = nodeID
-	s.ClusterControlPlaneStore.Add(&updated)
+	if err := s.ClusterControlPlaneStore.Add(&updated); err != nil {
+		return "", err
+	}
 	return *nodeID, nil
+}
+
+func (s *NSXServiceAccountService) findOwnedPrincipalIdentity(name string, obj *v1alpha1.NSXServiceAccount) (*mpmodel.PrincipalIdentity, error) {
+	list, err := s.NSXClient.PrincipalIdentitiesClient.List()
+	if err != nil {
+		return nil, nsxutil.TransNSXApiError(err)
+	}
+	if list.Cursor != nil && *list.Cursor != "" {
+		// The PI list API has no cursor argument. Use the paginated MP search
+		// API when its response is incomplete, without changing the live store.
+		if obj.UID == "" {
+			return nil, fmt.Errorf("cannot recover principal identity without an NSXServiceAccount UID")
+		}
+		query := fmt.Sprintf("resource_type:%s AND tags.scope:nsx-op\\/nsx_service_account_uid AND tags.tag:%s", common.ResourceTypePrincipalIdentity, obj.UID)
+		var cursor *string
+		seen := make(map[string]bool)
+		pageSize := int64(1000)
+		for {
+			page, err := s.searchMPPage(query, cursor, &pageSize)
+			if err != nil {
+				return nil, fmt.Errorf("search principal identities: %w", err)
+			}
+			for _, result := range page.Results {
+				value, errs := common.NewConverter().ConvertToGolang(result, mpmodel.PrincipalIdentityBindingType())
+				if len(errs) != 0 {
+					return nil, fmt.Errorf("decode principal identity: %w", errs[0])
+				}
+				pi, ok := value.(mpmodel.PrincipalIdentity)
+				if !ok {
+					return nil, fmt.Errorf("search returned an invalid principal identity")
+				}
+				list.Results = append(list.Results, pi)
+			}
+			if page.Cursor == nil || *page.Cursor == "" {
+				break
+			}
+			if seen[*page.Cursor] {
+				return nil, fmt.Errorf("search principal identities returned a repeated cursor")
+			}
+			seen[*page.Cursor] = true
+			cursor = page.Cursor
+		}
+	}
+	var match *mpmodel.PrincipalIdentity
+	readIDs := sets.New[string]()
+	for _, candidate := range list.Results {
+		if ptr.Deref(candidate.Name, "") != name || ptr.Deref(candidate.NodeId, "") != name {
+			continue
+		}
+		id := ptr.Deref(candidate.Id, "")
+		if id == "" {
+			return nil, fmt.Errorf("principal identity for cluster %q has no ID (certificate ID %q)", name, ptr.Deref(candidate.CertificateId, ""))
+		}
+		if readIDs.Has(id) {
+			continue
+		}
+		readIDs.Insert(id)
+		// Discovery can return stale records. Confirm the current identity and
+		// ownership before adopting it or using its certificate ID.
+		pi, err := s.NSXClient.PrincipalIdentitiesClient.Get(id)
+		if err != nil {
+			err = nsxutil.TransNSXApiError(err)
+			switch e := err.(type) {
+			case vapierrors.NotFound:
+				continue
+			case *nsxutil.NSXApiError:
+				if e.Type() == vapierrors.ErrorType_NOT_FOUND {
+					continue
+				}
+			}
+			return nil, fmt.Errorf("read principal identity %q for cluster %q: %w", id, name, err)
+		}
+		if ptr.Deref(pi.Id, "") != id {
+			return nil, fmt.Errorf("PI read returned ID %q, expected %q", ptr.Deref(pi.Id, ""), id)
+		}
+		if ptr.Deref(pi.Name, "") != name || ptr.Deref(pi.NodeId, "") != name {
+			continue
+		}
+		if !principalOwnedByAccount(&pi, obj.UID) {
+			return nil, fmt.Errorf("principal identity %q for cluster %q is not owned by NSXServiceAccount %s/%s (UID %s)", id, name, obj.Namespace, obj.Name, obj.UID)
+		}
+		if match != nil {
+			return nil, fmt.Errorf("multiple principal identities match %s", name)
+		}
+		match = &pi
+	}
+	if match == nil {
+		return nil, fmt.Errorf("principal identity %s was not found", name)
+	}
+	return match, nil
+}
+
+func principalOwnedByAccount(pi *mpmodel.PrincipalIdentity, uid types.UID) bool {
+	if uid == "" {
+		return false
+	}
+	owned := false
+	// Check every ownership tag so a matching tag cannot hide a conflicting UID.
+	for _, tag := range pi.Tags {
+		if tag.Scope == nil || *tag.Scope != common.TagScopeNSXServiceAccountCRUID {
+			continue
+		}
+		if tag.Tag == nil || *tag.Tag != string(uid) {
+			return false
+		}
+		owned = true
+	}
+	return owned
+}
+
+func ccpOwnedByAccount(ccp *model.ClusterControlPlane, uid types.UID) bool {
+	if uid == "" {
+		return false
+	}
+	owned := false
+	// As with principal identities, any conflicting ownership tag is invalid.
+	for _, tag := range ccp.Tags {
+		if tag.Scope == nil || *tag.Scope != common.TagScopeNSXServiceAccountCRUID {
+			continue
+		}
+		if tag.Tag == nil || *tag.Tag != string(uid) {
+			return false
+		}
+		owned = true
+	}
+	return owned
 }
 
 func (s *NSXServiceAccountService) getProxyType(obj *v1alpha1.NSXServiceAccount) v1alpha1.NSXServiceAccountProxyType {
@@ -804,7 +979,21 @@ func (s *NSXServiceAccountService) updateClusterControlPlane(name string, ccp mo
 	if updated.Certificate == nil {
 		updated.Certificate = ccp.Certificate
 	}
-	s.ClusterControlPlaneStore.Add(&updated)
+	if updated.Id != nil && *updated.Id != name {
+		return model.ClusterControlPlane{}, fmt.Errorf("cluster control plane update returned ID %q, expected %q", *updated.Id, name)
+	}
+	if updated.Id == nil {
+		updated.Id = &name
+	}
+	if updated.Tags == nil {
+		updated.Tags = ccp.Tags
+	}
+	if updated.NodeId == nil {
+		updated.NodeId = ccp.NodeId
+	}
+	if err := s.ClusterControlPlaneStore.Add(&updated); err != nil {
+		return model.ClusterControlPlane{}, err
+	}
 	return updated, nil
 }
 
@@ -816,16 +1005,20 @@ func (s *NSXServiceAccountService) updatePIAndCCPCert(normalizedClusterName, uid
 	if !hasPI || !hasCCP || piObj == nil || ccpObj == nil {
 		return fmt.Errorf("missing PI or CCP, cluster=%s", normalizedClusterName)
 	}
-
+	pi := piObj.(*mpmodel.PrincipalIdentity)
 	ccp := *ccpObj.(*model.ClusterControlPlane)
+	if !principalOwnedByAccount(pi, types.UID(uid)) || !ccpOwnedByAccount(&ccp, types.UID(uid)) {
+		return fmt.Errorf("principal identity %q (name %q) or cluster control plane %q (display name %q) for cluster %q is not owned by NSXServiceAccount UID %s",
+			ptr.Deref(pi.Id, ""), ptr.Deref(pi.Name, ""), ptr.Deref(ccp.Id, ""), ptr.Deref(ccp.DisplayName, ""), normalizedClusterName, uid)
+	}
+
 	ccp.Certificate = &cert
 	if _, err := s.updateClusterControlPlane(normalizedClusterName, ccp); err != nil {
 		return err
 	}
 
 	// update PI cert
-	pi := piObj.(*mpmodel.PrincipalIdentity)
-	return s.updatePICert(pi, normalizedClusterName, cert)
+	return s.updatePICert(pi, normalizedClusterName, cert, types.UID(uid))
 }
 
 // samePEMCertificate reports whether two PEM strings hold the same X.509 certificate.
@@ -876,7 +1069,26 @@ func (s *NSXServiceAccountService) piHasCertificate(pi *mpmodel.PrincipalIdentit
 
 // certSearchPageSize is the page size for the certificate thumbprint search. The
 // search normally returns one hit, the pagination is only a safeguard.
-var certSearchPageSize = int64(50)
+const certSearchPageSize = 50
+
+// searchMPPage retries the same cursor with a smaller page after an NSX
+// pagination overflow. At the minimum size, surface the error to reconcile.
+func (s *NSXServiceAccountService) searchMPPage(query string, cursor *string, pageSize *int64) (mpmodel.SearchResponse, error) {
+	for {
+		page, err := s.NSXClient.MPQueryClient.List(query, cursor, nil, pageSize, nil, nil)
+		if err == nil {
+			return page, nil
+		}
+		apiErr, errorType := nsxutil.DumpAPIError(err)
+		if apiErr != nil && apiErr.ErrorCode != nil && errorType != nil && *pageSize > 10 {
+			if _, overflow := common.TransError(err).(nsxutil.PageMaxError); overflow {
+				common.DecrementPageSize(pageSize)
+				continue
+			}
+		}
+		return page, nsxutil.TransNSXApiError(err)
+	}
+}
 
 // certificateThumbprint returns the SHA-256 thumbprint of the first certificate in the PEM
 // in the format NSX stores it (upper case hex separated by colons), or "" if there is none.
@@ -907,10 +1119,12 @@ func (s *NSXServiceAccountService) findCertificateID(cert string) (string, error
 	}
 	query := fmt.Sprintf("leaf_certificate_sha_256_thumbprint:\"%s\"", thumbprint)
 	var cursor *string
+	pageSize := int64(certSearchPageSize)
+	seen := sets.New[string]()
 	for {
-		resp, err := s.NSXClient.MPQueryClient.List(query, cursor, nil, &certSearchPageSize, nil, nil)
+		resp, err := s.searchMPPage(query, cursor, &pageSize)
 		if err != nil {
-			return "", nsxutil.TransNSXApiError(err)
+			return "", err
 		}
 		for _, entity := range resp.Results {
 			obj, errs := common.NewConverter().ConvertToGolang(entity, mpmodel.CertificateBindingType())
@@ -930,13 +1144,17 @@ func (s *NSXServiceAccountService) findCertificateID(cert string) (string, error
 		if resp.Cursor == nil || *resp.Cursor == "" {
 			return "", nil
 		}
+		if seen.Has(*resp.Cursor) {
+			return "", fmt.Errorf("search certificates returned a repeated cursor")
+		}
+		seen.Insert(*resp.Cursor)
 		cursor = resp.Cursor
 	}
 }
 
 // refreshPI re-reads the PI from NSX and updates the store, so that decisions are not
 // made on a cached PI that went stale, e.g. after an Updatecertificate whose response was lost.
-func (s *NSXServiceAccountService) refreshPI(pi *mpmodel.PrincipalIdentity) (*mpmodel.PrincipalIdentity, error) {
+func (s *NSXServiceAccountService) refreshPI(pi *mpmodel.PrincipalIdentity, uid types.UID) (*mpmodel.PrincipalIdentity, error) {
 	if pi.Id == nil {
 		return nil, fmt.Errorf("PrincipalIdentity has no ID")
 	}
@@ -944,16 +1162,34 @@ func (s *NSXServiceAccountService) refreshPI(pi *mpmodel.PrincipalIdentity) (*mp
 	if err != nil {
 		return nil, nsxutil.TransNSXApiError(err)
 	}
+	if fresh.Id == nil || *fresh.Id != *pi.Id ||
+		(fresh.Name != nil && pi.Name != nil && *fresh.Name != *pi.Name) {
+		return nil, fmt.Errorf("PI read returned ID %q and name %q for principal identity %q",
+			ptr.Deref(fresh.Id, ""), ptr.Deref(fresh.Name, ""), *pi.Id)
+	}
+	if !principalOwnedByAccount(&fresh, uid) {
+		return nil, fmt.Errorf("refreshed principal identity %q is not owned by NSXServiceAccount UID %s", *pi.Id, uid)
+	}
 	if fresh.Name == nil {
-		// The store is keyed by name, which NSX always returns; don't rely on it.
 		fresh.Name = pi.Name
 	}
-	s.PrincipalIdentityStore.Add(&fresh)
+	if fresh.NodeId == nil {
+		fresh.NodeId = pi.NodeId
+	}
+	if fresh.Revision == nil {
+		fresh.Revision = pi.Revision
+	}
+	if err := s.PrincipalIdentityStore.Add(&fresh); err != nil {
+		return nil, err
+	}
 	return &fresh, nil
 }
 
-func (s *NSXServiceAccountService) updatePICert(pi *mpmodel.PrincipalIdentity, normalizedClusterName, cert string) error {
-	// update PI cert
+func (s *NSXServiceAccountService) updatePICert(pi *mpmodel.PrincipalIdentity, normalizedClusterName, cert string, uid types.UID) error {
+	if pi.Id == nil || *pi.Id == "" {
+		return fmt.Errorf("principal identity for cluster %q has no ID (name %q, node ID %q, certificate ID %q)",
+			normalizedClusterName, ptr.Deref(pi.Name, ""), ptr.Deref(pi.NodeId, ""), ptr.Deref(pi.CertificateId, ""))
+	}
 	oldCertId := ""
 	if pi.CertificateId != nil {
 		oldCertId = *pi.CertificateId
@@ -962,8 +1198,12 @@ func (s *NSXServiceAccountService) updatePICert(pi *mpmodel.PrincipalIdentity, n
 	// this call's job to remove it again if the PI cannot be switched to it.
 	imported := true
 	var newCertId *string
+	// Distinguish a fresh import from a certificate NSX reused when an
+	// ambiguous attachment error requires cleanup.
+	description := "NSXServiceAccount certificate import " + string(uuid.NewUUID())
 	certList, err := s.NSXClient.CertificatesClient.Importcertificate(mpmodel.TrustObjectData{
 		DisplayName: &normalizedClusterName,
+		Description: &description,
 		PemEncoded:  &cert,
 	})
 	if err != nil {
@@ -976,11 +1216,12 @@ func (s *NSXServiceAccountService) updatePICert(pi *mpmodel.PrincipalIdentity, n
 		// (or the switch succeeded but its response was lost). The cached PI may be stale,
 		// so recover from NSX's current state instead of failing on every retry.
 		imported = false
-		fresh, refreshErr := s.refreshPI(pi)
+		fresh, refreshErr := s.refreshPI(pi, uid)
 		if refreshErr != nil {
 			return refreshErr
 		}
 		pi = fresh
+		oldCertId = ptr.Deref(pi.CertificateId, "")
 		if same, getErr := s.piHasCertificate(pi, cert); getErr != nil {
 			return getErr
 		} else if same {
@@ -999,7 +1240,7 @@ func (s *NSXServiceAccountService) updatePICert(pi *mpmodel.PrincipalIdentity, n
 		log.Info("Reusing certificate already imported in NSX", "PrincipalIdentity", normalizedClusterName, "Certificate", existingId)
 		newCertId = &existingId
 	} else {
-		if len(certList.Results) == 0 || certList.Results[0].Id == nil {
+		if len(certList.Results) == 0 || certList.Results[0].Id == nil || *certList.Results[0].Id == "" {
 			// Should not happen unless NSX misbehaves. Guards against a panic on a malformed
 			// response, as the ID is needed to attach the certificate to the PI. The
 			// certificate stays in NSX, and the next retry finds it through the MP2038 recovery.
@@ -1007,42 +1248,50 @@ func (s *NSXServiceAccountService) updatePICert(pi *mpmodel.PrincipalIdentity, n
 		}
 		newCertId = certList.Results[0].Id
 	}
-
-	pi2, err := s.NSXClient.PrincipalIdentitiesClient.Updatecertificate(mpmodel.UpdatePrincipalIdentityCertificateRequest{
-		CertificateId:       newCertId,
-		PrincipalIdentityId: pi.Id,
+	response, err := s.NSXClient.PrincipalIdentitiesClient.Updatecertificate(mpmodel.UpdatePrincipalIdentityCertificateRequest{
+		CertificateId: newCertId, PrincipalIdentityId: pi.Id,
 	})
 	if err != nil {
-		err = nsxutil.TransNSXApiError(err)
-		// The failure may be a lost response of an update NSX did apply, so look at the PI
-		// in NSX before deciding whether the imported certificate is orphaned.
-		fresh, refreshErr := s.refreshPI(pi)
+		// A failed response can follow a successful attachment. Keep the
+		// imported certificate unless the live PI confirms it is unattached.
+		fresh, refreshErr := s.refreshPI(pi, uid)
 		if refreshErr != nil {
-			// Unknown state: keep the certificate. The next retry hits MP2038 again and
-			// recovers from it, provided the thumbprint search finds the certificate.
-			return err
+			return fmt.Errorf("certificate attachment failed: %w; could not verify the live PI: %w", nsxutil.TransNSXApiError(err), refreshErr)
 		}
-		if fresh.CertificateId != nil && *fresh.CertificateId == *newCertId {
-			log.Info("PrincipalIdentity certificate was updated despite the error", "PrincipalIdentity", normalizedClusterName, "error", err.Error())
-			pi2 = *fresh
-		} else {
-			if imported {
+		if fresh.CertificateId == nil {
+			return nsxutil.TransNSXApiError(err)
+		}
+		if *fresh.CertificateId != *newCertId {
+			if imported && oldCertId != *newCertId && certList.Results[0].Description != nil &&
+				*certList.Results[0].Description == description {
 				if delErr := s.NSXClient.CertificatesClient.Delete(*newCertId); delErr != nil {
-					log.Error(nsxutil.TransNSXApiError(delErr), "Failed to delete the orphaned certificate", "PrincipalIdentity", normalizedClusterName, "Certificate", *newCertId)
+					log.Error(nsxutil.TransNSXApiError(delErr), "Failed to delete unattached certificate",
+						"PrincipalIdentity", normalizedClusterName, "Certificate", *newCertId)
 				}
 			}
-			return err
+			return nsxutil.TransNSXApiError(err)
 		}
+		pi = fresh
+		response = *fresh
 	}
-	pi = &pi2
-	s.PrincipalIdentityStore.Add(pi)
+	// Reject an unexpected identity in the response. The response can be
+	// partial, so retain the verified PI and merge the certificate ID and revision.
+	if (response.Name != nil && *response.Name != normalizedClusterName) || (response.Id != nil && *response.Id != *pi.Id) {
+		return fmt.Errorf("certificate update returned a different principal identity (ID %q, name %q), expected ID %q and name %q",
+			ptr.Deref(response.Id, ""), ptr.Deref(response.Name, ""), *pi.Id, normalizedClusterName)
+	}
+	updatedPI := *pi
+	updatedPI.CertificateId = newCertId
+	if response.Revision != nil {
+		updatedPI.Revision = response.Revision
+	}
+	if err := s.PrincipalIdentityStore.Add(&updatedPI); err != nil {
+		return err
+	}
 	if oldCertId != "" && oldCertId != *newCertId {
 		if err := s.NSXClient.CertificatesClient.Delete(oldCertId); err != nil {
 			err = nsxutil.TransNSXApiError(err)
-			// The PI already uses the new certificate, so this is only a leftover in NSX.
-			log.Error(err, "Failed to delete the old certificate of the PrincipalIdentity", "PrincipalIdentity", normalizedClusterName, "Old Certificate", oldCertId)
-		} else {
-			log.Info("Deleted the old certificate of the PrincipalIdentity", "PrincipalIdentity", normalizedClusterName, "Old Certificate", oldCertId)
+			log.Error(err, "failed to delete old principal identity certificate", "PrincipalIdentity", normalizedClusterName, "Old Certificate", oldCertId)
 		}
 	}
 	return nil
