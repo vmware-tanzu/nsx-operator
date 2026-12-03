@@ -24,10 +24,10 @@ rules:
   - migration.network.vmware.com
   resources:
   - controlplanenetworktransitions
-  - namespacenetworktransitions
   verbs:
   - get
   - list
+  - patch
   - watch
 - apiGroups:
   - migration.network.vmware.com
@@ -39,11 +39,20 @@ rules:
   - patch
   - update
 - apiGroups:
+  - migration.network.vmware.com
+  resources:
+  - namespacenetworktransitions
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - netoperator.vmware.com
   resources:
   - ipaddressallocations
   verbs:
   - create
+  - delete
   - get
   - list
 - apiGroups:

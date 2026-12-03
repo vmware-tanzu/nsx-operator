@@ -100,6 +100,11 @@ func TestSetupWithEvaluateHandlerOnlyReplacesInfrastructureEvaluate(t *testing.T
 	require.NoError(t, setupWithEvaluateHandler(mgr, handler, func(r *controllers.Reconciler) error {
 		require.Same(t, handler, r.Engine.Handlers[transition.Key{Stage: transition.Infrastructure, Action: api.ActionEvaluate}])
 		require.IsType(t, transition.EvaluateInputs{}, r.Engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionEvaluate}])
+		if r.Stage == transition.Infrastructure {
+			require.NotNil(t, r.EvaluateResources)
+		} else {
+			require.Nil(t, r.EvaluateResources)
+		}
 		registered = append(registered, r.Stage)
 		return nil
 	}))

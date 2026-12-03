@@ -22,6 +22,7 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/inspection"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
+	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
 )
 
 // DVPGValidationAPI is the small NSX workflow surface used by Evaluate.
@@ -109,6 +110,8 @@ type NSXDVPGCompatibilityValidator struct {
 	API              DVPGValidationAPI
 	ComputeManagerID string
 	VCenterUUID      string
+	TrackWorkflows   func(context.Context, []string) error
+	ForgetWorkflows  func(context.Context, []string) error
 }
 
 type dvpgValidationGroup struct {
@@ -127,23 +130,31 @@ func (validator NSXDVPGCompatibilityValidator) Validate(ctx context.Context, tra
 	if err != nil {
 		return DVPGValidationResult{}, err
 	}
+	workflowIDs := make([]string, len(groups))
+	for i, group := range groups {
+		workflowIDs[i] = validationWorkflowID(transitionUID, generation, group)
+	}
+	if validator.TrackWorkflows != nil {
+		if err := validator.TrackWorkflows(ctx, workflowIDs); err != nil {
+			return DVPGValidationResult{}, newEvaluationDiagnostic("could not track NSX validation workflows", err)
+		}
+	}
 	outcome := DVPGValidationResult{}
-	var completedWorkflows []string
-	for _, group := range groups {
+	for i, group := range groups {
 		if err := ctx.Err(); err != nil {
 			return outcome, err
 		}
-		workflowID := validationWorkflowID(transitionUID, generation, group)
+		workflowID := workflowIDs[i]
 		workflow, err := validator.API.Get(workflowID)
 		if isNSXNotFound(err) {
 			if err := validator.API.Update(workflowID, validationWorkflow(workflowID, group)); err != nil {
-				return outcome, newEvaluationDiagnostic("could not start the NSX validation workflow", err)
+				return outcome, workflowDiagnostic("could not start the NSX validation workflow", workflowID, group.vdsRef, nsxutil.TransNSXApiError(err))
 			}
 			outcome.InProgress = true
 			continue
 		}
 		if err != nil {
-			return outcome, newEvaluationDiagnostic("could not read the NSX validation workflow", err)
+			return outcome, workflowDiagnostic("could not read the NSX validation workflow", workflowID, group.vdsRef, nsxutil.TransNSXApiError(err))
 		}
 		if workflow == nil {
 			return outcome, newEvaluationDiagnostic("NSX returned an empty validation workflow", nil)
@@ -165,22 +176,31 @@ func (validator NSXDVPGCompatibilityValidator) Validate(ctx context.Context, tra
 		case "SUCCESS":
 			results, err := validator.API.ListResults(workflowID)
 			if err != nil {
-				return outcome, newEvaluationDiagnostic("could not read the NSX per-DVPG validation results", err)
+				return outcome, workflowDiagnostic("could not read the NSX per-DVPG validation results", workflowID, group.vdsRef, nsxutil.TransNSXApiError(err))
 			}
 			if err := appendValidationFindings(&outcome, group, results); err != nil {
-				return outcome, newEvaluationDiagnostic("NSX returned incomplete or invalid per-DVPG validation results", err)
+				return outcome, workflowDiagnostic("NSX returned incomplete or invalid per-DVPG validation results", workflowID, group.vdsRef, err)
 			}
 		default:
 			return outcome, newEvaluationDiagnostic("NSX returned an unknown DVPG validation workflow status", nil)
 		}
-		completedWorkflows = append(completedWorkflows, workflowID)
 	}
 	if !outcome.InProgress {
 		outcome.cleanup = func(ctx context.Context) error {
-			return validator.deleteWorkflows(ctx, completedWorkflows)
+			if err := validator.deleteWorkflows(ctx, workflowIDs); err != nil {
+				return err
+			}
+			if validator.ForgetWorkflows != nil {
+				return validator.ForgetWorkflows(ctx, workflowIDs)
+			}
+			return nil
 		}
 	}
 	return outcome, nil
+}
+
+func workflowDiagnostic(message, workflowID, vdsRef string, err error) error {
+	return newEvaluationDiagnostic(message, fmt.Errorf("workflow %q for VDS %q: %w", workflowID, vdsRef, err))
 }
 
 func (validator NSXDVPGCompatibilityValidator) deleteWorkflows(ctx context.Context, workflowIDs []string) error {
@@ -189,7 +209,7 @@ func (validator NSXDVPGCompatibilityValidator) deleteWorkflows(ctx context.Conte
 			return err
 		}
 		if err := validator.API.Delete(workflowID); err != nil && !isNSXNotFound(err) {
-			return newEvaluationDiagnostic("could not delete a completed NSX validation workflow", err)
+			return newEvaluationDiagnostic("could not delete a completed NSX validation workflow", fmt.Errorf("workflow %q: %w", workflowID, nsxutil.TransNSXApiError(err)))
 		}
 	}
 	return nil

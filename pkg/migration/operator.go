@@ -5,6 +5,7 @@
 package migration
 
 import (
+	"context"
 	"fmt"
 
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -67,6 +68,11 @@ func registerControllers(c client.Client, reader client.Reader, engine *transiti
 		r := &controllers.Reconciler{Client: c, APIReader: reader, Engine: engine, Stage: stage}
 		if stage == transition.Infrastructure {
 			r.Infrastructure = starter
+			if handler, ok := engine.Handlers[transition.Key{Stage: stage, Action: api.ActionEvaluate}].(interface {
+				ReconcileResources(context.Context, *api.ControlPlaneNetworkTransition) (bool, error)
+			}); ok {
+				r.EvaluateResources = handler.ReconcileResources
+			}
 		}
 		if err := register(r); err != nil {
 			return err

@@ -4,8 +4,10 @@
 package infrastructure
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
@@ -32,7 +35,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/identity"
@@ -79,7 +84,7 @@ func TestRuntimeEvaluateRecordsIdentityAfterDVPGValidationAndSNAT(t *testing.T) 
 			vdsRef: vdsRef, dvpgs: map[string]struct{}{dvpgRef: {}},
 		})
 		workflowPath := "/policy/api/v1/workflows/" + workflowID
-		var workflowCreated, workflowDeleted, loseSourceIdentity atomic.Bool
+		var workflowCreated, workflowDeleted, rejectWorkflow, loseSourceIdentity atomic.Bool
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch r.URL.Path {
@@ -115,6 +120,11 @@ func TestRuntimeEvaluateRecordsIdentityAfterDVPGValidationAndSNAT(t *testing.T) 
 					w.WriteHeader(http.StatusNotFound)
 					_, _ = w.Write([]byte(`{"error_code":600,"error_message":"workflow not found"}`))
 				case r.Method == http.MethodPut:
+					if rejectWorkflow.Load() {
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = w.Write([]byte(`{"error_code":12345,"error_message":"injected NSX rejection"}`))
+						return
+					}
 					var body map[string]any
 					assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 					assert.Equal(t, "VALIDATION", body["desired_state"])
@@ -143,7 +153,8 @@ func TestRuntimeEvaluateRecordsIdentityAfterDVPGValidationAndSNAT(t *testing.T) 
 		scheme := runtime.NewScheme()
 		require.NoError(t, corev1.AddToScheme(scheme))
 		require.NoError(t, netop.AddToScheme(scheme))
-		kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		require.NoError(t, api.AddToScheme(scheme))
+		kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(resource).WithObjects(resource,
 			&netop.VSphereDistributedNetwork{
 				ObjectMeta: metav1.ObjectMeta{Name: "primary"},
 				Spec: netop.VSphereDistributedNetworkSpec{
@@ -156,6 +167,7 @@ func TestRuntimeEvaluateRecordsIdentityAfterDVPGValidationAndSNAT(t *testing.T) 
 			},
 			&netop.IPPool{ObjectMeta: metav1.ObjectMeta{Name: "cpvm-pool"}, Spec: netop.IPPoolSpec{StartingAddress: "192.0.2.10", AddressCount: 10}},
 		).Build()
+		require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(resource), resource))
 		endpoint, err := url.Parse(server.URL)
 		require.NoError(t, err)
 		connector := policyclient.NewConnector(server.URL, policyclient.UsingRest(nil), policyclient.WithHttpClient(server.Client()))
@@ -168,18 +180,44 @@ func TestRuntimeEvaluateRecordsIdentityAfterDVPGValidationAndSNAT(t *testing.T) 
 				QueryClient: search.NewQueryClient(connector), RealizedEntitiesClient: realized_state.NewRealizedEntitiesClient(connector),
 			},
 		}
-		resolver, err := identity.NewResolver(clients)
-		require.NoError(t, err)
+		available := false
 		handler := RuntimeEvaluateHandler{
-			Clients: clients, Identity: resolver, SupervisorID: supervisorID,
+			LoadClients: func(context.Context) (*identity.AuthenticatedClients, error) {
+				if !available {
+					return nil, errors.New("injected vCenter unavailability")
+				}
+				return clients, nil
+			},
+			SupervisorID:     supervisorID,
 			KubernetesClient: kubeClient, KubernetesReader: kubeClient, NetOperatorNamespace: "vmware-system-netop",
 		}
+
+		var logs bytes.Buffer
+		ctx = logf.IntoContext(ctx, funcr.New(func(_, args string) { logs.WriteString(args) }, funcr.Options{}))
+		_, err = handler.Reconcile(ctx, evaluationRequest(resource))
+		require.ErrorContains(t, err, "initialize authenticated migration clients")
+		require.NotContains(t, err.Error(), "injected vCenter unavailability")
+		require.Contains(t, logs.String(), "injected vCenter unavailability")
+		require.False(t, workflowCreated.Load())
+		available = true
+		rejectWorkflow.Store(true)
+		_, err = handler.Reconcile(ctx, evaluationRequest(resource))
+		require.ErrorContains(t, err, "could not start the NSX validation workflow")
+		require.NotContains(t, err.Error(), "injected NSX rejection")
+		require.NotContains(t, meta.FindStatusCondition(resource.Status.Conditions, ConditionDVPGConversionValidated).Message, "injected NSX rejection")
+		require.Contains(t, logs.String(), "injected NSX rejection")
+		require.Contains(t, logs.String(), workflowID)
+		require.Contains(t, logs.String(), vdsRef)
+		rejectWorkflow.Store(false)
 
 		result, err := handler.Reconcile(ctx, evaluationRequest(resource))
 		require.NoError(t, err)
 		require.Equal(t, transition.OutcomeInProgress, result.Outcome)
 		require.True(t, workflowCreated.Load())
 		require.False(t, workflowDeleted.Load())
+		state, err := readEvaluateResources(resource)
+		require.NoError(t, err)
+		require.Equal(t, []string{workflowID}, state.Workflows)
 		require.Nil(t, resource.Status.ResolvedSourceContext)
 		require.Empty(t, resource.Status.LBSNATIPAllocations)
 
@@ -187,6 +225,9 @@ func TestRuntimeEvaluateRecordsIdentityAfterDVPGValidationAndSNAT(t *testing.T) 
 		require.NoError(t, err)
 		require.Equal(t, transition.OutcomeSucceeded, result.Outcome)
 		require.True(t, workflowDeleted.Load())
+		state, err = readEvaluateResources(resource)
+		require.NoError(t, err)
+		require.Empty(t, state.Workflows)
 		require.Equal(t, []api.IPAllocationStatus{{IPAddress: configuredSNAT}}, resource.Status.LBSNATIPAllocations)
 		require.Equal(t, &api.ResolvedSourceContext{
 			EvaluatedGeneration: resource.Generation, VCenterInstanceUUID: vcenterUUID, NSXComputeManagerID: computeManagerID,

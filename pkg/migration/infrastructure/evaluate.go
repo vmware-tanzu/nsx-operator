@@ -12,6 +12,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/inspection"
@@ -40,6 +41,17 @@ func evaluationFailure(message string, err error) error {
 		message += ": " + diagnostic.message
 	}
 	return errors.New(message)
+}
+
+// Log the cause separately because the engine publishes returned errors in status.
+func logEvaluationFailure(ctx context.Context, message string, err error) error {
+	var diagnostic *evaluationDiagnostic
+	if !errors.As(err, &diagnostic) {
+		logf.FromContext(ctx).Error(err, message)
+	} else if diagnostic.cause != nil {
+		logf.FromContext(ctx).Error(diagnostic.cause, message, "diagnostic", diagnostic.message)
+	}
+	return evaluationFailure(message, err)
 }
 
 // ControlPlaneScope discovers the VDNs used by CPVMs and Supervisor Services.
@@ -102,7 +114,7 @@ func (handler EvaluateHandler) Reconcile(ctx context.Context, request transition
 		}
 		reportDVPGValidation(DVPGValidationResult{}, err, false, &request.Status.Conditions, request.Generation)
 		reportEvaluationPreview(inspection.Result{}, request.Status, request.Generation)
-		return transition.Result{}, evaluationFailure("CPVM and Service network discovery is unavailable", err)
+		return transition.Result{}, logEvaluationFailure(ctx, "CPVM and Service network discovery is unavailable", err)
 	}
 	findings, inspectionErr := handler.Inspector.InspectControlPlane(ctx, resource, vDNs, workloadTopologies...)
 	var validation DVPGValidationResult
@@ -118,12 +130,12 @@ func (handler EvaluateHandler) Reconcile(ctx context.Context, request transition
 	if inspectionErr != nil {
 		reportDVPGValidation(DVPGValidationResult{}, inspectionErr, false, &request.Status.Conditions, request.Generation)
 		reportEvaluationPreview(inspection.Result{}, request.Status, request.Generation)
-		return transition.Result{}, fmt.Errorf("source network inspection failed; inspect NetworkInputsValidated")
+		return transition.Result{}, logEvaluationFailure(ctx, "source network inspection failed; inspect NetworkInputsValidated", inspectionErr)
 	}
 	reportDVPGValidation(validation, validationErr, len(findings.Networks) > 0, &request.Status.Conditions, request.Generation)
 	reportEvaluationPreview(findings, request.Status, request.Generation)
 	if validationErr != nil {
-		return transition.Result{}, evaluationFailure("DVPG conversion compatibility validation failed", validationErr)
+		return transition.Result{}, logEvaluationFailure(ctx, "DVPG conversion compatibility validation failed", validationErr)
 	}
 	if findings.LBSNAT != nil {
 		resource.Status.SourceLBProvider = api.LoadBalancerProvider("VSPHERE_FOUNDATION")
@@ -133,7 +145,7 @@ func (handler EvaluateHandler) Reconcile(ctx context.Context, request transition
 	}
 	if len(findings.Problems) > 0 || len(findings.RequiredInputs) > 0 {
 		if err := validation.deleteWorkflows(ctx); err != nil {
-			return transition.Result{}, err
+			return transition.Result{}, logEvaluationFailure(ctx, "NSX DVPG validation cleanup failed", err)
 		}
 		if len(findings.Problems) > 0 {
 			return transition.Result{}, fmt.Errorf("source network configuration is incompatible; inspect NetworkInputsValidated")
@@ -148,14 +160,14 @@ func (handler EvaluateHandler) Reconcile(ctx context.Context, request transition
 	}
 	allocation, ready, err := handler.SNAT.Ensure(ctx, resource, *findings.LBSNAT)
 	if err != nil {
-		return transition.Result{}, evaluationFailure("LB SNAT source reservation failed", err)
+		return transition.Result{}, logEvaluationFailure(ctx, "LB SNAT source reservation failed", err)
 	}
 	if !ready {
 		return transition.Result{Outcome: transition.OutcomeInProgress, RequeueAfter: 5 * time.Second}, nil
 	}
 	resource.Status.LBSNATIPAllocations = []api.IPAllocationStatus{allocation}
 	if err := validation.deleteWorkflows(ctx); err != nil {
-		return transition.Result{}, err
+		return transition.Result{}, logEvaluationFailure(ctx, "NSX DVPG validation cleanup failed", err)
 	}
 	return transition.Result{Outcome: transition.OutcomeSucceeded}, nil
 }

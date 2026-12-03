@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/infrastructure"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/transition"
 )
 
@@ -87,6 +88,9 @@ func TestTransitionEvents(t *testing.T) {
 		}, false},
 		{"spec generation", func(o *api.ControlPlaneNetworkTransition) { o.Generation++ }, true},
 		{"annotations", func(o *api.ControlPlaneNetworkTransition) { o.Annotations = map[string]string{"approval": "true"} }, true},
+		{"Evaluate bookkeeping", func(o *api.ControlPlaneNetworkTransition) {
+			o.Annotations = map[string]string{infrastructure.EvaluateResourcesAnnotation: "state"}
+		}, false},
 		{"labels", func(o *api.ControlPlaneNetworkTransition) { o.Labels = map[string]string{"owner": "migration"} }, true},
 		{"deletion", func(o *api.ControlPlaneNetworkTransition) { now := metav1.Now(); o.DeletionTimestamp = &now }, true},
 		{"finalizers", func(o *api.ControlPlaneNetworkTransition) {

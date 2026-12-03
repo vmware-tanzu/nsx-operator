@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -68,7 +69,7 @@ func (reader VCenterSupervisorNetworks) PortGroupIDs(ctx context.Context) ([]str
 	}
 
 	portGroups := make(map[string]struct{})
-	networksByID := make(map[string]string)
+	networksByID := make(map[string]map[string]struct{})
 	for _, clusterID := range clusterIDs {
 		clusterPath := "/api/vcenter/namespace-management/clusters/" + url.PathEscape(clusterID)
 		var cluster struct {
@@ -85,15 +86,25 @@ func (reader VCenterSupervisorNetworks) PortGroupIDs(ctx context.Context) ([]str
 		if err := reader.get(ctx, clusterPath+"/networks", &networkList); err != nil {
 			return nil, fmt.Errorf("list networks for Supervisor cluster %q: %w", clusterID, err)
 		}
+		clusterNetworks := make(map[string]map[string]struct{})
 		for _, network := range networkList {
 			if network.NetworkProvider != vsphereNetworkType || network.VSphereNetwork == nil {
 				continue
 			}
 			if network.Network != "" && network.VSphereNetwork.PortGroup != "" {
-				networksByID[network.Network] = network.VSphereNetwork.PortGroup
+				if clusterNetworks[network.Network] == nil {
+					clusterNetworks[network.Network] = make(map[string]struct{})
+				}
+				clusterNetworks[network.Network][network.VSphereNetwork.PortGroup] = struct{}{}
 			}
 		}
 
+		for id, backings := range clusterNetworks {
+			if networksByID[id] == nil {
+				networksByID[id] = make(map[string]struct{})
+			}
+			maps.Copy(networksByID[id], backings)
+		}
 		primaryNetwork := cluster.WorkloadNetworks.SupervisorPrimaryWorkloadNetwork
 		if len(primaryNetwork) == 0 {
 			primaryNetwork = cluster.SupervisorPrimaryWorkloadNetwork
@@ -102,13 +113,23 @@ func (reader VCenterSupervisorNetworks) PortGroupIDs(ctx context.Context) ([]str
 		if err != nil {
 			return nil, fmt.Errorf("read CPVM network for cluster %q: %w", clusterID, err)
 		}
-		if backing == "" {
-			backing = networksByID[networkID]
+		if backing != "" {
+			portGroups[backing] = struct{}{}
+			// A cluster's primary reference may supply a backing absent from
+			// its network listing. Include it when resolving Namespace IDs.
+			if networkID != "" {
+				if networksByID[networkID] == nil {
+					networksByID[networkID] = make(map[string]struct{})
+				}
+				networksByID[networkID][backing] = struct{}{}
+			}
+			continue
 		}
-		if backing == "" {
+		backings := clusterNetworks[networkID]
+		if len(backings) == 0 {
 			return nil, fmt.Errorf("CPVM network for cluster %q has no VDS port-group backing", clusterID)
 		}
-		portGroups[backing] = struct{}{}
+		maps.Copy(portGroups, backings)
 	}
 
 	var namespaces []struct {
@@ -144,11 +165,11 @@ func (reader VCenterSupervisorNetworks) PortGroupIDs(ctx context.Context) ([]str
 			// workload network, which was already added above.
 			continue
 		}
-		backing := networksByID[networkID]
-		if backing == "" {
+		backings := networksByID[networkID]
+		if len(backings) == 0 {
 			return nil, fmt.Errorf("Namespace %q default workload network %q has no VDS port-group backing", namespace.Name, networkID)
 		}
-		portGroups[backing] = struct{}{}
+		maps.Copy(portGroups, backings)
 	}
 
 	result := make([]string, 0, len(portGroups))

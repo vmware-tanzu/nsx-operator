@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -31,14 +32,17 @@ func (source KubernetesSourceNetworks) ForBacking(ctx context.Context, backingID
 	}
 	var found client.ObjectKey
 	for _, network := range networks.Items {
-		if network.Spec.Type != netop.NetworkTypeVDS || network.Spec.ProviderRef.APIGroup != netop.GroupName || network.Spec.ProviderRef.Kind != "VSphereDistributedNetwork" || network.Spec.ProviderRef.Name == "" || network.Spec.ProviderRef.Namespace != "" {
+		if !network.DeletionTimestamp.IsZero() || network.Spec.Type != netop.NetworkTypeVDS || network.Spec.ProviderRef.APIGroup != netop.GroupName || network.Spec.ProviderRef.Kind != "VSphereDistributedNetwork" || network.Spec.ProviderRef.Name == "" || network.Spec.ProviderRef.Namespace != "" {
 			continue
 		}
 		var vdn netop.VSphereDistributedNetwork
 		if err := source.Reader.Get(ctx, client.ObjectKey{Name: network.Spec.ProviderRef.Name}, &vdn); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
 			return client.ObjectKey{}, err
 		}
-		if vdn.Name != backingID && vdn.Spec.PortGroupID != backingID {
+		if !vdn.DeletionTimestamp.IsZero() || (vdn.Name != backingID && vdn.Spec.PortGroupID != backingID) {
 			continue
 		}
 		if found.Name != "" {
