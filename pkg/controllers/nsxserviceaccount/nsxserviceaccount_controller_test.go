@@ -1348,3 +1348,22 @@ func TestCapacityBackoffAfterRestartKeepsRealizedAccountUsable(t *testing.T) {
 	assert.True(t, nsxsasvc.IsNSXServiceAccountRealized(&a.Status))
 	assert.False(t, nsxsasvc.IsNSXServiceAccountRealized(&b.Status))
 }
+
+func TestGarbageCollectorReportsAmbiguousAccount(t *testing.T) {
+	r := newFakeNSXServiceAccountReconciler()
+	r.Service = &nsxsasvc.NSXServiceAccountService{}
+	r.Service.SetUpStore()
+	uid, namespace := "orphan", "ns"
+	uidScope, namespaceScope, nameScope := servicecommon.TagScopeNSXServiceAccountCRUID, servicecommon.TagScopeNamespace, servicecommon.TagScopeNSXServiceAccountCRName
+	for _, name := range []string{"first", "second"} {
+		assert.NoError(t, r.Service.PrincipalIdentityStore.Add(&mpmodel.PrincipalIdentity{
+			Name: &name, Id: &name, Tags: []mpmodel.Tag{
+				{Scope: &uidScope, Tag: &uid}, {Scope: &namespaceScope, Tag: &namespace}, {Scope: &nameScope, Tag: &name},
+			},
+		}))
+	}
+	success, failures := r.garbageCollector(sets.New(uid), &nsxvmwarecomv1alpha1.NSXServiceAccountList{})
+	assert.Zero(t, success)
+	assert.Equal(t, uint32(1), failures)
+	assert.Len(t, r.Service.PrincipalIdentityStore.ListKeys(), 2)
+}
