@@ -5,7 +5,6 @@ package nsxserviceaccount
 
 import (
 	"context"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -218,7 +217,7 @@ func TestCreatePIAndCCPPreservesPartialCCPResponse(t *testing.T) {
 	s := &NSXServiceAccountService{Service: newFakeCommonService()}
 	s.SetUpStore()
 	obj := newTestServiceAccount()
-	name := util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+	name := testClusterName(t, s, obj.UID, obj.Namespace, obj.Name)
 	mockServiceAccountNSX(t, s, obj, false)
 	nodeID := "node-id"
 	patches := gomonkey.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Update", func(_ *fakeClusterControlPlanesClient, _, _, _ string, _ model.ClusterControlPlane) (model.ClusterControlPlane, error) {
@@ -1793,7 +1792,7 @@ func TestCreateOrUpdateRecoversExistingPIWithPersistedCredentials(t *testing.T) 
 	s.SetUpStore()
 	obj := newTestServiceAccount()
 	require.NoError(t, s.Client.Create(ctx, obj))
-	name := util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+	name := testClusterName(t, s, obj.UID, obj.Namespace, obj.Name)
 	id, oldCert, scope, uid := "pi1", "old-cert", common.TagScopeNSXServiceAccountCRUID, string(obj.UID)
 	pi := mpmodel.PrincipalIdentity{Name: &name, NodeId: &name, Id: &id, CertificateId: &oldCert, Tags: []mpmodel.Tag{{Scope: &scope, Tag: &uid}}}
 	captured := mockServiceAccountNSX(t, s, obj, false)
@@ -1831,7 +1830,7 @@ type serviceAccountCertificates struct {
 // Mock the NSX boundary while retaining the real credential and status handling.
 func mockServiceAccountNSX(t *testing.T, s *NSXServiceAccountService, obj *v1alpha1.NSXServiceAccount, existing bool) *serviceAccountCertificates {
 	t.Helper()
-	name := util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+	name := testClusterName(t, s, obj.UID, obj.Namespace, obj.Name)
 	piID, certID, nodeID := "pi1", "cert1", "clusterId1"
 	scope, uid := common.TagScopeNSXServiceAccountCRUID, string(obj.UID)
 	pi := mpmodel.PrincipalIdentity{Name: &name, Id: &piID,
@@ -1872,6 +1871,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount_Recovery(t *te
 	require.NoError(t, err)
 	_, otherKey, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
 	require.NoError(t, err)
+	wrongCert, wrongKey := testServiceAccountCertificate(t, "another-cluster")
 	for _, tt := range []struct {
 		name                                    string
 		data                                    map[string][]byte
@@ -1882,6 +1882,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount_Recovery(t *te
 		{name: "InvalidOwnedSecretRegeneratesCredentials", data: map[string][]byte{"old": []byte("old")}},
 		{name: "ValidOwnedSecretReusesCredentials", data: map[string][]byte{SecretCertName: []byte(cert), SecretKeyName: []byte(key)}, reuse: true},
 		{name: "StaleSecretDeleted", data: map[string][]byte{}, ownerUID: "older-cr", wantErr: "stale secret"},
+		{name: "WrongCommonNameRegeneratesCredentials", data: map[string][]byte{SecretCertName: []byte(wrongCert), SecretKeyName: []byte(wrongKey)}},
 		{name: "MismatchedKeyRegeneratesCredentials", data: map[string][]byte{SecretCertName: []byte(cert), SecretKeyName: []byte(otherKey)}},
 		{name: "PreservesRestoreStatus", restore: true},
 		{name: "UnrelatedOwnerRejected", data: map[string][]byte{"unrelated": []byte("data")}, otherOwner: true, wantErr: "not owned"},
@@ -1928,8 +1929,10 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount_Recovery(t *te
 			}
 			require.NoError(t, err)
 			require.NoError(t, secretErr)
-			_, err = tls.X509KeyPair(secret.Data[SecretCertName], secret.Data[SecretKeyName])
-			require.NoError(t, err)
+			assert.True(t, reusableServiceAccountCertificate(secret, subject.CommonName, false, time.Now()))
+			if !tt.reuse {
+				assert.NotEqual(t, tt.data[SecretCertName], secret.Data[SecretCertName])
+			}
 			assert.Equal(t, string(secret.Data[SecretCertName]), captured.pi)
 			assert.Equal(t, captured.pi, captured.ccp)
 			assert.Equal(t, s.NSXConfig.GetCACert(), secret.Data[CAName])
@@ -1958,7 +1961,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount_CacheMissAlrea
 	obj := newTestServiceAccount()
 	require.NoError(t, s.Client.Create(ctx, obj))
 	subject := util.DefaultSubject
-	subject.CommonName = util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+	subject.CommonName = testClusterName(t, s, obj.UID, obj.Namespace, obj.Name)
 	cert, key, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
 	require.NoError(t, err)
 	secret := newOwnedTestSecret(obj, map[string][]byte{
@@ -2027,7 +2030,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount_StatusFailureR
 	require.NotEmpty(t, cert)
 	assert.Equal(t, cert, captured.pi)
 	assert.Equal(t, cert, captured.ccp)
-	name := util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+	name := testClusterName(t, s, obj.UID, obj.Namespace, obj.Name)
 	ccp, ok := s.ClusterControlPlaneStore.GetByKey(name).(*model.ClusterControlPlane)
 	require.True(t, ok)
 	require.NotNil(t, ccp.NodeId)
@@ -2069,7 +2072,7 @@ func TestNSXServiceAccountService_RestoreRealizedNSXServiceAccount(t *testing.T)
 		wantErr     bool
 	}{
 		{
-			name: "Skip",
+			name: "Reject missing certificate",
 			prepareFunc: func(t *testing.T, s *NSXServiceAccountService, ctx context.Context, obj *v1alpha1.NSXServiceAccount) *gomonkey.Patches {
 				normalizedClusterName := "k8scl-one-test_ns1_name1"
 				vpcPath := "/orgs/default/projects/k8scl-one-test/vpcs/vpc1"
@@ -2182,7 +2185,7 @@ func TestNSXServiceAccountService_RestoreRealizedNSXServiceAccount(t *testing.T)
 					},
 				},
 			},
-			wantErr: false,
+			wantErr: true,
 		},
 		{
 			name: "update cert",
@@ -2227,7 +2230,7 @@ func TestNSXServiceAccountService_RestoreRealizedNSXServiceAccount(t *testing.T)
 				nodeId := "clusterId1"
 				subject := util.DefaultSubject
 				subject.CommonName = "k8scl-one-test_ns1_name1"
-				cert, _, _ := util.GenerateCertificate(&subject, 5)
+				cert, key := testServiceAccountCertificate(t, subject.CommonName)
 				s.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{
 					Id:           &normalizedClusterName,
 					NodeId:       &nodeId,
@@ -2251,7 +2254,6 @@ func TestNSXServiceAccountService_RestoreRealizedNSXServiceAccount(t *testing.T)
 				})
 				secretName := obj.Status.Secrets[0].Name
 				secretNamespace := obj.Status.Secrets[0].Namespace
-				key := "fakekey"
 				assert.NoError(t, s.Client.Create(ctx, &v1.Secret{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:        secretName,
@@ -2554,8 +2556,7 @@ func TestNSXServiceAccountService_RestoreRealizedNSXServiceAccount(t *testing.T)
 				}})
 				secretName := obj.Status.Secrets[0].Name
 				secretNamespace := obj.Status.Secrets[0].Namespace
-				cert := "fakeCert"
-				key := "fakeKey"
+				cert, key := testServiceAccountCertificate(t, normalizedClusterName)
 				assert.NoError(t, s.Client.Create(ctx, &v1.Secret{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:        secretName,
@@ -3312,7 +3313,7 @@ func TestNSXServiceAccountService_DeleteNSXServiceAccount(t *testing.T) {
 		{
 			name: "success",
 			prepareFunc: func(t *testing.T, s *NSXServiceAccountService, ctx context.Context) *gomonkey.Patches {
-				normalizedClusterName := s.getClusterName("", namespace1, name1)
+				normalizedClusterName := testClusterName(t, s, "", namespace1, name1)
 				assert.NoError(t, s.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{
 					Id: &normalizedClusterName,
 					Tags: []model.Tag{
@@ -3460,7 +3461,7 @@ func TestNSXServiceAccountService_DeleteNSXServiceAccount(t *testing.T) {
 		{
 			name: "errorDeletePIDifferentUID",
 			prepareFunc: func(t *testing.T, s *NSXServiceAccountService, ctx context.Context) *gomonkey.Patches {
-				normalizedClusterName := s.getClusterName("", namespace1, name1)
+				normalizedClusterName := testClusterName(t, s, "", namespace1, name1)
 				assert.NoError(t, s.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{
 					Id: &normalizedClusterName,
 					Tags: []model.Tag{
@@ -3529,7 +3530,7 @@ func TestNSXServiceAccountService_DeleteNSXServiceAccount(t *testing.T) {
 		{
 			name: "errorDeleteCCPDifferentUID",
 			prepareFunc: func(t *testing.T, s *NSXServiceAccountService, ctx context.Context) *gomonkey.Patches {
-				normalizedClusterName := s.getClusterName("", namespace1, name1)
+				normalizedClusterName := testClusterName(t, s, "", namespace1, name1)
 				assert.NoError(t, s.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{
 					Id: &normalizedClusterName,
 					Tags: []model.Tag{
@@ -3594,7 +3595,7 @@ func TestNSXServiceAccountService_DeleteNSXServiceAccount(t *testing.T) {
 		{
 			name: "errorGetCCPByUID",
 			prepareFunc: func(t *testing.T, s *NSXServiceAccountService, ctx context.Context) *gomonkey.Patches {
-				normalizedClusterName := s.getClusterName("", namespace1, name1)
+				normalizedClusterName := testClusterName(t, s, "", namespace1, name1)
 				assert.NoError(t, s.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{
 					Id: &normalizedClusterName,
 					Tags: []model.Tag{
@@ -3658,7 +3659,7 @@ func TestNSXServiceAccountService_DeleteNSXServiceAccount(t *testing.T) {
 		{
 			name: "errorGetPIByUID",
 			prepareFunc: func(t *testing.T, s *NSXServiceAccountService, ctx context.Context) *gomonkey.Patches {
-				normalizedClusterName := s.getClusterName("", namespace1, name1)
+				normalizedClusterName := testClusterName(t, s, "", namespace1, name1)
 				assert.NoError(t, s.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{
 					Id: &normalizedClusterName,
 					Tags: []model.Tag{
@@ -3939,6 +3940,22 @@ func TestNSXServiceAccountService_GetNSXServiceAccountNameByUID(t *testing.T) {
 	}
 }
 
+func testClusterName(t *testing.T, s *NSXServiceAccountService, uid types.UID, namespace, name string) string {
+	t.Helper()
+	clusterName, err := s.getClusterName(uid, namespace, name)
+	require.NoError(t, err)
+	return clusterName
+}
+
+func testServiceAccountCertificate(t *testing.T, name string) (string, string) {
+	t.Helper()
+	subject := util.DefaultSubject
+	subject.CommonName = name
+	cert, key, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
+	require.NoError(t, err)
+	return cert, key
+}
+
 func TestNSXServiceAccountService_getClusterName(t *testing.T) {
 	uid := "uid-1"
 	piNodeId := "legacy-pi-node"
@@ -3965,15 +3982,15 @@ func TestNSXServiceAccountService_getClusterName(t *testing.T) {
 		pi              *mpmodel.PrincipalIdentity
 		ccp             *model.ClusterControlPlane
 		uid             string
-		wantByUID       string
+		wantErr         string
 		wantClusterName string
 	}{
-		{name: "neither PI nor CCP", uid: uid, wantByUID: "", wantClusterName: generated},
-		{name: "PI only", pi: newPI(&piNodeId), uid: uid, wantByUID: piNodeId, wantClusterName: piNodeId},
-		{name: "CCP only", ccp: newCCP(), uid: uid, wantByUID: ccpId, wantClusterName: ccpId},
-		{name: "PI preferred over CCP", pi: newPI(&piNodeId), ccp: newCCP(), uid: uid, wantByUID: piNodeId, wantClusterName: piNodeId},
-		{name: "PI without NodeId falls back to CCP", pi: newPI(nil), ccp: newCCP(), uid: uid, wantByUID: ccpId, wantClusterName: ccpId},
-		{name: "other UID is ignored", pi: newPI(&piNodeId), ccp: newCCP(), uid: "other", wantByUID: "", wantClusterName: generated},
+		{name: "neither PI nor CCP", uid: uid, wantClusterName: generated},
+		{name: "PI only", pi: newPI(&piNodeId), uid: uid, wantClusterName: piNodeId},
+		{name: "CCP only", ccp: newCCP(), uid: uid, wantClusterName: ccpId},
+		{name: "PI and CCP disagree", pi: newPI(&piNodeId), ccp: newCCP(), uid: uid, wantErr: "disagree"},
+		{name: "PI without NodeId uses PI name", pi: newPI(nil), uid: uid, wantClusterName: "pi-id"},
+		{name: "other UID is ignored", pi: newPI(&piNodeId), ccp: newCCP(), uid: "other", wantClusterName: generated},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3986,8 +4003,13 @@ func TestNSXServiceAccountService_getClusterName(t *testing.T) {
 			if tt.ccp != nil {
 				assert.NoError(t, s.ClusterControlPlaneStore.Add(tt.ccp))
 			}
-			assert.Equal(t, tt.wantByUID, s.getNormalizedClusterNameByUID(tt.uid))
-			assert.Equal(t, tt.wantClusterName, s.getClusterName(tt.uid, "ns1", "name1"))
+			name, err := s.getClusterName(types.UID(tt.uid), "ns1", "name1")
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantClusterName, name)
 		})
 	}
 }
@@ -4614,7 +4636,7 @@ func TestCCPCapacityBackoffAllowsExistingAccountUpdates(t *testing.T) {
 			obj.Status.Phase = v1alpha1.NSXServiceAccountPhaseFailed
 			require.NoError(t, s.Client.Create(ctx, obj))
 			captured := mockServiceAccountNSX(t, s, obj, true)
-			name := util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+			name := testClusterName(t, s, obj.UID, obj.Namespace, obj.Name)
 			MarkCCPConnectionCapacityFull()
 			if operation == "rotate" {
 				require.NoError(t, s.updatePIAndCCPCert(name, string(obj.UID), "rotated-cert"))
@@ -4660,7 +4682,7 @@ func TestCCPWritesPreserveNewCapacityError(t *testing.T) {
 			s.SetUpStore()
 			obj := newTestServiceAccount()
 			mockServiceAccountNSX(t, s, obj, operation != "create")
-			name := util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+			name := testClusterName(t, s, obj.UID, obj.Namespace, obj.Name)
 			nodeID := "cluster-id"
 			patches := gomonkey.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Update", func(_ *fakeClusterControlPlanesClient, _, _, _ string, request model.ClusterControlPlane) (model.ClusterControlPlane, error) {
 				// Another worker discovers full capacity while this request is in flight.
@@ -4776,13 +4798,14 @@ func TestRestoreRealizedNSXServiceAccountRetriesPartialRestore(t *testing.T) {
 				s := &NSXServiceAccountService{Service: newFakeCommonService()}
 				s.SetUpStore()
 				obj := newTestServiceAccount()
-				name := util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+				name := testClusterName(t, s, obj.UID, obj.Namespace, obj.Name)
 				obj.Status = v1alpha1.NSXServiceAccountStatus{
 					Phase: v1alpha1.NSXServiceAccountPhaseRealized, ClusterName: name,
 					ClusterID: "original-cluster-id", VPCPath: "/orgs/default/projects/project/vpcs/vpc",
 					Secrets: []v1alpha1.NSXSecret{{Name: obj.Name + SecretSuffix, Namespace: obj.Namespace}},
 				}
-				secret := newOwnedTestSecret(obj, map[string][]byte{SecretCertName: []byte("persisted-cert"), SecretKeyName: []byte("persisted-key")})
+				cert, key := testServiceAccountCertificate(t, name)
+				secret := newOwnedTestSecret(obj, map[string][]byte{SecretCertName: []byte(cert), SecretKeyName: []byte(key)})
 				require.NoError(t, s.Client.Create(ctx, secret))
 				captured := mockServiceAccountNSX(t, s, obj, false)
 				creates, updates, gets := 0, 0, 0
@@ -4838,7 +4861,7 @@ func TestRestoreRealizedNSXServiceAccountRetriesPartialRestore(t *testing.T) {
 				assert.Equal(t, 1, creates, "retry must reuse the PI")
 				assert.Equal(t, 2, updates)
 				require.NotNil(t, s.ClusterControlPlaneStore.GetByKey(name))
-				assert.Equal(t, "persisted-cert", captured.pi)
+				assert.Equal(t, cert, captured.pi)
 				assert.Equal(t, captured.pi, captured.ccp)
 				storedSecret := &v1.Secret{}
 				require.NoError(t, s.Client.Get(ctx, client.ObjectKeyFromObject(secret), storedSecret))
@@ -4853,26 +4876,33 @@ func TestRestoreRealizedVerifiesCertificateTarget(t *testing.T) {
 	for _, tc := range []struct {
 		name                                      string
 		wrongPI, wrongCCP, readFails, missingCert bool
+		wrongCN                                   bool
 		wantErr                                   string
 	}{
-		{name: "wrong named PI", wrongPI: true, wantErr: "not owned"},
-		{name: "wrong named CCP", wrongCCP: true, wantErr: "not owned"},
+		{name: "wrong named PI", wrongPI: true, wantErr: "disagree"},
+		{name: "wrong named CCP", wrongCCP: true, wantErr: "disagree"},
 		{name: "certificate read fails", readFails: true, wantErr: "certificate unavailable"},
 		{name: "missing certificate ID"},
-		{name: "missing Secret certificate with existing resources", missingCert: true},
+		{name: "missing Secret certificate with existing resources", missingCert: true, wantErr: "no valid certificate and key"},
+		{name: "wrong CommonName with existing resources", wrongCN: true, wantErr: "no valid certificate and key"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			s := &NSXServiceAccountService{Service: newFakeCommonService()}
 			s.SetUpStore()
 			obj := newTestServiceAccount()
-			name := "account"
-			obj.Status.ClusterName = name
-			secret := newOwnedTestSecret(obj, map[string][]byte{SecretCertName: []byte("persisted")})
+			name := "k8scl-one-test-ns1-name1"
+			obj.Status.ClusterName = "untrusted-status-name"
+			certName := name
+			if tc.wrongCN {
+				certName = obj.Status.ClusterName
+			}
+			cert, key := testServiceAccountCertificate(t, certName)
+			secret := newOwnedTestSecret(obj, map[string][]byte{SecretCertName: []byte(cert), SecretKeyName: []byte(key)})
 			if tc.missingCert {
 				delete(secret.Data, SecretCertName)
 			}
-			obj.Status.Secrets = []v1alpha1.NSXSecret{{Namespace: secret.Namespace, Name: secret.Name}}
+			obj.Status.Secrets = []v1alpha1.NSXSecret{{Namespace: "other-namespace", Name: "untrusted-status-secret"}}
 			require.NoError(t, s.Client.Create(ctx, secret))
 			owned := s.buildBasicTags(obj)
 			other := obj.DeepCopy()
@@ -4903,7 +4933,7 @@ func TestRestoreRealizedVerifiesCertificateTarget(t *testing.T) {
 			defer patches.Reset()
 			patches.ApplyMethod(s.NSXClient.CertificatesClient, "Importcertificate", func(_ *fakeCertificatesClient, req mpmodel.TrustObjectData) (mpmodel.CertificateList, error) {
 				require.Empty(t, tc.wantErr)
-				require.Equal(t, "persisted", *req.PemEncoded)
+				require.Equal(t, cert, *req.PemEncoded)
 				return mpmodel.CertificateList{Results: []mpmodel.Certificate{{Id: common.String("new-cert")}}}, nil
 			})
 			err := s.RestoreRealizedNSXServiceAccount(ctx, obj)
@@ -4913,31 +4943,28 @@ func TestRestoreRealizedVerifiesCertificateTarget(t *testing.T) {
 			}
 			require.NoError(t, err)
 			certID := s.PrincipalIdentityStore.GetByKey(name).(*mpmodel.PrincipalIdentity).CertificateId
-			if tc.missingCert {
-				require.Nil(t, certID)
-			} else {
-				require.NotNil(t, certID)
-				require.Equal(t, "new-cert", *certID)
-			}
+			require.NotNil(t, certID)
+			require.Equal(t, "new-cert", *certID)
 		})
 	}
 }
 
 func TestRestoreRealizedNSXServiceAccountPartialRestoreGuards(t *testing.T) {
 	for _, test := range []struct {
-		name                  string
-		piUID                 types.UID
-		otherOwnedPI, ccpOnly bool
-		ccpExistsOnNSX        bool
-		missingCert           bool
+		name           string
+		piUID          types.UID
+		ccpOnly        bool
+		ccpExistsOnNSX bool
+		missingCert    bool
+		wrongCN        bool
 	}{
 		{name: "PI owned by another account", piUID: "other-uid"},
-		{name: "conflicting PI with another owned PI", piUID: "other-uid", otherOwnedPI: true},
-		{name: "owned PI under a different name", otherOwnedPI: true},
 		{name: "CCP without PI", ccpOnly: true},
 		{name: "CCP missing from cache only", ccpExistsOnNSX: true},
 		{name: "missing Secret certificate with both resources absent", missingCert: true},
 		{name: "missing Secret certificate during partial restore", piUID: newTestServiceAccount().UID, missingCert: true},
+		{name: "status cannot authorize a legacy certificate when both resources are absent", wrongCN: true},
+		{name: "wrong CommonName during partial restore", piUID: newTestServiceAccount().UID, wrongCN: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			clearCCPConnectionCapacityFull()
@@ -4946,16 +4973,24 @@ func TestRestoreRealizedNSXServiceAccountPartialRestoreGuards(t *testing.T) {
 			s := &NSXServiceAccountService{Service: newFakeCommonService()}
 			s.SetUpStore()
 			obj := newTestServiceAccount()
-			name := "realized-account"
+			name := testClusterName(t, s, obj.UID, obj.Namespace, obj.Name)
 			obj.Status = v1alpha1.NSXServiceAccountStatus{
 				ClusterName: name,
 				Secrets:     []v1alpha1.NSXSecret{{Name: obj.Name + SecretSuffix, Namespace: obj.Namespace}},
 			}
-			secretData := map[string][]byte{SecretCertName: []byte("persisted-cert")}
+			certName := name
+			if test.wrongCN {
+				obj.Status.ClusterName = "k8scl-one-test-ns1-name1"
+				certName = obj.Status.ClusterName
+			}
+			cert, key := testServiceAccountCertificate(t, certName)
+			secretData := map[string][]byte{SecretCertName: []byte(cert), SecretKeyName: []byte(key)}
 			if test.missingCert {
 				delete(secretData, SecretCertName)
+			}
+			if test.missingCert || test.wrongCN {
 				patches := gomonkey.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Get", func(_ *fakeClusterControlPlanesClient, _, _, _ string) (model.ClusterControlPlane, error) {
-					t.Fatal("restore called NSX without a Secret certificate")
+					t.Fatal("restore called NSX with invalid Secret credentials")
 					return model.ClusterControlPlane{}, nil
 				})
 				defer patches.Reset()
@@ -4971,15 +5006,11 @@ func TestRestoreRealizedNSXServiceAccountPartialRestoreGuards(t *testing.T) {
 				}
 				require.NoError(t, s.PrincipalIdentityStore.Add(&mpmodel.PrincipalIdentity{Name: &name, Tags: common.ConvertTagsToMPTags(s.buildBasicTags(piOwner))}))
 			}
-			if test.otherOwnedPI {
-				otherName := "other-account-name"
-				require.NoError(t, s.PrincipalIdentityStore.Add(&mpmodel.PrincipalIdentity{Name: &otherName, Tags: common.ConvertTagsToMPTags(ownedTags)}))
-			}
 			// The default NSX fake reports an existing CCP. In the cache-only
 			// case, restore must detect it before changing the PI or CCP.
 			err := s.RestoreRealizedNSXServiceAccount(ctx, obj)
-			if test.missingCert {
-				require.ErrorContains(t, err, "missing tls.crt in Secret")
+			if test.missingCert || test.wrongCN {
+				require.ErrorContains(t, err, "no valid certificate and key")
 			} else if test.ccpExistsOnNSX {
 				require.EqualError(t, err, "CCP store is not synchronized")
 			} else {
@@ -5043,7 +5074,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount_RepeatedReconc
 	obj := newTestServiceAccount()
 	require.NoError(t, s.Client.Create(ctx, obj))
 
-	name := util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+	name := testClusterName(t, s, obj.UID, obj.Namespace, obj.Name)
 	piID, certID, nodeID := "pi1", "cert1", "clusterId1"
 	// attached is the certificate NSX holds for the PI, as NSX would return it.
 	var attached string
@@ -5610,7 +5641,7 @@ func TestNSXServiceAccountService_createPIAndCCP_StaleCachedPI(t *testing.T) {
 	s := &NSXServiceAccountService{Service: newFakeCommonService()}
 	s.SetUpStore()
 	obj := newTestServiceAccount()
-	name := util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+	name := testClusterName(t, s, obj.UID, obj.Namespace, obj.Name)
 	piID, nodeID, oldID, newID := "pi1", "clusterId1", "old-cert", "new-cert"
 	scope, uid := common.TagScopeNSXServiceAccountCRUID, string(obj.UID)
 	require.NoError(t, s.PrincipalIdentityStore.Add(&mpmodel.PrincipalIdentity{Name: &name, Id: &piID, CertificateId: &oldID,
@@ -5673,7 +5704,7 @@ func TestNSXServiceAccountService_createPIAndCCP_PICertificateLookup(t *testing.
 			s.SetUpStore()
 			obj := newTestServiceAccount()
 			captured := mockServiceAccountNSX(t, s, obj, true)
-			name := util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+			name := testClusterName(t, s, obj.UID, obj.Namespace, obj.Name)
 			// Give the stored PI a certificate so that it has to be looked up in NSX.
 			certID := "cert1"
 			s.PrincipalIdentityStore.GetByKey(name).(*mpmodel.PrincipalIdentity).CertificateId = &certID
@@ -5724,7 +5755,7 @@ func TestNSXServiceAccountService_createPIAndCCP_CCPCertificate(t *testing.T) {
 			s := &NSXServiceAccountService{Service: newFakeCommonService()}
 			s.SetUpStore()
 			obj := newTestServiceAccount()
-			name := util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+			name := testClusterName(t, s, obj.UID, obj.Namespace, obj.Name)
 			piID, certID, nodeID := "pi1", "cert1", "clusterId1"
 			scope, uid := common.TagScopeNSXServiceAccountCRUID, string(obj.UID)
 			// The PI already holds the certificate, so only the CCP is under test.
