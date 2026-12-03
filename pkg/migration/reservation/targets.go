@@ -142,7 +142,7 @@ func checkLinkMappings(vdn, link *unstructured.Unstructured, path string) (sets.
 		if !ok {
 			return nil, nil
 		}
-		id, _, _ := unstructured.NestedString(fields, "dvpgID")
+		id, _, _ := unstructured.NestedString(fields, "portGroupID")
 		setting, _, _ := unstructured.NestedString(fields, "portSettingPath")
 		name, ok := strings.CutPrefix(setting, path+"/port-settings/")
 		if !expected.Has(id) || mapped.Has(id) || !ok || name == "" || name == "default" ||

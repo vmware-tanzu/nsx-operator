@@ -70,7 +70,7 @@ func linkedVDN(source SourceNetwork) (*netop.VSphereDistributedNetwork, *unstruc
 			"sourceVDN":  map[string]any{"name": source.VDN},
 			"subnetPath": targetPath,
 			"dvpgMappings": []any{
-				map[string]any{"dvpgID": "dvportgroup-100", "portSettingPath": targetPath + "/port-settings/first"},
+				map[string]any{"portGroupID": "dvportgroup-100", "portSettingPath": targetPath + "/port-settings/first"},
 			},
 		},
 		"status": map[string]any{"conditions": []any{
@@ -325,6 +325,13 @@ func TestReservationGateChecksCurrentMultiDVPGLink(t *testing.T) {
 	entries, _, err := unstructured.NestedSlice(link.Object, "spec", "dvpgMappings")
 	require.NoError(t, err)
 	entries = append(entries, map[string]any{"dvpgID": "dvportgroup-200", "portSettingPath": targetPath + "/port-settings/second"})
+	require.NoError(t, unstructured.SetNestedSlice(link.Object, entries, "spec", "dvpgMappings"))
+	require.NoError(t, reader.Update(ctx, link))
+	check(types.NamespacedName{Name: source.VDN}, "VDNSubnetLinkMappingsMismatch")
+
+	second := entries[1].(map[string]any)
+	second["portGroupID"] = second["dvpgID"]
+	delete(second, "dvpgID")
 	require.NoError(t, unstructured.SetNestedSlice(link.Object, entries, "spec", "dvpgMappings"))
 	require.NoError(t, reader.Update(ctx, link))
 	iface := types.NamespacedName{Namespace: workload.owner.Namespace, Name: workload.owner.Name}
