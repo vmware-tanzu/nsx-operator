@@ -110,7 +110,7 @@ func newLink(mapping Mapping) (*unstructured.Unstructured, error) {
 			return nil, fmt.Errorf("DVPGs %q and %q share PortSetting %q", previous, id, path)
 		}
 		paths[path] = id
-		mappings = append(mappings, map[string]any{"dvpgID": id, "portSettingPath": path})
+		mappings = append(mappings, map[string]any{"portGroupID": id, "portSettingPath": path})
 	}
 	// The pinned net-operator-api module predates this CRD. Keep the wire fields
 	// aligned with the published CRD until the typed API is available upstream.
@@ -240,7 +240,7 @@ func mappedPortSettings(link *unstructured.Unstructured) map[string]string {
 		if !ok {
 			return nil
 		}
-		id, _, _ := unstructured.NestedString(entry, "dvpgID")
+		id, _, _ := unstructured.NestedString(entry, "portGroupID")
 		setting, _, _ := unstructured.NestedString(entry, "portSettingPath")
 		if _, duplicate := actual[id]; duplicate || paths[setting] {
 			return nil
