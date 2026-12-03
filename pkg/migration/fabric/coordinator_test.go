@@ -13,6 +13,7 @@ import (
 	vapierrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/vpcs"
 	"k8s.io/utils/ptr"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
@@ -58,6 +59,60 @@ type coordinatorProfiles struct {
 	projects.VpcConnectivityProfilesClient
 	objects map[string]model.VpcConnectivityProfile
 	writes  int
+}
+
+type coordinatorVPCs struct {
+	projects.VpcsClient
+	objects map[string]model.Vpc
+}
+
+func (c *coordinatorVPCs) Get(_, _, id string) (model.Vpc, error) {
+	obj, found := c.objects[id]
+	if !found {
+		return obj, vapierrors.NotFound{}
+	}
+	return obj, nil
+}
+
+func (c *coordinatorVPCs) Patch(org, project, id string, obj model.Vpc) error {
+	obj.ParentPath = ptr.To("/orgs/" + org + "/projects/" + project)
+	obj.Path = ptr.To(*obj.ParentPath + "/vpcs/" + id)
+	c.objects[id] = obj
+	return nil
+}
+
+type coordinatorAttachments struct {
+	vpcs.AttachmentsClient
+	objects map[string]model.VpcAttachment
+}
+
+func (c *coordinatorAttachments) Get(_, _, vpc, id string) (model.VpcAttachment, error) {
+	obj, found := c.objects[vpc]
+	if !found || value(obj.Id) != id {
+		return model.VpcAttachment{}, vapierrors.NotFound{}
+	}
+	return obj, nil
+}
+
+func (c *coordinatorAttachments) List(_, _, vpc string, _ *string, _, _ *bool, _ *string, _ *int64, _ *bool, _ *string) (model.VpcAttachmentListResult, error) {
+	if obj, found := c.objects[vpc]; found {
+		return model.VpcAttachmentListResult{Results: []model.VpcAttachment{obj}}, nil
+	}
+	return model.VpcAttachmentListResult{}, nil
+}
+
+func (c *coordinatorAttachments) Patch(org, project, vpc, id string, obj model.VpcAttachment) error {
+	obj.ParentPath = ptr.To("/orgs/" + org + "/projects/" + project + "/vpcs/" + vpc)
+	obj.Path = ptr.To(*obj.ParentPath + "/attachments/" + id)
+	c.objects[vpc] = obj
+	return nil
+}
+
+type sequenceIdentityResolver struct{ calls int }
+
+func (s *sequenceIdentityResolver) ResolveIdentities(context.Context, FabricPreparationRequest) (FrozenIdentities, error) {
+	s.calls++
+	return FrozenIdentities{TGWID: "tgw", ProfileID: fmt.Sprintf("profile-%d", s.calls), VPCID: "vpc"}, nil
 }
 
 func (c *coordinatorProfiles) Get(_, _, id string) (model.VpcConnectivityProfile, error) {
@@ -418,6 +473,74 @@ func TestCoordinatorRejectsConflictingCheckpointsForSharedVPC(t *testing.T) {
 	preparer.requests = nil
 	_, err = coordinator.PrepareInspected(ctx, inspection.Result{Networks: []inspection.Network{first, second}}, options)
 	require.ErrorContains(t, err, "conflicting checkpointed fabric identities")
+	require.Empty(t, preparer.blockRequests)
+	require.Empty(t, preparer.requests)
+}
+
+func TestCoordinatorDoesNotSaveConflictingNewCheckpoint(t *testing.T) {
+	first := coordinatorNetwork("first", "192.0.2.0/24", "192.0.2.10", "192.0.2.20", "")
+	second := coordinatorNetwork("second", "192.0.2.0/24", "192.0.2.30", "192.0.2.40", "")
+	first.Target.VDSUUIDs = []string{"switch", "switch-b"}
+	store := &coordinatorCheckpointStoreStub{}
+	preparer := &coordinatorPreparerStub{}
+	coordinator := PreparationCoordinator{Resolver: &sequenceIdentityResolver{}, Preparer: preparer, Checkpoints: store}
+	_, err := coordinator.PrepareInspected(context.Background(), inspection.Result{Networks: []inspection.Network{first, second}}, PreparationOptions{TransitionUID: "batch", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p"})
+	require.ErrorContains(t, err, "conflicting checkpointed fabric identities")
+	require.Len(t, store.items, 1)
+	require.Equal(t, 1, store.saves)
+	require.Empty(t, preparer.blockRequests)
+	require.Empty(t, preparer.requests)
+}
+
+func TestCoordinatorSharesGatewayAcrossVPCs(t *testing.T) {
+	ctx := context.Background()
+	blocks := &chainBlock{objs: map[string]model.IpAddressBlock{}}
+	gateway := &chainTGW{}
+	service := chainService(gateway, blocks, &chainProfile{}, &chainVPC{}, &chainAttachment{})
+	profiles := &coordinatorProfiles{objects: map[string]model.VpcConnectivityProfile{}}
+	vpcClients := &coordinatorVPCs{objects: map[string]model.Vpc{}}
+	attachments := &coordinatorAttachments{objects: map[string]model.VpcAttachment{}}
+	service.Profiles.Client = profiles
+	service.VPCs.Client = vpcClients
+	service.Attachments.Client = attachments
+	coordinator := PreparationCoordinator{Resolver: service, Preparer: service, Checkpoints: &coordinatorCheckpointStoreStub{}}
+	first := coordinatorNetwork("first", "192.0.2.0/24", "192.0.2.10", "192.0.2.20", "")
+	second := coordinatorNetwork("second", "198.51.100.0/24", "198.51.100.10", "198.51.100.20", "")
+	first.Target.VPCID = "vpc-a"
+	second.Target.VPCID = "vpc-b"
+	second.Target.VDSUUIDs = []string{"switch", "switch-b"}
+	options := PreparationOptions{TransitionUID: "batch", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p"}
+	var result InspectedPreparation
+	for i := 0; i < 40; i++ {
+		var err error
+		result, err = coordinator.PrepareInspected(ctx, inspection.Result{Networks: []inspection.Network{first, second}}, options)
+		require.NoError(t, err)
+		if result.Ready {
+			break
+		}
+	}
+	require.True(t, result.Ready)
+	require.Len(t, vpcClients.objects, 2)
+	require.Len(t, attachments.objects, 2)
+	require.Len(t, profiles.objects, 2)
+	require.Equal(t, 1, gateway.writes)
+	for _, network := range result.Networks {
+		require.Equal(t, []string{"switch", "switch-b"}, network.Request.VDS)
+	}
+	_, err := coordinator.PrepareInspected(ctx, inspection.Result{Networks: []inspection.Network{first, second}}, options)
+	require.NoError(t, err)
+	require.Equal(t, 1, gateway.writes)
+}
+
+func TestCoordinatorRejectsDifferentZoneSpansForSharedGateway(t *testing.T) {
+	first := coordinatorNetwork("first", "192.0.2.0/24", "192.0.2.10", "192.0.2.20", "")
+	second := coordinatorNetwork("second", "198.51.100.0/24", "198.51.100.10", "198.51.100.20", "")
+	second.Source.Topologies[0].ZoneIDs = []string{"zone-b"}
+	resolver := &coordinatorResolverStub{identities: FrozenIdentities{TGWID: "tgw", ProfileID: "profile", VPCID: "vpc"}}
+	preparer := &coordinatorPreparerStub{}
+	coordinator := PreparationCoordinator{Resolver: resolver, Preparer: preparer, Checkpoints: &coordinatorCheckpointStoreStub{}}
+	_, err := coordinator.PrepareInspected(context.Background(), inspection.Result{Networks: []inspection.Network{first, second}}, PreparationOptions{TransitionUID: "batch", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p"})
+	require.ErrorContains(t, err, "transit gateway tgw has conflicting zone spans")
 	require.Empty(t, preparer.blockRequests)
 	require.Empty(t, preparer.requests)
 }

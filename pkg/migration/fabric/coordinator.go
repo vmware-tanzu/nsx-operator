@@ -226,13 +226,15 @@ func (coordinator PreparationCoordinator) PrepareInspected(ctx context.Context, 
 			if identities.TGWID == "" || identities.ProfileID == "" || identities.VPCID == "" {
 				return result, fmt.Errorf("fabric resolver returned incomplete identities for topology %s", groupIdentity)
 			}
+		}
+		if previous, ok := sharedVPCIdentities[identities.VPCID]; ok && previous != identities {
+			return result, fmt.Errorf("VPC %s has conflicting checkpointed fabric identities", identities.VPCID)
+		}
+		if !found {
 			checkpoint = PreparationCheckpoint{Key: checkpointKey, PlanDigest: planDigest, Identities: &identities}
 			if _, err := coordinator.Checkpoints.Save(ctx, checkpoint, revision); err != nil {
 				return result, fmt.Errorf("persist fabric identity checkpoint for topology %s: %w", groupIdentity, err)
 			}
-		}
-		if previous, ok := sharedVPCIdentities[identities.VPCID]; ok && previous != identities {
-			return result, fmt.Errorf("VPC %s has conflicting checkpointed fabric identities", identities.VPCID)
 		}
 		sharedVPCIdentities[identities.VPCID] = identities
 		groupBlockIDs = nil
@@ -313,12 +315,12 @@ func (coordinator PreparationCoordinator) PrepareInspected(ctx context.Context, 
 	sharedZones := make(map[string][]string)
 	for _, plan := range plans {
 		zones := sourceZones(plan.networks[0])
-		if previous, ok := sharedZones[plan.identity.VPCID]; ok && !equalSet(previous, zones) {
-			return result, fmt.Errorf("VPC %s has conflicting zone spans", plan.identity.VPCID)
+		if previous, ok := sharedZones[plan.identity.TGWID]; ok && !equalSet(previous, zones) {
+			return result, fmt.Errorf("transit gateway %s has conflicting zone spans", plan.identity.TGWID)
 		}
-		sharedZones[plan.identity.VPCID] = zones
+		sharedZones[plan.identity.TGWID] = zones
 		for _, network := range plan.networks {
-			sharedVDS[plan.identity.VPCID] = append(sharedVDS[plan.identity.VPCID], network.Target.VDSUUIDs...)
+			sharedVDS[plan.identity.TGWID] = append(sharedVDS[plan.identity.TGWID], network.Target.VDSUUIDs...)
 		}
 		for _, block := range plan.blocks {
 			key := block.request.IPBlockScope
@@ -337,7 +339,7 @@ func (coordinator PreparationCoordinator) PrepareInspected(ctx context.Context, 
 		for j := range plans[i].blocks {
 			block := &plans[i].blocks[j]
 			block.request.IPBlockAllowedIPs = append([]IPRange(nil), sharedBlocks[block.request.IPBlockScope].request.IPBlockAllowedIPs...)
-			block.request.VDS = sortedUnique(sharedVDS[plans[i].identity.VPCID])
+			block.request.VDS = sortedUnique(sharedVDS[plans[i].identity.TGWID])
 		}
 	}
 
@@ -382,7 +384,7 @@ func (coordinator PreparationCoordinator) PrepareInspected(ctx context.Context, 
 			request.IPBlockAllowedIPs = append([]IPRange(nil), block.request.IPBlockAllowedIPs...)
 			request.IPBlockExcludedIPs = append([]IPRange(nil), block.request.IPBlockExcludedIPs...)
 			request.IPBlockReservationsComplete = options.ReservationsComplete
-			request.VDS = sortedUnique(sharedVDS[identities.VPCID])
+			request.VDS = sortedUnique(sharedVDS[identities.TGWID])
 			requests = append(requests, request)
 		}
 
