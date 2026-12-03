@@ -22,11 +22,13 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/utils/keymutex"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -66,6 +68,8 @@ var (
 	principalAlreadyExistsCode = int64(2039)
 
 	proxyLabels = map[string]string{"mgmt-proxy.antrea-nsx.vmware.com": ""}
+	// Reconciliation and garbage collection can operate on the same Secret and NSX identity.
+	accountLocks = keymutex.NewHashed(64)
 )
 
 type NSXServiceAccountService struct {
@@ -122,8 +126,12 @@ func evaluateSecretOwnership(secret *v1.Secret, obj *v1alpha1.NSXServiceAccount)
 		if ref.UID == obj.UID {
 			return secretOwnedByCurrentCR
 		}
-		if (ref.Kind == kind || ref.Kind == "NSXServiceAccount") && ref.Name == obj.Name {
-			return secretOwnedByOlderCR
+		if len(secret.OwnerReferences) == 1 && ref.UID != "" &&
+			(ref.Kind == kind || ref.Kind == "NSXServiceAccount") && ref.Name == obj.Name {
+			gv, err := schema.ParseGroupVersion(ref.APIVersion)
+			if err == nil && gv.Group == v1alpha1.SchemeGroupVersion.Group {
+				return secretOwnedByOlderCR
+			}
 		}
 	}
 	return secretOwnedByOther
@@ -144,22 +152,30 @@ func validateServiceAccountSecretIdentity(secret *v1.Secret, obj *v1alpha1.NSXSe
 }
 
 // reusableServiceAccountCertificate validates credentials before reusing them on a retry.
-// TODO: Also validate the subject against util.DefaultSubject, allowing only
-// CommonName to differ, and require CommonName to equal normalizedClusterName.
-func reusableServiceAccountCertificate(secret *v1.Secret, rotate bool, now time.Time) bool {
+func reusableServiceAccountCertificate(secret *v1.Secret, normalizedClusterName string, rotate bool, now time.Time) bool {
 	pair, err := tls.X509KeyPair(secret.Data[SecretCertName], secret.Data[SecretKeyName])
-	if err != nil || len(pair.Certificate) == 0 {
+	if err != nil || len(pair.Certificate) != 1 {
 		return false
 	}
 	cert, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil || now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
+	if err != nil || cert.Subject.CommonName != normalizedClusterName || now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
+		return false
+	}
+	// Require a single common name so consumers cannot interpret the subject differently.
+	commonNames := 0
+	for _, attribute := range cert.Subject.Names {
+		if attribute.Type.Equal([]int{2, 5, 4, 3}) {
+			commonNames++
+		}
+	}
+	if commonNames != 1 {
 		return false
 	}
 	return !rotate || !now.AddDate(0, 0, util.DefaultRotateDays).After(cert.NotAfter)
 }
 
 // ensureServiceAccountSecret persists usable credentials before NSX is updated.
-func (s *NSXServiceAccountService) ensureServiceAccountSecret(ctx context.Context, obj *v1alpha1.NSXServiceAccount, normalizedClusterName string) (*v1.Secret, error) {
+func (s *NSXServiceAccountService) ensureServiceAccountSecret(ctx context.Context, obj *v1alpha1.NSXServiceAccount, normalizedClusterName string, rotate bool) (*v1.Secret, error) {
 	secretName := obj.Name + SecretSuffix
 	secretNamespace := obj.Namespace
 
@@ -186,14 +202,21 @@ func (s *NSXServiceAccountService) ensureServiceAccountSecret(ctx context.Contex
 		ownership := evaluateSecretOwnership(existingSecret, obj)
 		switch ownership {
 		case secretOwnedByCurrentCR:
-			rotate := obj.Spec.EnableCertRotation && s.NSXClient.NSXCheckVersion(nsx.ServiceAccountCertRotation)
-			if reusableServiceAccountCertificate(existingSecret, rotate, time.Now()) {
+			if reusableServiceAccountCertificate(existingSecret, normalizedClusterName, rotate, time.Now()) {
 				cert = string(existingSecret.Data[SecretCertName])
 				key = string(existingSecret.Data[SecretKeyName])
 			}
 		case secretOwnedByOlderCR:
+			currentAccount := &v1alpha1.NSXServiceAccount{}
+			if err := s.Client.Get(ctx, client.ObjectKeyFromObject(obj), currentAccount); err != nil {
+				return nil, err
+			}
+			if currentAccount.UID != obj.UID || !currentAccount.DeletionTimestamp.IsZero() ||
+				currentAccount.CreationTimestamp.Before(&existingSecret.CreationTimestamp) {
+				return nil, fmt.Errorf("cannot confirm that Secret %s/%s belongs to an older NSXServiceAccount", secretNamespace, secretName)
+			}
 			log.Info("Deleting stale secret belonging to older NSXServiceAccount CR", "secret", secretName, "namespace", secretNamespace)
-			if err := s.Client.Delete(ctx, existingSecret, client.Preconditions{UID: &existingSecret.UID}); err != nil && !errors.IsNotFound(err) {
+			if err := s.Client.Delete(ctx, existingSecret, client.Preconditions{UID: &existingSecret.UID, ResourceVersion: &existingSecret.ResourceVersion}); err != nil && !errors.IsNotFound(err) {
 				return nil, fmt.Errorf("failed to delete stale secret %s/%s: %w", secretNamespace, secretName, err)
 			}
 			return nil, fmt.Errorf("stale secret %s/%s was deleted, retrying reconcile", secretNamespace, secretName)
@@ -233,34 +256,44 @@ func (s *NSXServiceAccountService) ensureServiceAccountSecret(ctx context.Contex
 		Data: map[string][]byte{SecretCertName: []byte(cert), SecretKeyName: []byte(key), CAName: s.NSXConfig.GetCACert()},
 	}
 	if foundExistingSecret {
-		// Preserve an existing CA when no replacement CA is configured.
-		if len(desiredSecret.Data[CAName]) == 0 {
-			if ca, exists := existingSecret.Data[CAName]; exists {
-				desiredSecret.Data[CAName] = ca
-			}
-		}
-		if !reflect.DeepEqual(existingSecret.Data, desiredSecret.Data) || !reflect.DeepEqual(existingSecret.OwnerReferences, desiredSecret.OwnerReferences) {
-			err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				latestSecret := &v1.Secret{}
-				if err := s.Client.Get(ctx, types.NamespacedName{Name: secretName, Namespace: secretNamespace}, latestSecret); err != nil {
-					return err
-				}
-				if err := validateServiceAccountSecretIdentity(latestSecret, obj, existingSecret.UID); err != nil {
-					return err
-				}
-				latestSecret.OwnerReferences = desiredSecret.OwnerReferences
-				latestSecret.Data = desiredSecret.Data
-				if err := s.Client.Update(ctx, latestSecret); err != nil {
-					return err
-				}
-				desiredSecret = latestSecret
-				return nil
-			})
-			if err != nil {
-				return nil, err
-			}
-		} else {
+		configuredCA := desiredSecret.Data[CAName]
+		if bytes.Equal(existingSecret.Data[SecretCertName], desiredSecret.Data[SecretCertName]) &&
+			bytes.Equal(existingSecret.Data[SecretKeyName], desiredSecret.Data[SecretKeyName]) &&
+			(len(configuredCA) == 0 || bytes.Equal(existingSecret.Data[CAName], configuredCA)) {
 			return existingSecret, nil
+		}
+		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			latestSecret := &v1.Secret{}
+			if err := s.Client.Get(ctx, types.NamespacedName{Name: secretName, Namespace: secretNamespace}, latestSecret); err != nil {
+				return err
+			}
+			if err := validateServiceAccountSecretIdentity(latestSecret, obj, existingSecret.UID); err != nil {
+				return err
+			}
+			certData, keyData := desiredSecret.Data[SecretCertName], desiredSecret.Data[SecretKeyName]
+			// Prefer a valid pair written since our initial read. Keep other
+			// data and owner references from the latest Secret intact.
+			if (!bytes.Equal(latestSecret.Data[SecretCertName], existingSecret.Data[SecretCertName]) ||
+				!bytes.Equal(latestSecret.Data[SecretKeyName], existingSecret.Data[SecretKeyName])) &&
+				reusableServiceAccountCertificate(latestSecret, normalizedClusterName, rotate, time.Now()) {
+				certData, keyData = latestSecret.Data[SecretCertName], latestSecret.Data[SecretKeyName]
+			}
+			if latestSecret.Data == nil {
+				latestSecret.Data = make(map[string][]byte)
+			}
+			latestSecret.Data[SecretCertName] = certData
+			latestSecret.Data[SecretKeyName] = keyData
+			if len(configuredCA) > 0 {
+				latestSecret.Data[CAName] = configuredCA
+			}
+			if err := s.Client.Update(ctx, latestSecret); err != nil {
+				return err
+			}
+			desiredSecret = latestSecret
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 	} else if err := s.Client.Create(ctx, desiredSecret); err != nil {
 		// AlreadyExists can follow a cache miss. Requeue without overwriting the
@@ -283,24 +316,23 @@ func (s *NSXServiceAccountService) managerHosts() ([]string, error) {
 	return hosts, nil
 }
 
+func lockServiceAccount(key types.NamespacedName) func() {
+	id := key.String()
+	accountLocks.LockKey(id)
+	return func() { _ = accountLocks.UnlockKey(id) }
+}
+
 func (s *NSXServiceAccountService) CreateOrUpdateNSXServiceAccount(ctx context.Context, obj *v1alpha1.NSXServiceAccount) error {
+	defer lockServiceAccount(client.ObjectKeyFromObject(obj))()
 	managerHosts, err := s.managerHosts()
 	if err != nil {
 		return err
 	}
-
-	// TODO: Serialize credential changes per account with garbage-collection
-	// certificate rotation in ValidateAndUpdateRealizedNSXServiceAccount. Secret
-	// conflict retries alone cannot coordinate changes to the Secret, PI and CCP.
-	clusterName := s.getClusterName(string(obj.UID), obj.Namespace, obj.Name)
-	normalizedClusterName := util.NormalizeId(clusterName)
-	// TODO: Use WCPConfig.NSXTProject as project when WCPConfig.EnableWCPVPCNetwork is true
-	project := s.NSXConfig.CoeConfig.Cluster
-	vpcName := obj.Namespace + "-default-vpc"
-	// In antreaNSXOnly mode this VPC-shaped path serves as a synthetic NSX scope.
-	// The PI role binding and CCP registration use the same path, and restore
-	// reuses it from status.vpcPath.
-	vpcPath := fmt.Sprintf("/orgs/default/projects/%s/vpcs/%s", util.NormalizeId(project), vpcName)
+	normalizedClusterName, err := s.getClusterName(obj.UID, obj.Namespace, obj.Name)
+	if err != nil {
+		return err
+	}
+	vpcPath := s.serviceAccountVPCPath(obj.Namespace)
 
 	// get proxy
 	proxyEndpoints, err := s.getProxyEndpoints(ctx, obj)
@@ -308,7 +340,8 @@ func (s *NSXServiceAccountService) CreateOrUpdateNSXServiceAccount(ctx context.C
 		return err
 	}
 
-	secret, err := s.ensureServiceAccountSecret(ctx, obj, normalizedClusterName)
+	rotate := obj.Spec.EnableCertRotation && s.NSXClient.NSXCheckVersion(nsx.ServiceAccountCertRotation)
+	secret, err := s.ensureServiceAccountSecret(ctx, obj, normalizedClusterName, rotate)
 	if err != nil {
 		return err
 	}
@@ -356,94 +389,183 @@ func (s *NSXServiceAccountService) CreateOrUpdateNSXServiceAccount(ctx context.C
 // RestoreRealizedNSXServiceAccount restores missing PI/CCP resources for a realized
 // NSXServiceAccount, including a PI left behind by a failed CCP restore.
 func (s *NSXServiceAccountService) RestoreRealizedNSXServiceAccount(ctx context.Context, obj *v1alpha1.NSXServiceAccount) error {
-	normalizedClusterName := obj.Status.ClusterName
-
-	// check PI and CCP is missing
-	hasPI := len(s.PrincipalIdentityStore.GetByIndex(common.TagScopeNSXServiceAccountCRUID, string(obj.UID))) > 0
-	hasCCP := len(s.ClusterControlPlaneStore.GetByIndex(common.TagScopeNSXServiceAccountCRUID, string(obj.UID))) > 0
-	piObj := s.PrincipalIdentityStore.GetByKey(normalizedClusterName)
-	ccpObj := s.ClusterControlPlaneStore.GetByKey(normalizedClusterName)
-	var pi *mpmodel.PrincipalIdentity
-	if piObj != nil {
-		pi = piObj.(*mpmodel.PrincipalIdentity)
-	}
-	// TODO: Generate fresh Secret credentials when recreating PI/CCP during
-	// restore instead of reusing the discovered Secret. Coordinate the new
-	// credentials with consumers as part of that separate restore enhancement.
-	// read Secret
-	if len(obj.Status.Secrets) == 0 {
-		return fmt.Errorf("realized NSXServiceAccount %s/%s has no secret in status", obj.Namespace, obj.Name)
-	}
-	secretName := obj.Status.Secrets[0].Name
-	secretNamespace := obj.Status.Secrets[0].Namespace
-	secret := &v1.Secret{}
-	if err := s.Client.Get(ctx, types.NamespacedName{Name: secretName, Namespace: secretNamespace}, secret); err != nil {
+	defer lockServiceAccount(client.ObjectKeyFromObject(obj))()
+	normalizedClusterName, err := s.getClusterName(obj.UID, obj.Namespace, obj.Name)
+	if err != nil {
 		return err
 	}
-	cert := secret.Data[SecretCertName]
 
-	if hasPI && hasCCP && piObj != nil && ccpObj != nil {
-		ccp := ccpObj.(*model.ClusterControlPlane)
-		if !principalOwnedByAccount(pi, obj.UID) || !ccpOwnedByAccount(ccp, obj.UID) {
-			return fmt.Errorf("principal identity %q or cluster control plane %q for cluster %q is not owned by NSXServiceAccount %s/%s (UID %s)",
-				ptr.Deref(pi.Id, ""), ptr.Deref(ccp.Id, ""), normalizedClusterName, obj.Namespace, obj.Name, obj.UID)
+	pi, err := s.principalForCluster(obj.UID, normalizedClusterName)
+	if err != nil {
+		return err
+	}
+	hasCCP := len(s.ClusterControlPlaneStore.GetByIndex(common.TagScopeNSXServiceAccountCRUID, string(obj.UID))) > 0
+	ccpObj := s.ClusterControlPlaneStore.GetByKey(normalizedClusterName)
+	var ccp *model.ClusterControlPlane
+	if ccpObj != nil {
+		ccp = ccpObj.(*model.ClusterControlPlane)
+	}
+	if hasCCP != (ccp != nil) {
+		return fmt.Errorf("PI/CCP doesn't match")
+	}
+	if ccp != nil && !ccpOwnedByAccount(ccp, obj.UID) {
+		return fmt.Errorf("PI or CCP for cluster %q is not owned by NSXServiceAccount UID %s", normalizedClusterName, obj.UID)
+	}
+
+	secretKey := types.NamespacedName{Namespace: obj.Namespace, Name: obj.Name + SecretSuffix}
+	secret := &v1.Secret{}
+	err = s.Client.Get(ctx, secretKey, secret)
+	if err != nil && !errors.IsNotFound(err) {
+		return err
+	}
+	ownership := evaluateSecretOwnership(secret, obj)
+	if err == nil && ownership != secretOwnedByOlderCR {
+		if err := validateServiceAccountSecretIdentity(secret, obj, ""); err != nil {
+			return err
 		}
-		if len(cert) == 0 {
-			log.Error(fmt.Errorf("missing %s in Secret %s/%s", SecretCertName, secretNamespace, secretName),
-				"Skipping principal identity certificate verification for realized NSXServiceAccount",
-				"nsxserviceaccount", client.ObjectKeyFromObject(obj), "uid", obj.UID, "cluster", normalizedClusterName)
-			return nil
+	}
+	replaceCredentials := ownership != secretOwnedByCurrentCR || !reusableServiceAccountCertificate(secret, normalizedClusterName, false, time.Now())
+	if replaceCredentials {
+		// Status cannot authorize a legacy name. It can flag an account that
+		// would need a rename before issuing replacement credentials.
+		if pi == nil && !hasCCP && s.NSXConfig.LegacyNSXServiceAccountNames[string(obj.UID)] == "" &&
+			obj.Status.ClusterName != "" && obj.Status.ClusterName != normalizedClusterName {
+			return fmt.Errorf("cannot restore NSXServiceAccount %s: no trusted NSX identity remains for the recorded cluster name %q; configure the original name in [nsx_service_account_legacy_names]",
+				client.ObjectKeyFromObject(obj), obj.Status.ClusterName)
 		}
+	}
+	if ccp == nil {
+		if requeueAfter, skip := CCPConnectionCapacityFullBackoffRequeue(time.Now()); skip {
+			log.Info("skipping NSX API calls for restore while cluster control plane connection capacity backoff is active",
+				"nsxserviceaccount", types.NamespacedName{Name: obj.Name, Namespace: obj.Namespace}, "requeueAfter", requeueAfter)
+			return CCPBackoffError{RequeueAfter: requeueAfter}
+		}
+	}
+	// Refresh a missing or potentially stale CCP. This recovers a successful
+	// write whose response was lost and supplies the revision for any update.
+	if ccp == nil || replaceCredentials || !samePEMCertificate(ptr.Deref(ccp.Certificate, ""), string(secret.Data[SecretCertName])) {
+		current, readErr := s.NSXClient.ClusterControlPlanesClient.Get(siteId, enforcementpointId, normalizedClusterName)
+		if readErr != nil {
+			readErr = nsxutil.TransNSXApiError(readErr)
+			nsxErr, isNSXError := readErr.(*nsxutil.NSXApiError)
+			if !isNSXError || nsxErr.Type() != vapierrors.ErrorType_NOT_FOUND {
+				return fmt.Errorf("read cluster control plane %q: %w", normalizedClusterName, readErr)
+			}
+			if ccp != nil {
+				if err := s.ClusterControlPlaneStore.Delete(ccp); err != nil {
+					return err
+				}
+				ccp = nil
+				if err := checkCCPCapacityBackoff(); err != nil {
+					return err
+				}
+			}
+		} else {
+			if ptr.Deref(current.Id, "") != normalizedClusterName || !ccpOwnedByAccount(&current, obj.UID) {
+				return fmt.Errorf("cluster control plane %q is not owned by NSXServiceAccount UID %s", normalizedClusterName, obj.UID)
+			}
+			if ptr.Deref(current.MarkedForDelete, false) {
+				return fmt.Errorf("cluster control plane %q is marked for deletion", normalizedClusterName)
+			}
+			if err := s.ClusterControlPlaneStore.Add(&current); err != nil {
+				return err
+			}
+			ccp = &current
+		}
+	}
+	if ccp != nil && (replaceCredentials || pi == nil) && ptr.Deref(ccp.Certificate, "") == "" {
+		return fmt.Errorf("cannot restore credentials in Secret %s: certificate for cluster control plane %q is unavailable",
+			secretKey, normalizedClusterName)
+	}
+	if replaceCredentials {
+		// Persist the replacement once. Reconcile retries reuse it if either
+		// NSX write fails or the operator restarts.
+		secret, err = s.ensureServiceAccountSecret(ctx, obj, normalizedClusterName, false)
+		if err != nil {
+			return err
+		}
+	}
+	cert := secret.Data[SecretCertName]
+	if pi != nil && ccp != nil {
 		same, err := s.piHasCertificate(pi, string(cert))
 		if err != nil {
 			return fmt.Errorf("failed to read certificate %q for principal identity %q in cluster %q: %w",
 				ptr.Deref(pi.CertificateId, ""), ptr.Deref(pi.Id, ""), normalizedClusterName, err)
 		}
 		if !same {
-			return s.updatePICert(pi, normalizedClusterName, string(cert), obj.UID)
+			if err := s.updatePICert(pi, normalizedClusterName, string(cert), obj.UID); err != nil {
+				return err
+			}
 		}
-		return nil
-	}
-	// A failed CCP update can leave a PI owned by this account in NSX and in the
-	// store. Resume that partial restore, but reject conflicting ownership and
-	// other inconsistent store states.
-	partialRestore := hasPI && pi != nil && !hasCCP && ccpObj == nil &&
-		principalOwnedByAccount(pi, obj.UID)
-	if !partialRestore && (hasPI || hasCCP || piObj != nil || ccpObj != nil) {
-		return fmt.Errorf("PI/CCP doesn't match")
-	}
-	if len(cert) == 0 {
-		return fmt.Errorf("cannot restore cluster %q for NSXServiceAccount %s: missing %s in Secret %s/%s",
-			normalizedClusterName, client.ObjectKeyFromObject(obj), SecretCertName, secretNamespace, secretName)
-	}
-
-	if requeueAfter, skip := CCPConnectionCapacityFullBackoffRequeue(time.Now()); skip {
-		log.Info("skipping NSX API calls for restore while cluster control plane connection capacity backoff is active",
-			"nsxserviceaccount", types.NamespacedName{Name: obj.Name, Namespace: obj.Namespace}, "requeueAfter", requeueAfter)
-		return CCPBackoffError{RequeueAfter: requeueAfter}
-	}
-	_, err := s.NSXClient.ClusterControlPlanesClient.Get(siteId, enforcementpointId, normalizedClusterName)
-	log.Debug("RestoreRealizedNSXServiceAccount s.NSXClient.ClusterControlPlanesClient.Get", "err", err)
-	err = nsxutil.TransNSXApiError(err)
-	if err == nil {
-		return fmt.Errorf("CCP store is not synchronized")
-	}
-	if nsxErr, ok := err.(*nsxutil.NSXApiError); ok {
-		if nsxErr.Type() != vapierrors.ErrorType_NOT_FOUND {
-			return err
+		// NSX can omit the certificate. Only write when we have observed a
+		// different certificate, since NSX rejects an unchanged CCP update.
+		if ptr.Deref(ccp.Certificate, "") != "" && !samePEMCertificate(*ccp.Certificate, string(cert)) {
+			updated := *ccp
+			certificate := string(cert)
+			updated.Certificate = &certificate
+			if _, err := s.updateClusterControlPlane(normalizedClusterName, updated); err != nil {
+				return fmt.Errorf("update certificate for cluster control plane %q: %w", normalizedClusterName, err)
+			}
 		}
-	} else {
-		return err
+		return s.repairSecretReference(ctx, obj, secretKey)
 	}
 
 	log.Info("Start to restore realized resource", "nsxserviceaccount", types.NamespacedName{Name: obj.Name, Namespace: obj.Namespace})
 
-	vpcPath := obj.Status.VPCPath
+	vpcPath := s.serviceAccountVPCPath(obj.Namespace)
+	if ccp != nil && ptr.Deref(ccp.VhcPath, "") != "" {
+		vpcPath = *ccp.VhcPath
+	}
+	if pi != nil {
+		for _, binding := range pi.RolesForPaths {
+			if binding.Path == nil || *binding.Path == "" {
+				continue
+			}
+			for _, role := range binding.Roles {
+				if ptr.Deref(role.Role, "") == vpcRole {
+					vpcPath = *binding.Path
+				}
+			}
+		}
+	}
 	existingClusterId := obj.Status.ClusterID
 
 	// restore PI and CCP
-	_, err = s.createPIAndCCP(normalizedClusterName, vpcPath, string(cert), &existingClusterId, obj)
-	return err
+	if _, err = s.createPIAndCCP(normalizedClusterName, vpcPath, string(cert), &existingClusterId, obj); err != nil {
+		return err
+	}
+	return s.repairSecretReference(ctx, obj, secretKey)
+}
+
+func (s *NSXServiceAccountService) repairSecretReference(ctx context.Context, obj *v1alpha1.NSXServiceAccount, key types.NamespacedName) error {
+	want := []v1alpha1.NSXSecret{{Namespace: key.Namespace, Name: key.Name}}
+	if reflect.DeepEqual(obj.Status.Secrets, want) {
+		return nil
+	}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &v1alpha1.NSXServiceAccount{}
+		if err := s.Client.Get(ctx, client.ObjectKeyFromObject(obj), latest); err != nil {
+			return err
+		}
+		if latest.UID != obj.UID || !latest.DeletionTimestamp.IsZero() {
+			return fmt.Errorf("NSXServiceAccount %s was replaced or is being deleted", client.ObjectKeyFromObject(obj))
+		}
+		if !reflect.DeepEqual(latest.Status.Secrets, want) {
+			latest.Status.Secrets = want
+			if err := s.Client.Status().Update(ctx, latest); err != nil {
+				return err
+			}
+		}
+		obj.ResourceVersion, obj.Status = latest.ResourceVersion, latest.Status
+		return nil
+	})
+}
+
+// Standalone Antrea–NSX uses this VPC-shaped path as a synthetic NSX
+// scope shared by the PI role binding and CCP registration.
+func (s *NSXServiceAccountService) serviceAccountVPCPath(namespace string) string {
+	// TODO: Use WCPConfig.NSXTProject when WCPConfig.EnableWCPVPCNetwork is true.
+	return fmt.Sprintf("/orgs/default/projects/%s/vpcs/%s-default-vpc", util.NormalizeId(s.NSXConfig.CoeConfig.Cluster), namespace)
 }
 
 func (s *NSXServiceAccountService) createPIAndCCP(normalizedClusterName string, vpcPath string, cert string, existingClusterId *string, obj *v1alpha1.NSXServiceAccount) (string, error) {
@@ -466,9 +588,11 @@ func (s *NSXServiceAccountService) createPIAndCCP(normalizedClusterName string, 
 			return "", err
 		}
 	}
-	// create PI
-	hasPI := len(s.PrincipalIdentityStore.GetByIndex(common.TagScopeNSXServiceAccountCRUID, string(obj.UID))) > 0
-	if piObj := s.PrincipalIdentityStore.GetByKey(normalizedClusterName); !hasPI && piObj == nil {
+	pi, err := s.principalForCluster(obj.UID, normalizedClusterName)
+	if err != nil {
+		return "", err
+	}
+	if pi == nil {
 		log.Info("Creating principal identity for NSXServiceAccount", "nsxserviceaccount", account,
 			"uid", obj.UID, "cluster", normalizedClusterName, "hasCCPForUID", hasCCP, "hasCCPForCluster", ccpObj != nil)
 		pi, err := s.NSXClient.WithCertificateClient.Create(mpmodel.PrincipalIdentityWithCertificate{
@@ -513,16 +637,7 @@ func (s *NSXServiceAccountService) createPIAndCCP(normalizedClusterName string, 
 		} else if err := s.PrincipalIdentityStore.Add(&pi); err != nil {
 			return "", err
 		}
-	} else if !hasPI != (piObj == nil) {
-		log.Error(fmt.Errorf("conflicting old PI exists"), "Failed to create PI and CCP",
-			"nsxserviceaccount", account, "uid", obj.UID, "cluster", normalizedClusterName,
-			"hasPIForUID", hasPI, "hasPIForCluster", piObj != nil)
-		return "", fmt.Errorf("old PI exists")
-	} else if hasPI && (piObj != nil) {
-		pi := piObj.(*mpmodel.PrincipalIdentity)
-		if !principalOwnedByAccount(pi, obj.UID) {
-			return "", fmt.Errorf("principal identity %q is not owned by NSXServiceAccount %s (UID %s)", normalizedClusterName, account, obj.UID)
-		}
+	} else {
 		// The cert is reused from the Secret across reconciles, so the PI may already
 		// hold it (e.g. a duplicate reconcile right after a successful one). NSX rejects
 		// importing the same certificate again with MP2038, so only update on a change.
@@ -764,29 +879,142 @@ func (s *NSXServiceAccountService) getClusterControlPlaneByNSXServiceAccountUID(
 	if err != nil {
 		return nil, err
 	}
-	for _, obj := range objs {
-		ccp := obj.(*model.ClusterControlPlane)
-		return ccp, nil
+	if len(objs) > 1 {
+		return nil, fmt.Errorf("multiple cluster control planes for NSXServiceAccount UID %s", uid)
+	}
+	if len(objs) == 1 {
+		return objs[0].(*model.ClusterControlPlane), nil
 	}
 	return nil, nil
 }
 
-func (s *NSXServiceAccountService) getPrincipalIdentityByNSXServiceAccountUID(uid string) (*mpmodel.PrincipalIdentity, error) {
+// A legacy PI can be stored under a different name from its cluster NodeId.
+func (s *NSXServiceAccountService) principalForCluster(uid types.UID, cluster string) (*mpmodel.PrincipalIdentity, error) {
+	pis, err := s.getPrincipalIdentitiesByNSXServiceAccountUID(string(uid))
+	if err != nil {
+		return nil, err
+	}
+	if len(pis) > 1 {
+		return nil, fmt.Errorf("multiple NSX identities for NSXServiceAccount UID %s", uid)
+	}
+	// Keep the collision check even when the UID index returns a legacy PI.
+	if named := s.PrincipalIdentityStore.GetByKey(cluster); named != nil && !principalOwnedByAccount(named.(*mpmodel.PrincipalIdentity), uid) {
+		return nil, fmt.Errorf("principal identity %q is not owned by NSXServiceAccount UID %s", cluster, uid)
+	}
+	if len(pis) == 0 {
+		return nil, nil
+	}
+	pi := pis[0]
+	if !principalOwnedByAccount(pi, uid) || principalClusterName(pi) != cluster {
+		return nil, fmt.Errorf("principal identity %q does not match cluster %q for NSXServiceAccount UID %s", ptr.Deref(pi.Name, ""), cluster, uid)
+	}
+	return pi, nil
+}
+
+func principalClusterName(pi *mpmodel.PrincipalIdentity) string {
+	if node := ptr.Deref(pi.NodeId, ""); node != "" {
+		return node
+	}
+	return ptr.Deref(pi.Name, "")
+}
+
+func (s *NSXServiceAccountService) getPrincipalIdentitiesByNSXServiceAccountUID(uid string) ([]*mpmodel.PrincipalIdentity, error) {
 	objs, err := s.PrincipalIdentityStore.ByIndex(common.TagScopeNSXServiceAccountCRUID, uid)
 	if err != nil {
 		return nil, err
 	}
+	pis := make([]*mpmodel.PrincipalIdentity, 0, len(objs))
 	for _, obj := range objs {
-		pi := obj.(*mpmodel.PrincipalIdentity)
-		return pi, nil
+		pis = append(pis, obj.(*mpmodel.PrincipalIdentity))
 	}
-	return nil, nil
+	return pis, nil
+}
+
+type cleanupResources struct {
+	key types.NamespacedName
+	pis []*mpmodel.PrincipalIdentity
+	ccp *model.ClusterControlPlane
+}
+
+// Cleanup can remove several PIs for one UID, but all available ownership
+// information must agree before the first deletion.
+func (s *NSXServiceAccountService) resourcesForCleanup(uid types.UID, key types.NamespacedName) (*cleanupResources, error) {
+	pis, err := s.getPrincipalIdentitiesByNSXServiceAccountUID(string(uid))
+	if err != nil {
+		return nil, err
+	}
+	ccp, err := s.getClusterControlPlaneByNSXServiceAccountUID(string(uid))
+	if err != nil {
+		return nil, err
+	}
+	checkTags := func(tags []model.Tag) error {
+		for _, tag := range tags {
+			var field *string
+			switch ptr.Deref(tag.Scope, "") {
+			case common.TagScopeNamespace:
+				field = &key.Namespace
+			case common.TagScopeNSXServiceAccountCRName:
+				field = &key.Name
+			default:
+				continue
+			}
+			value := ptr.Deref(tag.Tag, "")
+			if value == "" || (*field != "" && *field != value) {
+				return fmt.Errorf("invalid or conflicting %s tags for NSXServiceAccount UID %s", *tag.Scope, uid)
+			}
+			*field = value
+		}
+		return nil
+	}
+	if ccp != nil {
+		if !ccpOwnedByAccount(ccp, uid) {
+			return nil, fmt.Errorf("conflicting cluster control plane ownership for UID %s", uid)
+		}
+		if err := checkTags(ccp.Tags); err != nil {
+			return nil, err
+		}
+	}
+	for _, pi := range pis {
+		if !principalOwnedByAccount(pi, uid) {
+			return nil, fmt.Errorf("conflicting principal identity ownership for UID %s", uid)
+		}
+		if err := checkTags(common.ConvertMPTagsToTags(pi.Tags)); err != nil {
+			return nil, err
+		}
+	}
+	return &cleanupResources{key: key, pis: pis, ccp: ccp}, nil
+}
+
+// A previous cleanup attempt may have already removed part of the account.
+func cleanupDeleteError(err error) error {
+	err = nsxutil.TransNSXApiError(err)
+	if apiErr, ok := err.(*nsxutil.NSXApiError); ok && apiErr.Type() == vapierrors.ErrorType_NOT_FOUND {
+		return nil
+	}
+	return err
 }
 
 func (s *NSXServiceAccountService) DeleteNSXServiceAccount(ctx context.Context, namespacedName types.NamespacedName, uid types.UID) error {
+	defer lockServiceAccount(namespacedName)()
+	resources, err := s.resourcesForCleanup(uid, namespacedName)
+	if err != nil {
+		return err
+	}
+	certIDs := sets.New[string]()
+	for _, pi := range resources.pis {
+		if ptr.Deref(pi.Id, "") == "" {
+			return fmt.Errorf("principal identity %q has no ID", ptr.Deref(pi.Name, ""))
+		}
+		if id := ptr.Deref(pi.CertificateId, ""); id != "" {
+			certIDs.Insert(id)
+		}
+	}
 	isDeleteSecret := false
 	nsxsa := &v1alpha1.NSXServiceAccount{}
 	if err := s.Client.Get(ctx, namespacedName, nsxsa); err != nil {
+		if !errors.IsNotFound(err) {
+			return err
+		}
 		isDeleteSecret = true
 	} else if uid == nsxsa.UID {
 		isDeleteSecret = true
@@ -817,41 +1045,30 @@ func (s *NSXServiceAccountService) DeleteNSXServiceAccount(ctx context.Context, 
 		}
 	}
 
-	// delete ClusterControlPlane
-	ccp, err := s.getClusterControlPlaneByNSXServiceAccountUID(string(uid))
-	if err != nil {
-		log.Error(err, "failed to search ClusterControlPlaneStore by NSXServiceAccount UID", "UID", uid)
-		return err
+	if ccp := resources.ccp; ccp != nil {
+		if err := cleanupDeleteError(s.DeleteClusterControlPlane(ctx, *ccp.Id)); err != nil {
+			return fmt.Errorf("delete cluster control plane %q: %w", *ccp.Id, err)
+		}
 	}
-	if ccp != nil && ccp.Id != nil {
-		if err := s.DeleteClusterControlPlane(ctx, *ccp.Id); err != nil {
-			err = nsxutil.TransNSXApiError(err)
-			log.Error(err, "failed to delete", "ClusterControlPlane", *ccp.Id)
+	for _, pi := range resources.pis {
+		if err := cleanupDeleteError(s.NSXClient.PrincipalIdentitiesClient.Delete(*pi.Id)); err != nil {
+			return fmt.Errorf("delete principal identity %q: %w", *pi.Id, err)
+		}
+	}
+	// Several PIs can refer to the same certificate.
+	for id := range certIDs {
+		if err := cleanupDeleteError(s.NSXClient.CertificatesClient.Delete(id)); err != nil {
+			return fmt.Errorf("delete certificate %q: %w", id, err)
+		}
+	}
+	// Keep the account tags available for GC retries until all NSX deletes succeed.
+	for _, pi := range resources.pis {
+		if err := s.PrincipalIdentityStore.Delete(pi); err != nil {
 			return err
 		}
-		s.ClusterControlPlaneStore.Delete(ccp)
 	}
-
-	// delete PI
-	pi, err := s.getPrincipalIdentityByNSXServiceAccountUID(string(uid))
-	if err != nil {
-		log.Error(err, "failed to search PrincipalIdentityStore by NSXServiceAccount UID", "UID", uid)
-		return err
-	}
-	if pi != nil {
-		if err := s.NSXClient.PrincipalIdentitiesClient.Delete(*pi.Id); err != nil {
-			err = nsxutil.TransNSXApiError(err)
-			log.Error(err, "failed to delete", "PrincipalIdentity", *pi.Name)
-			return err
-		}
-		if pi.CertificateId != nil && *pi.CertificateId != "" {
-			if err := s.NSXClient.CertificatesClient.Delete(*pi.CertificateId); err != nil {
-				err = nsxutil.TransNSXApiError(err)
-				log.Error(err, "Failed to delete the certificate of the PrincipalIdentity", "PrincipalIdentity", *pi.Name, "Certificate", *pi.CertificateId)
-				return err
-			}
-		}
-		s.PrincipalIdentityStore.Delete(pi)
+	if resources.ccp != nil {
+		return s.ClusterControlPlaneStore.Delete(resources.ccp)
 	}
 	return nil
 }
@@ -862,9 +1079,12 @@ func (s *NSXServiceAccountService) DeleteNSXServiceAccount(ctx context.Context, 
 // It also updates NSXServiceAccount.Status.NSXRestoreStatus
 func (s *NSXServiceAccountService) ValidateAndUpdateRealizedNSXServiceAccount(ctx context.Context, obj *v1alpha1.NSXServiceAccount, ca []byte,
 	nsxRestoreStatus *v1alpha1.NSXRestoreStatus) error {
+	defer lockServiceAccount(client.ObjectKeyFromObject(obj))()
 
-	clusterName := s.getClusterName(string(obj.UID), obj.Namespace, obj.Name)
-	normalizedClusterName := util.NormalizeId(clusterName)
+	normalizedClusterName, err := s.getClusterName(obj.UID, obj.Namespace, obj.Name)
+	if err != nil {
+		return err
+	}
 	secretName := obj.Name + SecretSuffix
 	secretNamespace := obj.Namespace
 	secret := &v1.Secret{}
@@ -1011,20 +1231,26 @@ func (s *NSXServiceAccountService) updateClusterControlPlane(name string, ccp mo
 }
 
 func (s *NSXServiceAccountService) updatePIAndCCPCert(normalizedClusterName, uid, cert string) error {
-	hasPI := len(s.PrincipalIdentityStore.GetByIndex(common.TagScopeNSXServiceAccountCRUID, uid)) > 0
-	hasCCP := len(s.ClusterControlPlaneStore.GetByIndex(common.TagScopeNSXServiceAccountCRUID, uid)) > 0
-	piObj := s.PrincipalIdentityStore.GetByKey(normalizedClusterName)
 	ccpObj := s.ClusterControlPlaneStore.GetByKey(normalizedClusterName)
-	if !hasPI || !hasCCP || piObj == nil || ccpObj == nil {
-		return fmt.Errorf("missing PI or CCP, cluster=%s", normalizedClusterName)
+	if ccpObj == nil {
+		return fmt.Errorf("missing CCP, cluster=%s", normalizedClusterName)
 	}
-	pi := piObj.(*mpmodel.PrincipalIdentity)
 	ccp := *ccpObj.(*model.ClusterControlPlane)
-	if !principalOwnedByAccount(pi, types.UID(uid)) || !ccpOwnedByAccount(&ccp, types.UID(uid)) {
-		return fmt.Errorf("principal identity %q (name %q) or cluster control plane %q (display name %q) for cluster %q is not owned by NSXServiceAccount UID %s",
-			ptr.Deref(pi.Id, ""), ptr.Deref(pi.Name, ""), ptr.Deref(ccp.Id, ""), ptr.Deref(ccp.DisplayName, ""), normalizedClusterName, uid)
+	if !ccpOwnedByAccount(&ccp, types.UID(uid)) {
+		return fmt.Errorf("cluster control plane %q is not owned by NSXServiceAccount UID %s", normalizedClusterName, uid)
+	}
+	pi, err := s.principalForCluster(types.UID(uid), normalizedClusterName)
+	if err != nil {
+		return err
+	}
+	if pi == nil {
+		return fmt.Errorf("missing PI, cluster=%s", normalizedClusterName)
 	}
 
+	// Validate the PI before changing the CCP to avoid a partial rotation.
+	if ptr.Deref(pi.Id, "") == "" {
+		return fmt.Errorf("principal identity %q has no ID", ptr.Deref(pi.Name, ""))
+	}
 	ccp.Certificate = &cert
 	if _, err := s.updateClusterControlPlane(normalizedClusterName, ccp); err != nil {
 		return err
@@ -1289,9 +1515,10 @@ func (s *NSXServiceAccountService) updatePICert(pi *mpmodel.PrincipalIdentity, n
 	}
 	// Reject an unexpected identity in the response. The response can be
 	// partial, so retain the verified PI and merge the certificate ID and revision.
-	if (response.Name != nil && *response.Name != normalizedClusterName) || (response.Id != nil && *response.Id != *pi.Id) {
+	expectedName := ptr.Deref(pi.Name, normalizedClusterName)
+	if (response.Name != nil && *response.Name != expectedName) || (response.Id != nil && *response.Id != *pi.Id) {
 		return fmt.Errorf("certificate update returned a different principal identity (ID %q, name %q), expected ID %q and name %q",
-			ptr.Deref(response.Id, ""), ptr.Deref(response.Name, ""), *pi.Id, normalizedClusterName)
+			ptr.Deref(response.Id, ""), ptr.Deref(response.Name, ""), *pi.Id, expectedName)
 	}
 	updatedPI := *pi
 	updatedPI.CertificateId = newCertId
@@ -1320,83 +1547,65 @@ func (s *NSXServiceAccountService) ListNSXServiceAccountRealization() sets.Set[s
 	return uidSet
 }
 
-func (s *NSXServiceAccountService) GetNSXServiceAccountNameByUID(uid string) (namespacedName types.NamespacedName) {
-	pi, err := s.getPrincipalIdentityByNSXServiceAccountUID(uid)
+func (s *NSXServiceAccountService) GetNSXServiceAccountNameByUID(uid string) types.NamespacedName {
+	resources, err := s.resourcesForCleanup(types.UID(uid), types.NamespacedName{})
 	if err != nil {
-		log.Error(err, "failed to search PrincipalIdentityStore by NSXServiceAccount UID", "UID", uid)
-		return
+		log.Error(err, "Failed to resolve NSXServiceAccount for cleanup", "UID", uid)
+		return types.NamespacedName{}
 	}
-	if pi != nil {
-		for _, tag := range pi.Tags {
-			if tag.Scope != nil {
-				switch *tag.Scope {
-				case common.TagScopeNamespace:
-					namespacedName.Namespace = *tag.Tag
-				case common.TagScopeNSXServiceAccountCRName:
-					namespacedName.Name = *tag.Tag
-				}
-				if namespacedName.Name != "" && namespacedName.Namespace != "" {
-					return
-				}
-			}
-		}
-	}
-
-	ccp, err := s.getClusterControlPlaneByNSXServiceAccountUID(uid)
-	if err != nil {
-		log.Error(err, "failed to search ClusterControlPlaneStore by NSXServiceAccount UID", "UID", uid)
-		return
-	}
-	if ccp != nil {
-		for _, tag := range ccp.Tags {
-			if tag.Scope != nil {
-				switch *tag.Scope {
-				case common.TagScopeNamespace:
-					namespacedName.Namespace = *tag.Tag
-				case common.TagScopeNSXServiceAccountCRName:
-					namespacedName.Name = *tag.Tag
-				}
-				if namespacedName.Name != "" && namespacedName.Namespace != "" {
-					return
-				}
-			}
-		}
-	}
-	return
+	return resources.key
 }
 
-// getNormalizedClusterNameByUID returns the normalized cluster name of an existing NSXServiceAccount,
-// parsed from its PrincipalIdentity NodeId or ClusterControlPlane Id. It returns "" if neither exists.
-// NSXServiceAccount.Status.ClusterName is deliberately not used because users can modify it.
-func (s *NSXServiceAccountService) getNormalizedClusterNameByUID(uid string) string {
-	pi, err := s.getPrincipalIdentityByNSXServiceAccountUID(uid)
+// getClusterName reuses a verified NSX identity to preserve legacy names.
+// For accounts without NSX resources, prefer the configured legacy name, then
+// derive the canonical name from the CR and Supervisor.
+func (s *NSXServiceAccountService) getClusterName(uid types.UID, namespace, name string) (string, error) {
+	pis, err := s.PrincipalIdentityStore.ByIndex(common.TagScopeNSXServiceAccountCRUID, string(uid))
 	if err != nil {
-		log.Error(err, "failed to search PrincipalIdentityStore by NSXServiceAccount UID", "UID", uid)
-		return ""
+		return "", err
 	}
-	if pi != nil && pi.NodeId != nil && *pi.NodeId != "" {
-		return *pi.NodeId
+	ccps, err := s.ClusterControlPlaneStore.ByIndex(common.TagScopeNSXServiceAccountCRUID, string(uid))
+	if err != nil {
+		return "", err
+	}
+	if len(pis) > 1 || len(ccps) > 1 {
+		return "", fmt.Errorf("multiple NSX identities for NSXServiceAccount UID %s", uid)
 	}
 
-	ccp, err := s.getClusterControlPlaneByNSXServiceAccountUID(uid)
-	if err != nil {
-		log.Error(err, "failed to search ClusterControlPlaneStore by NSXServiceAccount UID", "UID", uid)
-		return ""
+	var piName, ccpName string
+	if len(pis) == 1 {
+		pi := pis[0].(*mpmodel.PrincipalIdentity)
+		if !principalOwnedByAccount(pi, uid) {
+			return "", fmt.Errorf("principal identity is not owned by NSXServiceAccount UID %s", uid)
+		}
+		piName = principalClusterName(pi)
+		if piName == "" {
+			return "", fmt.Errorf("principal identity for NSXServiceAccount UID %s has no name", uid)
+		}
 	}
-	if ccp != nil && ccp.Id != nil {
-		return *ccp.Id
+	if len(ccps) == 1 {
+		ccp := ccps[0].(*model.ClusterControlPlane)
+		if !ccpOwnedByAccount(ccp, uid) {
+			return "", fmt.Errorf("cluster control plane is not owned by NSXServiceAccount UID %s", uid)
+		}
+		ccpName = ptr.Deref(ccp.Id, "")
+		if ccpName == "" {
+			return "", fmt.Errorf("cluster control plane for NSXServiceAccount UID %s has no ID", uid)
+		}
 	}
-	return ""
-}
-
-// getClusterName reuses the cluster name of an existing PI/CCP of the NSXServiceAccount so that
-// existing NSX objects keep their names (e.g. legacy names using "-" as delimiter). Otherwise it
-// generates a new name.
-func (s *NSXServiceAccountService) getClusterName(uid, namespace, name string) string {
-	if clusterName := s.getNormalizedClusterNameByUID(uid); clusterName != "" {
-		return clusterName
+	if piName != "" && ccpName != "" && piName != ccpName {
+		return "", fmt.Errorf("principal identity name %q and cluster control plane ID %q disagree for NSXServiceAccount UID %s", piName, ccpName, uid)
 	}
-	return fmt.Sprintf("%s_%s_%s", s.NSXConfig.CoeConfig.Cluster, namespace, name)
+	if piName != "" {
+		return piName, nil
+	}
+	if ccpName != "" {
+		return ccpName, nil
+	}
+	if legacyName := s.NSXConfig.LegacyNSXServiceAccountNames[string(uid)]; legacyName != "" {
+		return legacyName, nil
+	}
+	return util.NormalizeId(fmt.Sprintf("%s_%s_%s", s.NSXConfig.CoeConfig.Cluster, namespace, name)), nil
 }
 
 func GenerateNSXServiceAccountConditions(existingConditions []metav1.Condition, generation int64, realizedStatus metav1.ConditionStatus, realizedReason string, message string) []metav1.Condition {

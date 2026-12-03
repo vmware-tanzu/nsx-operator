@@ -463,7 +463,8 @@ func (r *NSXServiceAccountReconciler) garbageCollector(nsxServiceAccountUIDSet s
 		log.Debug("gc collects NSXServiceAccount CR", "UID", nsxServiceAccountUID)
 		namespacedName := r.Service.GetNSXServiceAccountNameByUID(nsxServiceAccountUID)
 		if namespacedName.Namespace == "" || namespacedName.Name == "" {
-			log.Info("gc cannot get namespace/name, skip", "namespace", namespacedName.Namespace, "name", namespacedName.Name, "uid", nsxServiceAccountUID)
+			gcErrorCount++
+			log.Info("gc cannot resolve NSXServiceAccount for cleanup", "namespace", namespacedName.Namespace, "name", namespacedName.Name, "uid", nsxServiceAccountUID)
 			continue
 		}
 		r.StatusUpdater.IncreaseDeleteTotal()
