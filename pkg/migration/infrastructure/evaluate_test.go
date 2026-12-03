@@ -48,26 +48,33 @@ func (snat *evaluationSNAT) Ensure(_ context.Context, _ *api.ControlPlaneNetwork
 }
 
 type evaluationDVPGValidator struct {
-	calls  int
-	result DVPGValidationResult
-	err    error
+	calls      int
+	result     DVPGValidationResult
+	err        error
+	topologies []inspection.Topology
 }
 
-func (validator *evaluationDVPGValidator) Validate(context.Context, string, int64, []inspection.Network) (DVPGValidationResult, error) {
+func (validator *evaluationDVPGValidator) Validate(_ context.Context, _ string, _ int64, topologies []inspection.Topology) (DVPGValidationResult, error) {
 	validator.calls++
+	validator.topologies = topologies
 	return validator.result, validator.err
 }
 
 func TestEvaluateHandlerWaitsForDHCPInputBeforeReservingSNAT(t *testing.T) {
 	resource := evaluationTransition()
 	snat := &evaluationSNAT{}
+	topology := inspection.Topology{VCenterUUID: "vc-1", SwitchID: "dvs-1", PortGroupID: "dvpg-dhcp"}
+	validator := &evaluationDVPGValidator{}
 	handler := EvaluateHandler{Scope: evaluationScope{}, Inspector: evaluationInspector{result: inspection.Result{
-		RequiredInputs: []api.RequiredInput{{FieldName: "spec.networkConfiguration.controlPlaneAndServiceDHCPNetworks[vdnName=cp-network]", Description: "Supply DHCP network details"}},
-	}}, DVPGValidator: &evaluationDVPGValidator{}, SNAT: snat}
+		SourceTopologies: []inspection.Topology{topology},
+		RequiredInputs:   []api.RequiredInput{{FieldName: "spec.networkConfiguration.controlPlaneAndServiceDHCPNetworks[vdnName=cp-network]", Description: "Supply DHCP network details"}},
+	}}, DVPGValidator: validator, SNAT: snat}
 
 	result, err := handler.Reconcile(context.Background(), evaluationRequest(resource))
 	require.NoError(t, err)
 	require.Equal(t, transition.OutcomeNeedsInput, result.Outcome)
+	require.Equal(t, []inspection.Topology{topology}, validator.topologies)
+	require.True(t, meta.IsStatusConditionTrue(resource.Status.Conditions, ConditionDVPGConversionValidated))
 	require.Equal(t, 0, snat.calls)
 	require.Len(t, resource.Status.RequiredInputs, 1)
 	require.Empty(t, resource.Status.LBSNATIPAllocations)
@@ -145,8 +152,9 @@ func TestEvaluateHandlerRecordsAcceptedSourceReservation(t *testing.T) {
 	resource := evaluationTransition()
 	snat := &evaluationSNAT{}
 	handler := EvaluateHandler{Scope: evaluationScope{}, Inspector: evaluationInspector{result: inspection.Result{
-		Networks: []inspection.Network{{Source: inspection.Source{VDNName: "cp-network"}}},
-		LBSNAT:   &inspection.LBSNATDecision{Selection: inspection.AllocateFromBackendNetwork, AllocationSource: "dvportgroup-1"},
+		SourceTopologies: []inspection.Topology{{VCenterUUID: "vc-1", SwitchID: "dvs-1", PortGroupID: "dvpg-1"}},
+		Networks:         []inspection.Network{{Source: inspection.Source{VDNName: "cp-network"}}},
+		LBSNAT:           &inspection.LBSNATDecision{Selection: inspection.AllocateFromBackendNetwork, AllocationSource: "dvportgroup-1"},
 	}}, DVPGValidator: &evaluationDVPGValidator{}, SNAT: snat}
 
 	result, err := handler.Reconcile(context.Background(), evaluationRequest(resource))
@@ -166,8 +174,9 @@ func TestEvaluateHandlerWaitsForDVPGCompatibilityBeforeSNAT(t *testing.T) {
 	handler := EvaluateHandler{
 		Scope: evaluationScope{},
 		Inspector: evaluationInspector{result: inspection.Result{
-			Networks: []inspection.Network{{Source: inspection.Source{VDNName: "cp-network"}}},
-			LBSNAT:   &inspection.LBSNATDecision{Selection: inspection.AllocateFromBackendNetwork, AllocationSource: "dvportgroup-1"},
+			SourceTopologies: []inspection.Topology{{VCenterUUID: "vc-1", SwitchID: "dvs-1", PortGroupID: "dvpg-1"}},
+			Networks:         []inspection.Network{{Source: inspection.Source{VDNName: "cp-network"}}},
+			LBSNAT:           &inspection.LBSNATDecision{Selection: inspection.AllocateFromBackendNetwork, AllocationSource: "dvportgroup-1"},
 		}},
 		DVPGValidator: validator,
 		SNAT:          snat,
@@ -191,12 +200,9 @@ func TestEvaluateHandlerReusesFinishedDVPGValidationWhileSNATIsPending(t *testin
 	handler := EvaluateHandler{
 		Scope: evaluationScope{},
 		Inspector: evaluationInspector{result: inspection.Result{
-			Networks: []inspection.Network{{Source: inspection.Source{
-				VDNName: "cp-network", Topologies: []inspection.Topology{{
-					VCenterUUID: "vc-1", SwitchID: "dvs-1", PortGroupID: "dvpg-1",
-				}},
-			}}},
-			LBSNAT: &inspection.LBSNATDecision{Selection: inspection.AllocateFromBackendNetwork, AllocationSource: "dvpg-1"},
+			SourceTopologies: []inspection.Topology{{VCenterUUID: "vc-1", SwitchID: "dvs-1", PortGroupID: "dvpg-1"}},
+			Networks:         []inspection.Network{{Source: inspection.Source{VDNName: "cp-network"}}},
+			LBSNAT:           &inspection.LBSNATDecision{Selection: inspection.AllocateFromBackendNetwork, AllocationSource: "dvpg-1"},
 		}},
 		DVPGValidator: NSXDVPGCompatibilityValidator{API: validationAPI, ComputeManagerID: "cm-1", VCenterUUID: "vc-1"},
 		SNAT:          snat,
@@ -223,7 +229,7 @@ func TestEvaluateHandlerReusesFinishedDVPGValidationWhileSNATIsPending(t *testin
 	require.NoError(t, err)
 	require.Equal(t, transition.OutcomeSucceeded, result.Outcome)
 	require.Len(t, validationAPI.updated, 1)
-	require.Equal(t, []string{*workflow.Id}, validationAPI.deleted)
+	require.Empty(t, validationAPI.deleted, "defer deletion until Evaluate status is persisted")
 }
 
 func TestEvaluateHandlerRejectsIncompatibleDVPGBeforeSNAT(t *testing.T) {
@@ -232,8 +238,9 @@ func TestEvaluateHandlerRejectsIncompatibleDVPGBeforeSNAT(t *testing.T) {
 	handler := EvaluateHandler{
 		Scope: evaluationScope{},
 		Inspector: evaluationInspector{result: inspection.Result{
-			Networks: []inspection.Network{{Source: inspection.Source{VDNName: "cp-network"}}},
-			LBSNAT:   &inspection.LBSNATDecision{Selection: inspection.AllocateFromBackendNetwork, AllocationSource: "dvportgroup-1"},
+			SourceTopologies: []inspection.Topology{{VCenterUUID: "vc-1", SwitchID: "dvs-1", PortGroupID: "dvpg-1"}},
+			Networks:         []inspection.Network{{Source: inspection.Source{VDNName: "cp-network"}}},
+			LBSNAT:           &inspection.LBSNATDecision{Selection: inspection.AllocateFromBackendNetwork, AllocationSource: "dvportgroup-1"},
 		}},
 		DVPGValidator: &evaluationDVPGValidator{result: DVPGValidationResult{Problems: []string{"DVPG workload is unsupported"}}},
 		SNAT:          snat,
@@ -250,8 +257,9 @@ func TestEvaluateHandlerRunsAfterDurableActionCheckpoint(t *testing.T) {
 	resource.Status = &api.ControlPlaneNetworkTransitionStatus{}
 	snat := &evaluationSNAT{}
 	handler := EvaluateHandler{Scope: evaluationScope{}, Inspector: evaluationInspector{result: inspection.Result{
-		Networks: []inspection.Network{{Source: inspection.Source{VDNName: "cp-network"}}},
-		LBSNAT:   &inspection.LBSNATDecision{Selection: inspection.AllocateFromBackendNetwork, AllocationSource: "dvportgroup-1"},
+		SourceTopologies: []inspection.Topology{{VCenterUUID: "vc-1", SwitchID: "dvs-1", PortGroupID: "dvpg-1"}},
+		Networks:         []inspection.Network{{Source: inspection.Source{VDNName: "cp-network"}}},
+		LBSNAT:           &inspection.LBSNATDecision{Selection: inspection.AllocateFromBackendNetwork, AllocationSource: "dvportgroup-1"},
 	}}, DVPGValidator: &evaluationDVPGValidator{}, SNAT: snat}
 	engine := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{{Stage: transition.Infrastructure, Action: api.ActionEvaluate}: handler}}
 

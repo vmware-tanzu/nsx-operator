@@ -13,6 +13,8 @@ import (
 
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -83,12 +85,16 @@ func (handler RuntimeEvaluateHandler) ReconcileResources(ctx context.Context, re
 	if err != nil {
 		return false, err
 	}
-	if evaluating && state.Generation == resource.Generation {
+	superseded := !evaluating || state.Generation != resource.Generation
+	completed, retryDVPGs := recordedEvaluateOutcome(resource)
+	if !superseded && !completed && !retryDVPGs {
 		return false, nil
 	}
-	pending, err := handler.deleteUnacceptedAllocations(ctx, resource)
-	if pending || err != nil {
-		return pending, err
+	if superseded || completed {
+		pending, err := handler.deleteUnacceptedAllocations(ctx, resource)
+		if pending || err != nil {
+			return pending, err
+		}
 	}
 	if len(state.Workflows) > 0 {
 		clients, err := handler.LoadClients(ctx)
@@ -103,10 +109,54 @@ func (handler RuntimeEvaluateHandler) ReconcileResources(ctx context.Context, re
 			return false, err
 		}
 	}
-	if !evaluating {
+	switch {
+	case !evaluating || completed:
 		return false, patchEvaluateResources(ctx, handler.KubernetesClient, resource, nil)
+	case superseded:
+		return false, patchEvaluateResources(ctx, handler.KubernetesClient, resource, &evaluateResources{Generation: resource.Generation})
+	default:
+		if len(state.Workflows) == 0 {
+			return false, nil
+		}
+		state.Workflows = nil
+		return false, patchEvaluateResources(ctx, handler.KubernetesClient, resource, &state)
 	}
-	return false, patchEvaluateResources(ctx, handler.KubernetesClient, resource, &evaluateResources{Generation: resource.Generation})
+}
+
+// Clean up completed workflows only after the controller has persisted the
+// outcome. A partial deletion can then retry without restarting validation.
+func recordedEvaluateOutcome(resource *api.ControlPlaneNetworkTransition) (completed, retryDVPGs bool) {
+	status := resource.Status
+	if status == nil || status.LastAction != api.ActionEvaluate || status.ActionGeneration != resource.Generation ||
+		status.ObservedGeneration != resource.Generation {
+		return false, false
+	}
+	if status.ActionState == api.ActionStateSucceeded {
+		return true, false
+	}
+	validation := meta.FindStatusCondition(status.Conditions, ConditionDVPGConversionValidated)
+	return false, status.ActionState == api.ActionStateFailed && validation != nil &&
+		validation.ObservedGeneration == resource.Generation && validation.Status == metav1.ConditionFalse
+}
+
+func (handler RuntimeEvaluateHandler) trackWorkflows(ctx context.Context, resource *api.ControlPlaneNetworkTransition, ids []string) error {
+	state, err := readEvaluateResources(resource)
+	if err != nil {
+		return err
+	}
+	if state.Generation != resource.Generation {
+		return fmt.Errorf("Evaluate resource tracking is not initialized for this generation")
+	}
+	count := len(state.Workflows)
+	for _, id := range ids {
+		if !slices.Contains(state.Workflows, id) {
+			state.Workflows = append(state.Workflows, id)
+		}
+	}
+	if len(state.Workflows) == count {
+		return nil
+	}
+	return patchEvaluateResources(ctx, handler.KubernetesClient, resource, &state)
 }
 
 func (handler RuntimeEvaluateHandler) deleteUnacceptedAllocations(ctx context.Context, resource *api.ControlPlaneNetworkTransition) (bool, error) {

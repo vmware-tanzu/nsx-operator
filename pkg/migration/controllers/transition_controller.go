@@ -158,6 +158,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 			return ctrl.Result{}, fmt.Errorf("persisting transition status: %w", err)
 		}
 	}
+	// The successful status checkpoint owns the accepted SNAT address.
+	// Schedule cleanup only after that checkpoint has been persisted.
+	if result.Outcome == transition.OutcomeSucceeded && r.Stage == transition.Infrastructure && action == api.ActionEvaluate &&
+		r.EvaluateResources != nil && obj.GetAnnotations()[infrastructure.EvaluateResourcesAnnotation] != "" {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
 	return ctrl.Result{RequeueAfter: result.RequeueAfter}, reconcileErr
 }
 

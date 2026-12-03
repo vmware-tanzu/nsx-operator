@@ -4,6 +4,7 @@
 package infrastructure
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -11,12 +12,14 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	stdErrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	policyclient "github.com/vmware/vsphere-automation-sdk-go/runtime/protocol/client"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"k8s.io/utils/ptr"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/inspection"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
@@ -57,12 +60,10 @@ func TestNSXDVPGCompatibilityValidatorCreatesWorkflowAfterNotFound(t *testing.T)
 	api, err := NewNSXDVPGValidationAPI(&nsx.Client{RestConnector: connector})
 	require.NoError(t, err)
 	validator := NSXDVPGCompatibilityValidator{API: api, ComputeManagerID: "cm-1", VCenterUUID: "vc-1"}
-	networks := []inspection.Network{{Source: inspection.Source{Topologies: []inspection.Topology{{
-		VCenterUUID: "vc-1", SwitchID: "dvs-1", PortGroupID: "dvpg-1",
-	}}}}}
+	topologies := []inspection.Topology{{VCenterUUID: "vc-1", SwitchID: "dvs-1", PortGroupID: "dvpg-1"}}
 
 	for range 2 {
-		result, err := validator.Validate(context.Background(), "transition-uid", 7, networks)
+		result, err := validator.Validate(context.Background(), "transition-uid", 7, topologies)
 		require.NoError(t, err)
 		require.True(t, result.InProgress)
 		require.EqualValues(t, 1, createCalls.Load())
@@ -151,18 +152,14 @@ func (api *fakeDVPGValidationAPI) Delete(id string) error {
 func TestNSXDVPGCompatibilityValidatorStartsOneValidationPerVDS(t *testing.T) {
 	api := &fakeDVPGValidationAPI{workflows: make(map[string]*model.DvpgToSubnetWorkflow)}
 	validator := NSXDVPGCompatibilityValidator{API: api, ComputeManagerID: "cm-1", VCenterUUID: "vc-1"}
-	networks := []inspection.Network{
-		{Source: inspection.Source{Topologies: []inspection.Topology{
-			{VCenterUUID: "vc-1", SwitchID: "dvs-1", PortGroupID: "dvpg-1"},
-			{VCenterUUID: "vc-1", SwitchID: "dvs-1", PortGroupID: "dvpg-2"},
-		}}},
-		{Source: inspection.Source{Topologies: []inspection.Topology{
-			{VCenterUUID: "vc-1", SwitchID: "dvs-2", PortGroupID: "dvpg-3"},
-			{VCenterUUID: "vc-1", SwitchID: "dvs-1", PortGroupID: "dvpg-1"},
-		}}},
+	topologies := []inspection.Topology{
+		{VCenterUUID: "vc-1", SwitchID: "dvs-1", PortGroupID: "dvpg-1"},
+		{VCenterUUID: "vc-1", SwitchID: "dvs-1", PortGroupID: "dvpg-2"},
+		{VCenterUUID: "vc-1", SwitchID: "dvs-2", PortGroupID: "dvpg-3"},
+		{VCenterUUID: "vc-1", SwitchID: "dvs-1", PortGroupID: "dvpg-1"},
 	}
 
-	result, err := validator.Validate(context.Background(), "transition-uid", 7, networks)
+	result, err := validator.Validate(context.Background(), "transition-uid", 7, topologies)
 	require.NoError(t, err)
 	require.True(t, result.InProgress)
 	require.Len(t, api.updated, 2)
@@ -173,18 +170,20 @@ func TestNSXDVPGCompatibilityValidatorStartsOneValidationPerVDS(t *testing.T) {
 	require.Equal(t, "cm-1:dvs-1", *workflow.VdsRef)
 	require.Len(t, workflow.DvpgSpec, 2)
 
-	firstID, secondID := *workflow.Id, *api.updated[1].Id
-	workflow.WorkflowState = &model.DvpgToSubnetWorkflowState{Status: ptr.To("FAILED")}
+	var logs bytes.Buffer
+	ctx := logf.IntoContext(t.Context(), funcr.New(func(_, args string) { logs.WriteString(args) }, funcr.Options{}))
+	workflow.WorkflowState = &model.DvpgToSubnetWorkflowState{Status: ptr.To("FAILED"), Errors: []string{"upstream workflow diagnostics"}}
 	api.updated[1].WorkflowState = &model.DvpgToSubnetWorkflowState{Status: ptr.To("IN_PROGRESS")}
-	result, err = validator.Validate(context.Background(), "transition-uid", 7, networks)
+	result, err = validator.Validate(ctx, "transition-uid", 7, topologies)
 	require.NoError(t, err)
 	require.True(t, result.InProgress)
 	require.Equal(t, []string{"DVPG validation failed for VDS cm-1:dvs-1"}, result.Problems)
-	require.Nil(t, result.cleanup)
+	require.Contains(t, logs.String(), "upstream workflow diagnostics")
+	require.Contains(t, logs.String(), *workflow.Id)
 	require.Empty(t, api.deleted)
 
 	api.updated[1].WorkflowState.Status = ptr.To("FAILED")
-	result, err = validator.Validate(context.Background(), "transition-uid", 7, networks)
+	result, err = validator.Validate(ctx, "transition-uid", 7, topologies)
 	require.NoError(t, err)
 	require.False(t, result.InProgress)
 	require.Equal(t, []string{
@@ -193,29 +192,23 @@ func TestNSXDVPGCompatibilityValidatorStartsOneValidationPerVDS(t *testing.T) {
 	}, result.Problems)
 	require.Len(t, api.updated, 2)
 	require.Empty(t, api.deleted)
-	require.NoError(t, result.deleteWorkflows(context.Background()))
-	require.ElementsMatch(t, []string{firstID, secondID}, api.deleted)
 }
 
 func TestNSXDVPGCompatibilityValidatorRejectsUnresolvedTopology(t *testing.T) {
 	api := &fakeDVPGValidationAPI{workflows: make(map[string]*model.DvpgToSubnetWorkflow)}
 	validator := NSXDVPGCompatibilityValidator{API: api, ComputeManagerID: "cm-1", VCenterUUID: "vc-1"}
 
-	_, err := validator.Validate(context.Background(), "transition-uid", 7, []inspection.Network{{
-		Source: inspection.Source{VDNName: "workload-network"},
-	}})
-	require.ErrorContains(t, err, `VDN "workload-network" has no resolved DVPG topology`)
+	_, err := validator.Validate(t.Context(), "transition-uid", 7, []inspection.Topology{{PortGroupID: "dvpg-1"}})
+	require.ErrorContains(t, err, `DVPG "dvpg-1" is missing vCenter, VDS or DVPG identity`)
 	require.Empty(t, api.updated)
 }
 
 func TestNSXDVPGCompatibilityValidatorReportsUnsupportedDVPG(t *testing.T) {
 	api := &fakeDVPGValidationAPI{workflows: make(map[string]*model.DvpgToSubnetWorkflow), results: make(map[string][]model.DvpgValidationResult)}
 	validator := NSXDVPGCompatibilityValidator{API: api, ComputeManagerID: "cm-1", VCenterUUID: "vc-1"}
-	networks := []inspection.Network{{Source: inspection.Source{Topologies: []inspection.Topology{{
-		VCenterUUID: "vc-1", SwitchID: "dvs-1", PortGroupID: "dvpg-1",
-	}}}}}
+	topologies := []inspection.Topology{{VCenterUUID: "vc-1", SwitchID: "dvs-1", PortGroupID: "dvpg-1"}}
 
-	first, err := validator.Validate(context.Background(), "transition-uid", 7, networks)
+	first, err := validator.Validate(context.Background(), "transition-uid", 7, topologies)
 	require.NoError(t, err)
 	require.True(t, first.InProgress)
 	workflowID := validationWorkflowID("transition-uid", 7, dvpgValidationGroup{
@@ -228,12 +221,11 @@ func TestNSXDVPGCompatibilityValidatorReportsUnsupportedDVPG(t *testing.T) {
 		DvpgRef:       ptr.To("cm-1:dvpg-1"),
 	}}
 
-	result, err := validator.Validate(context.Background(), "transition-uid", 7, networks)
+	result, err := validator.Validate(context.Background(), "transition-uid", 7, topologies)
 	require.NoError(t, err)
 	require.False(t, result.InProgress)
 	require.Equal(t, []string{"DVPG workload-network is not supported for conversion"}, result.Problems)
-	require.NoError(t, result.deleteWorkflows(context.Background()))
-	require.Equal(t, []string{workflowID}, api.deleted)
+	require.Empty(t, api.deleted)
 }
 
 func TestDVPGValidationFindingsRequireOneResultPerRequestedDVPG(t *testing.T) {

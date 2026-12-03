@@ -66,23 +66,13 @@ type ControlPlaneInspector interface {
 
 // DVPGCompatibilityValidator runs NSX's read-only DVPG VALIDATION phase.
 type DVPGCompatibilityValidator interface {
-	Validate(context.Context, string, int64, []inspection.Network) (DVPGValidationResult, error)
+	Validate(context.Context, string, int64, []inspection.Topology) (DVPGValidationResult, error)
 }
 
 type DVPGValidationResult struct {
 	InProgress bool
 	Problems   []string
 	Warnings   []string
-	// cleanup is ready once all workflows finish. Evaluate keeps the workflows
-	// while another check can still require a retry of this generation.
-	cleanup func(context.Context) error
-}
-
-func (result DVPGValidationResult) deleteWorkflows(ctx context.Context) error {
-	if result.cleanup == nil {
-		return nil
-	}
-	return result.cleanup(ctx)
 }
 
 // SourceSNAT ensures the one source reservation selected by inspection. The
@@ -119,8 +109,9 @@ func (handler EvaluateHandler) Reconcile(ctx context.Context, request transition
 	findings, inspectionErr := handler.Inspector.InspectControlPlane(ctx, resource, vDNs, workloadTopologies...)
 	var validation DVPGValidationResult
 	var validationErr error
-	if inspectionErr == nil && len(findings.Networks) > 0 {
-		validation, validationErr = handler.DVPGValidator.Validate(ctx, string(resource.UID), request.Generation, findings.Networks)
+	hasSourceDVPGs := len(findings.SourceTopologies) > 0
+	if inspectionErr == nil && hasSourceDVPGs {
+		validation, validationErr = handler.DVPGValidator.Validate(ctx, string(resource.UID), request.Generation, findings.SourceTopologies)
 		findings.Problems = append(findings.Problems, validation.Problems...)
 		findings.Warnings = append(findings.Warnings, validation.Warnings...)
 	}
@@ -132,7 +123,7 @@ func (handler EvaluateHandler) Reconcile(ctx context.Context, request transition
 		reportEvaluationPreview(inspection.Result{}, request.Status, request.Generation)
 		return transition.Result{}, logEvaluationFailure(ctx, "source network inspection failed; inspect NetworkInputsValidated", inspectionErr)
 	}
-	reportDVPGValidation(validation, validationErr, len(findings.Networks) > 0, &request.Status.Conditions, request.Generation)
+	reportDVPGValidation(validation, validationErr, hasSourceDVPGs, &request.Status.Conditions, request.Generation)
 	reportEvaluationPreview(findings, request.Status, request.Generation)
 	if validationErr != nil {
 		return transition.Result{}, logEvaluationFailure(ctx, "DVPG conversion compatibility validation failed", validationErr)
@@ -143,19 +134,16 @@ func (handler EvaluateHandler) Reconcile(ctx context.Context, request transition
 	if validation.InProgress {
 		return transition.Result{Outcome: transition.OutcomeInProgress, RequeueAfter: 5 * time.Second}, nil
 	}
-	if len(findings.Problems) > 0 || len(findings.RequiredInputs) > 0 {
-		if err := validation.deleteWorkflows(ctx); err != nil {
-			return transition.Result{}, logEvaluationFailure(ctx, "NSX DVPG validation cleanup failed", err)
-		}
-		if len(findings.Problems) > 0 {
-			return transition.Result{}, fmt.Errorf("source network configuration is incompatible; inspect NetworkInputsValidated")
-		}
+	if len(findings.Problems) > 0 {
+		return transition.Result{}, fmt.Errorf("source network configuration is incompatible; inspect NetworkInputsValidated")
+	}
+	if len(findings.RequiredInputs) > 0 {
 		return transition.Result{Outcome: transition.OutcomeNeedsInput}, nil
 	}
 	if len(findings.MissingZones) > 0 {
 		return transition.Result{Outcome: transition.OutcomeInProgress, RequeueAfter: 30 * time.Second}, nil
 	}
-	if !findings.Ready() || findings.LBSNAT == nil {
+	if !findings.Ready() || !hasSourceDVPGs || findings.LBSNAT == nil {
 		return transition.Result{}, fmt.Errorf("source evaluation returned no usable network or LB SNAT decision")
 	}
 	allocation, ready, err := handler.SNAT.Ensure(ctx, resource, *findings.LBSNAT)
@@ -166,9 +154,6 @@ func (handler EvaluateHandler) Reconcile(ctx context.Context, request transition
 		return transition.Result{Outcome: transition.OutcomeInProgress, RequeueAfter: 5 * time.Second}, nil
 	}
 	resource.Status.LBSNATIPAllocations = []api.IPAllocationStatus{allocation}
-	if err := validation.deleteWorkflows(ctx); err != nil {
-		return transition.Result{}, logEvaluationFailure(ctx, "NSX DVPG validation cleanup failed", err)
-	}
 	return transition.Result{Outcome: transition.OutcomeSucceeded}, nil
 }
 

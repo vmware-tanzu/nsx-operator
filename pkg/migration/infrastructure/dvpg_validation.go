@@ -18,6 +18,7 @@ import (
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	nsxWorkflows "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/workflows"
 	"k8s.io/utils/ptr"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/inspection"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
@@ -111,7 +112,6 @@ type NSXDVPGCompatibilityValidator struct {
 	ComputeManagerID string
 	VCenterUUID      string
 	TrackWorkflows   func(context.Context, []string) error
-	ForgetWorkflows  func(context.Context, []string) error
 }
 
 type dvpgValidationGroup struct {
@@ -119,14 +119,14 @@ type dvpgValidationGroup struct {
 	dvpgs  map[string]struct{}
 }
 
-func (validator NSXDVPGCompatibilityValidator) Validate(ctx context.Context, transitionUID string, generation int64, networks []inspection.Network) (DVPGValidationResult, error) {
+func (validator NSXDVPGCompatibilityValidator) Validate(ctx context.Context, transitionUID string, generation int64, topologies []inspection.Topology) (DVPGValidationResult, error) {
 	if validator.API == nil || transitionUID == "" {
 		return DVPGValidationResult{}, fmt.Errorf("DVPG validation API and transition UID are required")
 	}
 	if validator.ComputeManagerID == "" || validator.VCenterUUID == "" {
 		return DVPGValidationResult{}, fmt.Errorf("NSX compute manager and vCenter identities are required for DVPG validation")
 	}
-	groups, err := validator.groupDVPGs(networks)
+	groups, err := validator.groupDVPGs(topologies)
 	if err != nil {
 		return DVPGValidationResult{}, err
 	}
@@ -168,11 +168,9 @@ func (validator NSXDVPGCompatibilityValidator) Validate(ctx context.Context, tra
 			outcome.InProgress = true
 			continue
 		case "FAILED":
-			failures := workflowFailure(workflow)
-			if len(failures) == 0 {
-				failures = []string{fmt.Sprintf("DVPG validation failed for VDS %s", group.vdsRef)}
-			}
-			outcome.Problems = append(outcome.Problems, failures...)
+			logf.FromContext(ctx).Error(fmt.Errorf("NSX validation workflow failed"), "DVPG validation failed",
+				"workflowID", workflowID, "vdsRef", group.vdsRef, "nsxErrors", workflow.WorkflowState.Errors)
+			outcome.Problems = append(outcome.Problems, fmt.Sprintf("DVPG validation failed for VDS %s", group.vdsRef))
 		case "SUCCESS":
 			results, err := validator.API.ListResults(workflowID)
 			if err != nil {
@@ -185,17 +183,6 @@ func (validator NSXDVPGCompatibilityValidator) Validate(ctx context.Context, tra
 			return outcome, newEvaluationDiagnostic("NSX returned an unknown DVPG validation workflow status", nil)
 		}
 	}
-	if !outcome.InProgress {
-		outcome.cleanup = func(ctx context.Context) error {
-			if err := validator.deleteWorkflows(ctx, workflowIDs); err != nil {
-				return err
-			}
-			if validator.ForgetWorkflows != nil {
-				return validator.ForgetWorkflows(ctx, workflowIDs)
-			}
-			return nil
-		}
-	}
 	return outcome, nil
 }
 
@@ -203,39 +190,22 @@ func workflowDiagnostic(message, workflowID, vdsRef string, err error) error {
 	return newEvaluationDiagnostic(message, fmt.Errorf("workflow %q for VDS %q: %w", workflowID, vdsRef, err))
 }
 
-func (validator NSXDVPGCompatibilityValidator) deleteWorkflows(ctx context.Context, workflowIDs []string) error {
-	for _, workflowID := range workflowIDs {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := validator.API.Delete(workflowID); err != nil && !isNSXNotFound(err) {
-			return newEvaluationDiagnostic("could not delete a completed NSX validation workflow", fmt.Errorf("workflow %q: %w", workflowID, nsxutil.TransNSXApiError(err)))
-		}
-	}
-	return nil
-}
-
-func (validator NSXDVPGCompatibilityValidator) groupDVPGs(networks []inspection.Network) ([]dvpgValidationGroup, error) {
+func (validator NSXDVPGCompatibilityValidator) groupDVPGs(topologies []inspection.Topology) ([]dvpgValidationGroup, error) {
 	groupsByVDS := make(map[string]*dvpgValidationGroup)
-	for _, network := range networks {
-		if len(network.Source.Topologies) == 0 {
-			return nil, fmt.Errorf("VDN %q has no resolved DVPG topology", network.Source.VDNName)
+	for _, topology := range topologies {
+		if topology.VCenterUUID == "" || topology.SwitchID == "" || topology.PortGroupID == "" {
+			return nil, fmt.Errorf("DVPG %q is missing vCenter, VDS or DVPG identity", topology.PortGroupID)
 		}
-		for _, topology := range network.Source.Topologies {
-			if topology.VCenterUUID == "" || topology.SwitchID == "" || topology.PortGroupID == "" {
-				return nil, fmt.Errorf("DVPG %q is missing vCenter, VDS or DVPG identity", topology.PortGroupID)
-			}
-			if topology.VCenterUUID != validator.VCenterUUID {
-				return nil, fmt.Errorf("DVPG %q does not belong to the resolved source vCenter", topology.PortGroupID)
-			}
-			vdsRef := validator.ComputeManagerID + ":" + topology.SwitchID
-			group := groupsByVDS[vdsRef]
-			if group == nil {
-				group = &dvpgValidationGroup{vdsRef: vdsRef, dvpgs: make(map[string]struct{})}
-				groupsByVDS[vdsRef] = group
-			}
-			group.dvpgs[validator.ComputeManagerID+":"+topology.PortGroupID] = struct{}{}
+		if topology.VCenterUUID != validator.VCenterUUID {
+			return nil, fmt.Errorf("DVPG %q does not belong to the resolved source vCenter", topology.PortGroupID)
 		}
+		vdsRef := validator.ComputeManagerID + ":" + topology.SwitchID
+		group := groupsByVDS[vdsRef]
+		if group == nil {
+			group = &dvpgValidationGroup{vdsRef: vdsRef, dvpgs: make(map[string]struct{})}
+			groupsByVDS[vdsRef] = group
+		}
+		group.dvpgs[validator.ComputeManagerID+":"+topology.PortGroupID] = struct{}{}
 	}
 	if len(groupsByVDS) == 0 {
 		return nil, fmt.Errorf("no source DVPGs are available for conversion validation")
@@ -339,13 +309,6 @@ func appendValidationFindings(outcome *DVPGValidationResult, group dvpgValidatio
 		}
 	}
 	return nil
-}
-
-func workflowFailure(workflow *model.DvpgToSubnetWorkflow) []string {
-	if workflow.WorkflowState == nil {
-		return nil
-	}
-	return append([]string(nil), workflow.WorkflowState.Errors...)
 }
 
 func isNSXNotFound(err error) bool {
