@@ -18,6 +18,7 @@ import (
 	policyclient "github.com/vmware/vsphere-automation-sdk-go/runtime/protocol/client"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -30,13 +31,17 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
 )
 
-func TestEvaluateResourcesCleanUpOnGenerationChangeAndDeletion(t *testing.T) {
-	for _, deleting := range []bool{false, true} {
-		testName := "generation changed"
-		if deleting {
-			testName = "transition deleted"
-		}
-		t.Run(testName, func(t *testing.T) {
+func TestEvaluateResourcesCleanUp(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		deleting         bool
+		validationFailed bool
+	}{
+		{name: "generation changed"},
+		{name: "transition deleted", deleting: true},
+		{name: "DVPG validation failed", validationFailed: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			ctx := t.Context()
 			resource := evaluationTransition()
 			uid, generation := string(resource.UID), resource.Generation
@@ -73,6 +78,13 @@ func TestEvaluateResourcesCleanUpOnGenerationChangeAndDeletion(t *testing.T) {
 			resource.Status.LBSNATIPAllocations = []api.IPAllocationStatus{{
 				IPAddress: accepted.Spec.RequestedIP, AllocationRef: &api.NamespacedName{Namespace: accepted.Namespace, Name: accepted.Name},
 			}}
+			if test.validationFailed {
+				resource.Status.ActionState = api.ActionStateFailed
+				resource.Status.ObservedGeneration = generation
+				meta.SetStatusCondition(&resource.Status.Conditions, metav1.Condition{
+					Type: ConditionDVPGConversionValidated, Status: metav1.ConditionFalse, ObservedGeneration: generation,
+				})
+			}
 			scheme := runtime.NewScheme()
 			require.NoError(t, api.AddToScheme(scheme))
 			require.NoError(t, netop.AddToScheme(scheme))
@@ -82,9 +94,9 @@ func TestEvaluateResourcesCleanUpOnGenerationChangeAndDeletion(t *testing.T) {
 			require.NoError(t, patchEvaluateResources(ctx, kubeClient, resource, &evaluateResources{
 				Generation: generation, Workflows: []string{workflowID, foreignWorkflowID}, VIPPool: "old", NextVIP: 1,
 			}))
-			if deleting {
+			if test.deleting {
 				require.NoError(t, kubeClient.Delete(ctx, resource))
-			} else {
+			} else if !test.validationFailed {
 				resource.Generation++
 				require.NoError(t, kubeClient.Update(ctx, resource))
 			}
@@ -97,23 +109,31 @@ func TestEvaluateResourcesCleanUpOnGenerationChangeAndDeletion(t *testing.T) {
 			}
 			inProgress, err := handler.ReconcileResources(ctx, resource)
 			require.NoError(t, err)
-			require.True(t, inProgress)
-			require.True(t, apierrors.IsNotFound(kubeClient.Get(ctx, client.ObjectKeyFromObject(pending), pending)))
-			inProgress, err = handler.ReconcileResources(ctx, resource)
-			require.NoError(t, err)
+			if test.validationFailed {
+				require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(pending), pending))
+			} else {
+				require.True(t, inProgress)
+				require.True(t, apierrors.IsNotFound(kubeClient.Get(ctx, client.ObjectKeyFromObject(pending), pending)))
+				inProgress, err = handler.ReconcileResources(ctx, resource)
+				require.NoError(t, err)
+			}
 			require.False(t, inProgress)
 			require.EqualValues(t, 1, deleted.Load())
 			require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(accepted), accepted))
 			require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(foreign), foreign))
 			err = kubeClient.Get(ctx, key, resource)
-			if deleting {
+			if test.deleting {
 				require.True(t, apierrors.IsNotFound(err))
 				return
 			}
 			require.NoError(t, err)
 			state, err := readEvaluateResources(resource)
 			require.NoError(t, err)
-			require.Equal(t, evaluateResources{Generation: generation + 1}, state)
+			if test.validationFailed {
+				require.Equal(t, evaluateResources{Generation: generation, VIPPool: "old", NextVIP: 1}, state)
+			} else {
+				require.Equal(t, evaluateResources{Generation: generation + 1}, state)
+			}
 		})
 	}
 }

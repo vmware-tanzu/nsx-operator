@@ -6,7 +6,6 @@ package infrastructure
 import (
 	"context"
 	"fmt"
-	"slices"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -125,10 +124,7 @@ func (handler RuntimeEvaluateHandler) Reconcile(ctx context.Context, request tra
 			ComputeManagerID: resolvedSource.NSXComputeManagerID,
 			VCenterUUID:      resolvedSource.VCenterInstanceUUID,
 			TrackWorkflows: func(ctx context.Context, ids []string) error {
-				return handler.updateTrackedWorkflows(ctx, resource, ids, true)
-			},
-			ForgetWorkflows: func(ctx context.Context, ids []string) error {
-				return handler.updateTrackedWorkflows(ctx, resource, ids, false)
+				return handler.trackWorkflows(ctx, resource, ids)
 			},
 		},
 		SNAT: NetOperatorSNAT{
@@ -142,32 +138,6 @@ func (handler RuntimeEvaluateHandler) Reconcile(ctx context.Context, request tra
 		err = identity.RecordResolvedSourceContext(resource.Status, resolvedSource, request.Generation)
 	}
 	return result, err
-}
-
-func (handler RuntimeEvaluateHandler) updateTrackedWorkflows(ctx context.Context, resource *api.ControlPlaneNetworkTransition, ids []string, add bool) error {
-	state, err := readEvaluateResources(resource)
-	if err != nil {
-		return err
-	}
-	if state.Generation != resource.Generation {
-		return fmt.Errorf("Evaluate resource tracking is not initialized for this generation")
-	}
-	oldIDs := slices.Clone(state.Workflows)
-	if add {
-		for _, id := range ids {
-			if !slices.Contains(state.Workflows, id) {
-				state.Workflows = append(state.Workflows, id)
-			}
-		}
-	} else {
-		state.Workflows = slices.DeleteFunc(state.Workflows, func(id string) bool {
-			return slices.Contains(ids, id)
-		})
-	}
-	if slices.Equal(oldIDs, state.Workflows) {
-		return nil
-	}
-	return patchEvaluateResources(ctx, handler.KubernetesClient, resource, &state)
 }
 
 func identityUnavailable(ctx context.Context, request transition.Request, message string, err error) (transition.Result, error) {

@@ -84,7 +84,7 @@ func TestRuntimeEvaluateRecordsIdentityAfterDVPGValidationAndSNAT(t *testing.T) 
 			vdsRef: vdsRef, dvpgs: map[string]struct{}{dvpgRef: {}},
 		})
 		workflowPath := "/policy/api/v1/workflows/" + workflowID
-		var workflowCreated, workflowDeleted, rejectWorkflow, loseSourceIdentity atomic.Bool
+		var workflowCreated, workflowDeleted, rejectWorkflow, rejectCleanup, loseSourceIdentity atomic.Bool
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch r.URL.Path {
@@ -116,7 +116,7 @@ func TestRuntimeEvaluateRecordsIdentityAfterDVPGValidationAndSNAT(t *testing.T) 
 				_, _ = fmt.Fprintf(w, `{"results":[{"dvpg_ref":%q,"compatibility":"SUPPORTED"}]}`, dvpgRef)
 			case workflowPath:
 				switch {
-				case r.Method == http.MethodGet && !workflowCreated.Load():
+				case r.Method == http.MethodGet && (!workflowCreated.Load() || workflowDeleted.Load()):
 					w.WriteHeader(http.StatusNotFound)
 					_, _ = w.Write([]byte(`{"error_code":600,"error_message":"workflow not found"}`))
 				case r.Method == http.MethodPut:
@@ -133,8 +133,13 @@ func TestRuntimeEvaluateRecordsIdentityAfterDVPGValidationAndSNAT(t *testing.T) 
 					assert.True(t, workflowCreated.CompareAndSwap(false, true), "retry must reuse the workflow")
 					fallthrough
 				case r.Method == http.MethodGet:
-					_, _ = fmt.Fprintf(w, `{"id":%q,"resource_type":"DvpgToSubnetWorkflow","workflow_state":{"status":"SUCCESS"}}`, workflowID)
+					_, _ = fmt.Fprintf(w, `{"id":%q,"resource_type":"DvpgToSubnetWorkflow","desired_state":"VALIDATION","vds_ref":%q,"dvpg_spec":[{"dvpg_ref":%q}],"workflow_state":{"status":"SUCCESS"}}`, workflowID, vdsRef, dvpgRef)
 				case r.Method == http.MethodDelete:
+					if rejectCleanup.Load() {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = w.Write([]byte(`{"error_code":12345,"error_message":"injected NSX cleanup failure"}`))
+						return
+					}
 					workflowDeleted.Store(true)
 					w.WriteHeader(http.StatusNoContent)
 				default:
@@ -221,9 +226,30 @@ func TestRuntimeEvaluateRecordsIdentityAfterDVPGValidationAndSNAT(t *testing.T) 
 		require.Nil(t, resource.Status.ResolvedSourceContext)
 		require.Empty(t, resource.Status.LBSNATIPAllocations)
 
-		result, err = handler.Reconcile(ctx, evaluationRequest(resource))
+		engine := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{
+			{Stage: transition.Infrastructure, Action: api.ActionEvaluate}: handler,
+		}}
+		result, err = engine.Reconcile(ctx, evaluationRequest(resource))
 		require.NoError(t, err)
 		require.Equal(t, transition.OutcomeSucceeded, result.Outcome)
+		require.False(t, workflowDeleted.Load())
+		key := client.ObjectKeyFromObject(resource)
+		live := &api.ControlPlaneNetworkTransition{}
+		require.NoError(t, kubeClient.Get(ctx, key, live))
+		_, err = handler.ReconcileResources(ctx, live)
+		require.NoError(t, err)
+		require.False(t, workflowDeleted.Load(), "cleanup must wait for persisted Evaluate status")
+
+		require.NoError(t, kubeClient.Status().Update(ctx, resource))
+		rejectCleanup.Store(true)
+		_, err = handler.ReconcileResources(ctx, resource)
+		require.ErrorContains(t, err, "injected NSX cleanup failure")
+		require.NoError(t, kubeClient.Get(ctx, key, resource))
+		require.Equal(t, api.ActionStateSucceeded, resource.Status.ActionState)
+		require.False(t, workflowDeleted.Load())
+		rejectCleanup.Store(false)
+		_, err = handler.ReconcileResources(ctx, resource)
+		require.NoError(t, err)
 		require.True(t, workflowDeleted.Load())
 		state, err = readEvaluateResources(resource)
 		require.NoError(t, err)

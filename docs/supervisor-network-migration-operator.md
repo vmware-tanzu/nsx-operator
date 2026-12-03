@@ -364,8 +364,8 @@ Before Evaluate can succeed, the handler submits every discovered DVPG on one
 VDS together in a single NSX `DvpgToSubnetWorkflow` validation request. It
 reports unsupported DVPGs as problems, partial compatibility and warnings as
 warnings, and resumes an in-progress validation using a deterministic workflow
-ID. Missing DHCP values are reported through the shared inspection status
-contract. The handler also applies the Supervisor LB SNAT policy and uses a
+ID. Evaluate checks DVPG compatibility even when DHCP inputs are missing and
+reports those inputs through the shared inspection status contract. The handler also applies the Supervisor LB SNAT policy and uses a
 stable Net Operator `IPAddressAllocation` request so retries reuse one source
 address; the single ControlPlane transition owns that allocation.
 
@@ -377,9 +377,11 @@ override is supplied, then verifies the ID against vCenter. Evaluate uses
 `spec.nsxProjectID` when set and the NSX `default` project when omitted, matching
 the infrastructure prerequisite checks.
 
-The controller records outstanding validation workflow IDs before creating them.
-When the Evaluate generation changes or the transition is deleted, it removes
-the recorded workflows and unaccepted source allocations. An allocation already
+The controller records validation workflow IDs before creating them and retains
+the workflows while Evaluate waits for DHCP inputs. It removes recorded
+workflows after persisting a successful Evaluate, before retrying a failed DVPG
+validation, or when the Evaluate request changes or is deleted. Cleanup after
+success or a superseded request also removes unaccepted source allocations. An allocation already
 accepted in status is retained because it can back the migrated load balancer.
 When the FLB VIP ranges constrain allocation, the handler records its probe
 position across retries and deletes each rejected allocation before continuing.
