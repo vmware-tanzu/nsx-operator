@@ -11,6 +11,7 @@ import (
 
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -271,19 +272,21 @@ func (c sourceNetworkCache) resolve(ctx context.Context, reader client.Reader, r
 		return cached, nil
 	}
 	var network netop.Network
-	if err := reader.Get(ctx, ref, &network); err != nil {
+	err := reader.Get(ctx, ref, &network)
+	if err != nil && !apierrors.IsNotFound(err) {
 		return resolvedNetwork{}, fmt.Errorf("reading source Network %s: %w", ref, err)
 	}
 	p := network.Spec.ProviderRef
-	if network.Spec.Type != netop.NetworkTypeVDS || p.APIGroup != netop.GroupName || p.Kind != "VSphereDistributedNetwork" || p.Name == "" || p.Namespace != "" || (p.APIVersion != "" && p.APIVersion != "v1alpha1" && p.APIVersion != netop.SchemeGroupVersion.String()) || network.UID == "" || !network.DeletionTimestamp.IsZero() {
+	if apierrors.IsNotFound(err) || network.Spec.Type != netop.NetworkTypeVDS || p.APIGroup != netop.GroupName || p.Kind != "VSphereDistributedNetwork" || p.Name == "" || p.Namespace != "" || (p.APIVersion != "" && p.APIVersion != "v1alpha1" && p.APIVersion != netop.SchemeGroupVersion.String()) || network.UID == "" || !network.DeletionTimestamp.IsZero() {
 		c[ref] = resolvedNetwork{reason: "SourceNetworkUnresolved"}
 		return c[ref], nil
 	}
 	var vdn netop.VSphereDistributedNetwork
-	if err := reader.Get(ctx, types.NamespacedName{Name: p.Name}, &vdn); err != nil {
+	err = reader.Get(ctx, types.NamespacedName{Name: p.Name}, &vdn)
+	if err != nil && !apierrors.IsNotFound(err) {
 		return resolvedNetwork{}, fmt.Errorf("reading source VDN %s: %w", p.Name, err)
 	}
-	if vdn.UID == "" || !vdn.DeletionTimestamp.IsZero() {
+	if apierrors.IsNotFound(err) || vdn.UID == "" || !vdn.DeletionTimestamp.IsZero() {
 		c[ref] = resolvedNetwork{reason: "SourceVDNUnresolved"}
 		return c[ref], nil
 	}

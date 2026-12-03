@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -42,7 +43,7 @@ func CheckNamespaces(ctx context.Context, reader client.Reader, namespaces []str
 	if err != nil {
 		return nil, err
 	}
-	blockers := source.Issues
+	blockers := slices.Clone(source.Issues)
 	inventory := Inventory{VIPAllocations: staging.VIPAllocations}
 	addWorkload := func(kind string, ref types.NamespacedName, uid types.UID, network SourceNetwork, dvpgID string, ips []string) {
 		staged, found := staging.Workloads[uid]
@@ -72,13 +73,14 @@ func CheckNamespaces(ctx context.Context, reader client.Reader, namespaces []str
 		return blockers, nil
 	}
 	if len(inventory.VIPs) != 0 {
-		frontend := inventory.VIPs[0].Frontend
-		for _, vip := range inventory.VIPs {
-			if vip.Frontend != frontend {
-				return nil, fmt.Errorf("staged VIP references use different shared LB frontends")
+		first := inventory.VIPs[0]
+		for _, vip := range inventory.VIPs[1:] {
+			if vip.Frontend != first.Frontend {
+				return nil, fmt.Errorf("staged VIP allocation %s uses LB VPC %q and IPBlock %q, but allocation %s uses LB VPC %q and IPBlock %q",
+					vip.Allocation, vip.Frontend.VPCPath, vip.Frontend.IPBlock, first.Allocation, first.Frontend.VPCPath, first.Frontend.IPBlock)
 			}
 		}
-		if err := verifyStagingFrontend(ctx, reader, frontend); err != nil {
+		if err := verifyStagingFrontend(ctx, reader, first.Frontend); err != nil {
 			return nil, err
 		}
 	}

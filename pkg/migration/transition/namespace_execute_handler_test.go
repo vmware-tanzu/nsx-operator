@@ -5,6 +5,7 @@ package transition
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -75,6 +76,21 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 	_, err = engine.Reconcile(ctx, req)
 	require.NoError(t, err)
 	require.Equal(t, 2, handoffs, "a started switch never bypasses the gate for another namespace")
+
+	cause := errors.New("frontend VPC is unavailable")
+	handler.ReadState = func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error) {
+		return NamespaceCutoverState{}, cause
+	}
+	engine.Handlers[Key{Namespaces, api.ActionExecute}] = handler
+	_, err = engine.Reconcile(ctx, req)
+	require.ErrorIs(t, err, cause)
+	stage := meta.FindStatusCondition(status.Conditions, "StagedReservationsReady")
+	require.Equal(t, "PreparationCheckFailed", stage.Reason)
+	ready := meta.FindStatusCondition(status.Conditions, "Ready")
+	require.Equal(t, "ActionFailed", ready.Reason)
+	require.ErrorContains(t, err, "verifying provider and preparation state")
+	require.Contains(t, ready.Message, cause.Error())
+	require.Equal(t, 2, handoffs)
 
 	batch.Status.ActionGeneration = 1
 	require.NoError(t, kube.Status().Update(ctx, batch))

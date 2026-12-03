@@ -165,3 +165,42 @@ func TestDiscoverLegacyAllocation(t *testing.T) {
 	require.Empty(t, current.Allocations)
 	require.Empty(t, current.Issues)
 }
+
+func TestDiscoverNamespacesContinuesPastMissingSourceReferences(t *testing.T) {
+	ctx := context.Background()
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}}
+	network := func(name, vdn string) *netop.Network {
+		return &netop.Network{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace.Name, Name: name, UID: types.UID(name)},
+			Spec: netop.NetworkSpec{Type: netop.NetworkTypeVDS, ProviderRef: netop.NetworkProviderReference{
+				APIGroup: netop.GroupName, Kind: "VSphereDistributedNetwork", Name: vdn,
+			}},
+		}
+	}
+	iface := func(name, networkName string) *netop.NetworkInterface {
+		return &netop.NetworkInterface{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace.Name, Name: name, UID: types.UID(name)},
+			Spec:       netop.NetworkInterfaceSpec{NetworkName: networkName},
+			Status: netop.NetworkInterfaceStatus{
+				IPConfigs:  []netop.IPConfig{{IP: "192.0.2.10", IPFamily: corev1.IPv4Protocol}},
+				Conditions: []netop.NetworkInterfaceCondition{{Type: netop.NetworkInterfaceReady, Status: corev1.ConditionTrue}},
+			},
+		}
+	}
+	missingNetwork := iface("missing-network", "deleted-network")
+	missingVDN := iface("missing-vdn", "dangling-network")
+	healthy := iface("healthy", "live-network")
+	reader := reservationClient(t, namespace, missingNetwork, missingVDN, healthy,
+		network("dangling-network", "deleted-vdn"), network("live-network", "live-vdn"),
+		&netop.VSphereDistributedNetwork{ObjectMeta: metav1.ObjectMeta{Name: "live-vdn", UID: "live-vdn"}},
+	).Build()
+
+	inventory, err := DiscoverNamespaces(ctx, reader, []string{namespace.Name})
+	require.NoError(t, err)
+	require.Equal(t, []Blocker{
+		{client.ObjectKeyFromObject(missingNetwork), "SourceNetworkUnresolved"},
+		{client.ObjectKeyFromObject(missingVDN), "SourceVDNUnresolved"},
+	}, inventory.Issues)
+	require.Len(t, inventory.Interfaces, 1)
+	require.Equal(t, client.ObjectKeyFromObject(healthy), inventory.Interfaces[0].Interface)
+}

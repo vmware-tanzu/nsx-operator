@@ -53,7 +53,7 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 	state, err := h.ReadState(ctx, batch)
 	if err != nil {
 		reservationWait(req, "PreparationCheckFailed", "Could not verify provider and preparation state")
-		return Result{}, err
+		return Result{}, fmt.Errorf("verifying provider and preparation state: %w", err)
 	}
 	switching := sets.New(state.SwitchingNamespaces...)
 	var pending []string
@@ -71,12 +71,12 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 		staged, err := observer.Observe(ctx, pending)
 		if err != nil {
 			reservationWait(req, "ReservationCheckFailed", "Could not read staged reservations")
-			return Result{}, err
+			return Result{}, fmt.Errorf("observing staged reservations: %w", err)
 		}
 		blockers, err := reservation.CheckNamespaces(ctx, observer.Reader, pending, staged)
 		if err != nil {
 			reservationWait(req, "ReservationCheckFailed", "Could not verify staged reservations")
-			return Result{}, err
+			return Result{}, fmt.Errorf("verifying staged reservations: %w", err)
 		}
 		if len(blockers) != 0 {
 			first := blockers[0]

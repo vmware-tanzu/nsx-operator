@@ -63,7 +63,7 @@ func (o StagingObserver) Observe(ctx context.Context, namespaces []string) (Stag
 			continue
 		}
 		if (owner.Kind != "NetworkInterface" && owner.Kind != "IPAddressAllocation") || owner.VIP != "" {
-			return StagingReferences{}, fmt.Errorf("invalid source for workload reservation %s", staged.Resource)
+			return StagingReferences{}, fmt.Errorf("workload reservation %s has source kind %q and VIP %q, expected NetworkInterface or IPAddressAllocation with an empty VIP", staged.Resource, owner.Kind, owner.VIP)
 		}
 		if previous, exists := refs.Workloads[owner.UID]; exists {
 			return StagingReferences{}, fmt.Errorf("reservations %s and %s both identify source UID %s", previous.Resource, staged.Resource, owner.UID)
@@ -88,7 +88,7 @@ func (o StagingObserver) Observe(ctx context.Context, namespaces []string) (Stag
 			continue
 		}
 		if owner.Kind != "Service" {
-			return StagingReferences{}, fmt.Errorf("invalid source for VIP allocation %s", staged.Resource)
+			return StagingReferences{}, fmt.Errorf("VIP allocation %s has source kind %q, expected Service", staged.Resource, owner.Kind)
 		}
 		ip, err := stagedVIPAddress(obj, owner.VIP)
 		if err != nil {
@@ -117,7 +117,7 @@ func readStagedSource(obj client.Object, batch sets.Set[string]) (*stagingSource
 		return nil, StagedReservation{}, nil
 	}
 	if owner.Name == "" || owner.UID == "" || obj.GetUID() == "" {
-		return nil, StagedReservation{}, fmt.Errorf("staged resource %s has incomplete source or reservation identity", ref)
+		return nil, StagedReservation{}, fmt.Errorf("staged resource %s has incomplete identity (source name=%q, source UID=%q, reservation UID=%q), each field is required", ref, owner.Name, owner.UID, obj.GetUID())
 	}
 	return &owner, StagedReservation{Resource: ref, UID: obj.GetUID()}, nil
 }
@@ -135,7 +135,7 @@ func stagedVIPAddress(obj *vpc.IPAddressAllocation, annotated string) (string, e
 	}
 	ip, ok := exactIPv4(value)
 	if !ok || (annotated != "" && !sameVIP(annotated, ip)) {
-		return "", fmt.Errorf("VIP allocation %s has an invalid or conflicting source IPv4 VIP", client.ObjectKeyFromObject(obj))
+		return "", fmt.Errorf("VIP allocation %s has an invalid or conflicting source IPv4 VIP (allocation=%q, annotated=%q)", client.ObjectKeyFromObject(obj), value, annotated)
 	}
 	return ip, nil
 }
