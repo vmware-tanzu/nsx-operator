@@ -356,8 +356,9 @@ missing-input recovery, and preservation of unrelated status.
 `infrastructure.EvaluateHandler` discovers the CPVM primary workload network
 from each Supervisor-enabled cluster and the default workload networks for
 Kubernetes Namespaces labelled `managedBy: vSphere-AppPlatform`. Other
-Namespaces are skipped. It maps the vCenter network IDs to DVPGs, then to Net
-Operator VDNs; user-provided CR inputs do not define discovery scope.
+Namespaces are skipped. It maps vCenter network IDs to all their DVPGs across
+the Supervisor's clusters and then to Net Operator VDNs. User-provided CR inputs
+do not define discovery scope.
 
 Before Evaluate can succeed, the handler submits every discovered DVPG on one
 VDS together in a single NSX `DvpgToSubnetWorkflow` validation request. It
@@ -369,13 +370,19 @@ stable Net Operator `IPAddressAllocation` request so retries reuse one source
 address; the single ControlPlane transition owns that allocation.
 
 The handler and its WCP, NSX validation, and SNAT adapters have unit coverage.
-With migration enabled, the manager registers the ControlPlane Evaluate handler
-with authenticated vCenter and NSX clients. It reads the Supervisor ID from
-`[coe].cluster` in `nsx-ncp-config` unless an override is supplied, then verifies
-the ID against vCenter during Evaluate. Evaluate uses `spec.nsxProjectID` when
-set and the NSX `default` project when omitted, matching the infrastructure
-prerequisite checks. Cleanup of a source allocation after a changed or deleted
-evaluation request remains open.
+With migration enabled, the manager registers the ControlPlane Evaluate handler.
+The handler authenticates to vCenter and NSX on demand during reconciliation.
+It reads the Supervisor ID from `[coe].cluster` in `nsx-ncp-config` unless an
+override is supplied, then verifies the ID against vCenter. Evaluate uses
+`spec.nsxProjectID` when set and the NSX `default` project when omitted, matching
+the infrastructure prerequisite checks.
+
+The controller records outstanding validation workflow IDs before creating them.
+When the Evaluate generation changes or the transition is deleted, it removes
+the recorded workflows and unaccepted source allocations. An allocation already
+accepted in status is retained because it can back the migrated load balancer.
+When the FLB VIP ranges constrain allocation, the handler records its probe
+position across retries and deletes each rejected allocation before continuing.
 
 ## Design contract
 

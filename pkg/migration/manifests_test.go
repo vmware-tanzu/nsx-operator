@@ -147,6 +147,9 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 			}
 		}
 		for _, resource := range rule.Resources {
+			if resource == "controlplanenetworktransitions" {
+				require.ElementsMatch(t, []string{"get", "list", "patch", "watch"}, rule.Verbs)
+			}
 			if resource == "controlplanenetworktransitions/status" {
 				statusPatches = true
 				// The controller reads the CR and writes its status after inspection.
@@ -159,7 +162,7 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 		"networks":                      {"get", "list"},
 		"vspheredistributednetworks":    {"get", "list"},
 		"ippools":                       {"get", "list"},
-		"ipaddressallocations":          {"get", "list", "create"},
+		"ipaddressallocations":          {"get", "list", "create", "delete"},
 		"workloadnetworkconfigurations": {"get"},
 	}
 	actualResources := make([]string, 0, len(sourcePermissions))

@@ -39,7 +39,7 @@ func TestVCenterSupervisorNetworksReturnsUniqueDVPGIDs(t *testing.T) {
 			secondClusterCalls.Add(1)
 			_, _ = w.Write([]byte(`{"supervisor_primary_workload_network":"network-cp"}`))
 		case "/api/vcenter/namespace-management/clusters/domain-c53/networks":
-			_, _ = w.Write([]byte(`[{"network":"network-cp","network_provider":"VSPHERE_NETWORK","vsphere_network":{"portgroup":"dvpg-cp"}}]`))
+			_, _ = w.Write([]byte(`[{"network":"network-cp","network_provider":"VSPHERE_NETWORK","vsphere_network":{"portgroup":"dvpg-cp-zone-2"}},{"network":"network-2","network_provider":"VSPHERE_NETWORK","vsphere_network":{"portgroup":"dvpg-appplatform-zone-2"}}]`))
 		case "/api/vcenter/namespaces/instances/v2":
 			_, _ = w.Write([]byte(`[{"namespace":"ns1"},{"namespace":"appplatform-ns"},{"namespace":"inherited-ns"}]`))
 		case "/api/vcenter/namespaces/instances/v2/ns1":
@@ -70,7 +70,7 @@ func TestVCenterSupervisorNetworksReturnsUniqueDVPGIDs(t *testing.T) {
 
 	portGroupIDs, err := reader.PortGroupIDs(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, []string{"dvpg-appplatform", "dvpg-cp"}, portGroupIDs)
+	require.Equal(t, []string{"dvpg-appplatform", "dvpg-appplatform-zone-2", "dvpg-cp", "dvpg-cp-zone-2"}, portGroupIDs)
 	require.Zero(t, ignoredNamespaceCalls.Load())
 	require.EqualValues(t, 1, serviceNamespaceCalls.Load())
 	require.EqualValues(t, 1, inheritedNamespaceCalls.Load())

@@ -22,7 +22,24 @@ func TestKubernetesSourceNetworksRequiresUniqueDVPGMatch(t *testing.T) {
 	vdn := &netop.VSphereDistributedNetwork{ObjectMeta: metav1.ObjectMeta{Name: "source-vdn"}, Spec: netop.VSphereDistributedNetworkSpec{PortGroupID: "dvportgroup-1"}}
 	ref := netop.NetworkProviderReference{APIGroup: netop.GroupName, Kind: "VSphereDistributedNetwork", Name: vdn.Name}
 	network := &netop.Network{ObjectMeta: metav1.ObjectMeta{Namespace: "vmware-system-netop", Name: "source-network"}, Spec: netop.NetworkSpec{Type: netop.NetworkTypeVDS, ProviderRef: ref}}
-	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vdn, network).Build()
+	now := metav1.Now()
+	deletingNetwork := network.DeepCopy()
+	deletingNetwork.Name = "deleting-network"
+	deletingNetwork.DeletionTimestamp = &now
+	deletingNetwork.Finalizers = []string{"test/delete"}
+	orphanedNetwork := network.DeepCopy()
+	orphanedNetwork.Name = "orphaned-network"
+	orphanedNetwork.Spec.ProviderRef.Name = "missing-vdn"
+	deletingVDN := vdn.DeepCopy()
+	deletingVDN.Name = "deleting-vdn"
+	deletingVDN.DeletionTimestamp = &now
+	deletingVDN.Finalizers = []string{"test/delete"}
+	networkWithDeletingVDN := network.DeepCopy()
+	networkWithDeletingVDN.Name = "network-with-deleting-vdn"
+	networkWithDeletingVDN.Spec.ProviderRef.Name = deletingVDN.Name
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		vdn, network, deletingNetwork, orphanedNetwork, deletingVDN, networkWithDeletingVDN,
+	).Build()
 	resolver := KubernetesSourceNetworks{Reader: kubeClient, Namespace: network.Namespace}
 
 	key, err := resolver.ForBacking(ctx, "dvportgroup-1")

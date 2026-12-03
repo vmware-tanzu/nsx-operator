@@ -30,7 +30,7 @@ const (
 
 var errVIPUnavailable = newEvaluationDiagnostic("Net Operator could not reserve the requested IPv4 address", nil)
 
-// +kubebuilder:rbac:groups=netoperator.vmware.com,resources=ipaddressallocations,verbs=get;list;create
+// +kubebuilder:rbac:groups=netoperator.vmware.com,resources=ipaddressallocations,verbs=get;list;create;delete
 
 // SourceNetwork locates the managed Network from which Net Operator can reserve
 // an address. The Network and allocation must live in the same Namespace.
@@ -55,7 +55,7 @@ func (service NetOperatorSNAT) Ensure(ctx context.Context, transition *api.Contr
 		if accepted.AllocationRef == nil {
 			return accepted, true, nil
 		}
-		allocation, err := service.readAllocation(ctx, transition, client.ObjectKey{Namespace: accepted.AllocationRef.Namespace, Name: accepted.AllocationRef.Name}, "")
+		allocation, err := service.readAllocation(ctx, transition, client.ObjectKey{Namespace: accepted.AllocationRef.Namespace, Name: accepted.AllocationRef.Name})
 		if err != nil {
 			return api.IPAllocationStatus{}, false, err
 		}
@@ -112,41 +112,141 @@ func (service NetOperatorSNAT) Ensure(ctx context.Context, transition *api.Contr
 	if decision.Selection == inspection.AllocateFromBackendNetwork {
 		return service.ensureAllocation(ctx, transition, &network, "")
 	}
-	for _, vipRange := range decision.VIPRanges {
-		address, err := netip.ParseAddr(vipRange.Address)
-		if err != nil || !address.Is4() || vipRange.Count < 1 || vipRange.Count > 4096 {
-			return api.IPAllocationStatus{}, false, fmt.Errorf("invalid IPv4 VIP range")
-		}
-		for count := 0; count < vipRange.Count; count++ {
-			if !address.Is4() {
-				return api.IPAllocationStatus{}, false, fmt.Errorf("IPv4 VIP range overflows")
-			}
-			allocation, ready, err := service.ensureAllocation(ctx, transition, &network, address.String())
-			if errors.Is(err, errVIPUnavailable) { // Net Operator rejected this specific VIP address.
-				address = address.Next()
-				continue
-			}
-			return allocation, ready, err
-		}
-	}
-	return api.IPAllocationStatus{}, false, newEvaluationDiagnostic("no free IPv4 address remains in the FLB VIP ranges", nil)
+	return service.ensureVIPAllocation(ctx, transition, &network, decision.VIPRanges)
 }
 
-func (service NetOperatorSNAT) ensureAllocation(ctx context.Context, transition *api.ControlPlaneNetworkTransition, network *netop.Network, requestedIP string) (api.IPAllocationStatus, bool, error) {
-	identity := sha256.Sum256([]byte(string(transition.UID) + ":" + network.Namespace + "/" + network.Name + ":" + requestedIP))
-	key := client.ObjectKey{Namespace: network.Namespace, Name: "migration-snat-" + hex.EncodeToString(identity[:12])}
-	desired := netop.IPAddressAllocationSpec{PoolRef: corev1.TypedLocalObjectReference{APIGroup: ptr.To(netop.GroupName), Kind: "Network", Name: network.Name}, RequestedIP: requestedIP}
-	allocation := &netop.IPAddressAllocation{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, Labels: map[string]string{sourceSNATOwnerLabel: string(transition.UID), sourceSNATNetworkLabel: string(network.UID)}}, Spec: desired}
-	if err := service.Client.Create(ctx, allocation); err != nil && !apierrors.IsAlreadyExists(err) {
-		return api.IPAllocationStatus{}, false, newEvaluationDiagnostic("could not create the Net Operator IPAddressAllocation", err)
-	}
-	allocation, err := service.readAllocation(ctx, transition, key, requestedIP)
+func (service NetOperatorSNAT) ensureVIPAllocation(ctx context.Context, transition *api.ControlPlaneNetworkTransition, network *netop.Network, ranges []inspection.VIPRange) (api.IPAllocationStatus, bool, error) {
+	// Net Operator can allocate from the whole Network pool. RequestedIP is
+	// required here because the FLB VIP ranges can be a subset of that pool.
+	candidates, err := vipCandidates(ranges)
 	if err != nil {
 		return api.IPAllocationStatus{}, false, err
 	}
-	if !reflect.DeepEqual(allocation.Spec, desired) {
-		return api.IPAllocationStatus{}, false, fmt.Errorf("source allocation request conflicts with the existing allocation")
+	state, err := readEvaluateResources(transition)
+	if err != nil {
+		return api.IPAllocationStatus{}, false, err
 	}
+	pool := sha256.Sum256(fmt.Appendf(nil, "%s:%v", network.UID, candidates))
+	poolID := hex.EncodeToString(pool[:])
+	if state.VIPPool != poolID {
+		state.VIPPool, state.NextVIP = poolID, 0
+	}
+	if state.NextVIP < 0 || state.NextVIP > len(candidates) {
+		return api.IPAllocationStatus{}, false, fmt.Errorf("invalid FLB VIP probe position")
+	}
+	// The cursor is persisted before deleting a rejected allocation. Finish
+	// any interrupted deletion before probing the next address.
+	if state.NextVIP > 0 {
+		previousIP := candidates[state.NextVIP-1]
+		previous := &netop.IPAddressAllocation{}
+		key := sourceAllocationKey(transition, network.Namespace, network.Name, previousIP)
+		err := service.Reader.Get(ctx, key, previous)
+		if err == nil {
+			if !isSourceAllocation(previous, transition) || previous.Labels[sourceSNATNetworkLabel] != string(network.UID) {
+				return api.IPAllocationStatus{}, false, fmt.Errorf("previous VIP probe does not belong to this source Network")
+			}
+			status, ready, err := sourceAllocationResult(previous, previousIP)
+			if previous.DeletionTimestamp.IsZero() && !errors.Is(err, errVIPUnavailable) {
+				return status, ready, err
+			}
+			return api.IPAllocationStatus{}, false, deleteSourceAllocation(ctx, service.Client, previous)
+		}
+		if !apierrors.IsNotFound(err) {
+			return api.IPAllocationStatus{}, false, err
+		}
+	}
+	if state.NextVIP == len(candidates) {
+		return api.IPAllocationStatus{}, false, newEvaluationDiagnostic("no free IPv4 address remains in the FLB VIP ranges", nil)
+	}
+	requestedIP := candidates[state.NextVIP]
+	allocation, err := service.getOrCreateAllocation(ctx, transition, network, requestedIP)
+	if err != nil || allocation == nil {
+		return api.IPAllocationStatus{}, false, err
+	}
+	status, ready, err := sourceAllocationResult(allocation, requestedIP)
+	if !errors.Is(err, errVIPUnavailable) {
+		return status, ready, err
+	}
+	state.Generation = transition.Generation
+	state.NextVIP++
+	if err := patchEvaluateResources(ctx, service.Client, transition, &state); err != nil {
+		return api.IPAllocationStatus{}, false, err
+	}
+	return api.IPAllocationStatus{}, false, deleteSourceAllocation(ctx, service.Client, allocation)
+}
+
+func vipCandidates(ranges []inspection.VIPRange) ([]string, error) {
+	var candidates []string
+	seen := make(map[netip.Addr]struct{})
+	for _, vipRange := range ranges {
+		address, err := netip.ParseAddr(vipRange.Address)
+		if err != nil || !address.Is4() || vipRange.Count < 1 || vipRange.Count > 4096 {
+			return nil, fmt.Errorf("invalid IPv4 VIP range")
+		}
+		for range vipRange.Count {
+			if !address.Is4() {
+				return nil, fmt.Errorf("IPv4 VIP range overflows")
+			}
+			if _, exists := seen[address]; !exists {
+				candidates = append(candidates, address.String())
+				seen[address] = struct{}{}
+			}
+			address = address.Next()
+		}
+	}
+	return candidates, nil
+}
+
+func sourceAllocationKey(transition *api.ControlPlaneNetworkTransition, namespace, network, requestedIP string) client.ObjectKey {
+	identity := sha256.Sum256([]byte(string(transition.UID) + ":" + namespace + "/" + network + ":" + requestedIP))
+	return client.ObjectKey{Namespace: namespace, Name: "migration-snat-" + hex.EncodeToString(identity[:12])}
+}
+
+func isSourceAllocation(allocation *netop.IPAddressAllocation, transition *api.ControlPlaneNetworkTransition) bool {
+	return allocation.Labels[sourceSNATOwnerLabel] == string(transition.UID) &&
+		allocation.Spec.PoolRef.Kind == "Network" && ptr.Deref(allocation.Spec.PoolRef.APIGroup, "") == netop.GroupName &&
+		allocation.Spec.PoolRef.Name != "" &&
+		allocation.Name == sourceAllocationKey(transition, allocation.Namespace, allocation.Spec.PoolRef.Name, allocation.Spec.RequestedIP).Name
+}
+
+func (service NetOperatorSNAT) ensureAllocation(ctx context.Context, transition *api.ControlPlaneNetworkTransition, network *netop.Network, requestedIP string) (api.IPAllocationStatus, bool, error) {
+	allocation, err := service.getOrCreateAllocation(ctx, transition, network, requestedIP)
+	if err != nil || allocation == nil {
+		return api.IPAllocationStatus{}, false, err
+	}
+	return sourceAllocationResult(allocation, requestedIP)
+}
+
+func (service NetOperatorSNAT) getOrCreateAllocation(ctx context.Context, transition *api.ControlPlaneNetworkTransition, network *netop.Network, requestedIP string) (*netop.IPAddressAllocation, error) {
+	key := sourceAllocationKey(transition, network.Namespace, network.Name, requestedIP)
+	desired := netop.IPAddressAllocationSpec{PoolRef: corev1.TypedLocalObjectReference{APIGroup: ptr.To(netop.GroupName), Kind: "Network", Name: network.Name}, RequestedIP: requestedIP}
+	allocation := &netop.IPAddressAllocation{}
+	err := service.Reader.Get(ctx, key, allocation)
+	switch {
+	case apierrors.IsNotFound(err):
+		allocation = &netop.IPAddressAllocation{
+			ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, Labels: map[string]string{
+				sourceSNATOwnerLabel: string(transition.UID), sourceSNATNetworkLabel: string(network.UID),
+			}},
+			Spec: desired,
+		}
+		if err := service.Client.Create(ctx, allocation); err != nil && !apierrors.IsAlreadyExists(err) {
+			return nil, newEvaluationDiagnostic("could not create the Net Operator IPAddressAllocation", err)
+		}
+		return nil, nil
+	case err != nil:
+		return nil, newEvaluationDiagnostic("could not read the Net Operator IPAddressAllocation", err)
+	}
+	if !isSourceAllocation(allocation, transition) || allocation.Labels[sourceSNATNetworkLabel] != string(network.UID) || !allocation.DeletionTimestamp.IsZero() {
+		return nil, fmt.Errorf("source allocation is not owned by this transition on the selected live Network")
+	}
+	if !reflect.DeepEqual(allocation.Spec, desired) {
+		return nil, fmt.Errorf("source allocation request conflicts with the existing allocation")
+	}
+	return allocation, nil
+}
+
+func sourceAllocationResult(allocation *netop.IPAddressAllocation, requestedIP string) (api.IPAllocationStatus, bool, error) {
 	for _, condition := range allocation.Status.Conditions {
 		if condition.Type == netop.IPAddressAllocationFail && condition.Status == corev1.ConditionTrue {
 			if condition.Reason == netop.IPAddressAllocationConditionFailureReasonCannotAllocIP && requestedIP != "" {
@@ -154,15 +254,15 @@ func (service NetOperatorSNAT) ensureAllocation(ctx context.Context, transition 
 			}
 			return api.IPAllocationStatus{}, false, newEvaluationDiagnostic("Net Operator reported a failed IPAddressAllocation", nil)
 		}
-		if condition.Type == netop.IPAddressAllocationReady && condition.Status == corev1.ConditionTrue {
-			ip, err := netip.ParseAddr(allocation.Status.IPAddress)
-			if err != nil || !ip.Is4() || (requestedIP != "" && allocation.Status.IPAddress != requestedIP) {
-				return api.IPAllocationStatus{}, false, fmt.Errorf("source allocation returned an unexpected IPv4 address")
-			}
-			return api.IPAllocationStatus{IPAddress: ip.String(), AllocationRef: &api.NamespacedName{Namespace: key.Namespace, Name: key.Name}}, true, nil
-		}
 	}
-	return api.IPAllocationStatus{}, false, nil
+	if !sourceAllocationReady(allocation) {
+		return api.IPAllocationStatus{}, false, nil
+	}
+	ip, err := netip.ParseAddr(allocation.Status.IPAddress)
+	if err != nil || !ip.Is4() || (requestedIP != "" && allocation.Status.IPAddress != requestedIP) {
+		return api.IPAllocationStatus{}, false, fmt.Errorf("source allocation returned an unexpected IPv4 address")
+	}
+	return api.IPAllocationStatus{IPAddress: ip.String(), AllocationRef: &api.NamespacedName{Namespace: allocation.Namespace, Name: allocation.Name}}, true, nil
 }
 
 func sourceAllocationReady(allocation *netop.IPAddressAllocation) bool {
@@ -174,16 +274,13 @@ func sourceAllocationReady(allocation *netop.IPAddressAllocation) bool {
 	return false
 }
 
-func (service NetOperatorSNAT) readAllocation(ctx context.Context, transition *api.ControlPlaneNetworkTransition, key client.ObjectKey, requestedIP string) (*netop.IPAddressAllocation, error) {
+func (service NetOperatorSNAT) readAllocation(ctx context.Context, transition *api.ControlPlaneNetworkTransition, key client.ObjectKey) (*netop.IPAddressAllocation, error) {
 	allocation := &netop.IPAddressAllocation{}
 	if err := service.Reader.Get(ctx, key, allocation); err != nil {
 		return nil, newEvaluationDiagnostic("could not read the Net Operator IPAddressAllocation", err)
 	}
-	if allocation.Labels[sourceSNATOwnerLabel] != string(transition.UID) || !allocation.DeletionTimestamp.IsZero() {
+	if !isSourceAllocation(allocation, transition) || !allocation.DeletionTimestamp.IsZero() {
 		return nil, fmt.Errorf("source allocation is not owned by this transition")
-	}
-	if allocation.Spec.PoolRef.Kind != "Network" || allocation.Spec.PoolRef.Name == "" {
-		return nil, fmt.Errorf("source allocation has no Network pool")
 	}
 	var network netop.Network
 	if err := service.Reader.Get(ctx, client.ObjectKey{Namespace: key.Namespace, Name: allocation.Spec.PoolRef.Name}, &network); err != nil {
@@ -191,9 +288,6 @@ func (service NetOperatorSNAT) readAllocation(ctx context.Context, transition *a
 	}
 	if network.UID == "" || allocation.Labels[sourceSNATNetworkLabel] != string(network.UID) || network.Spec.Type != netop.NetworkTypeVDS || !network.DeletionTimestamp.IsZero() {
 		return nil, fmt.Errorf("source allocation Network identity changed")
-	}
-	if requestedIP != "" && allocation.Spec.RequestedIP != requestedIP {
-		return nil, fmt.Errorf("source allocation requested IP changed")
 	}
 	return allocation, nil
 }

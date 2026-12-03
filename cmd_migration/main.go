@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -84,8 +85,11 @@ func run() error {
 	logger.Log = log
 	ctrl.SetLogger(log.Logger)
 	ctx := ctrl.SetupSignalHandler()
+	var clientsMu sync.Mutex
 	var migrationClients *identity.AuthenticatedClients
 	defer func() {
+		clientsMu.Lock()
+		defer clientsMu.Unlock()
 		if migrationClients == nil {
 			return
 		}
@@ -95,31 +99,30 @@ func run() error {
 			ctrl.Log.Error(err, "Failed to close migration client sessions")
 		}
 	}()
-	setupControllers := func(mgr ctrl.Manager) error {
-		supervisorID := opts.supervisorID
-		if supervisorID == "" {
-			var err error
-			supervisorID, err = infrastructure.ReadSupervisorIDCandidateFromNCPConfig(ctx, mgr.GetAPIReader(), opts.operatorNamespace)
-			if err != nil {
-				return fmt.Errorf("resolve Supervisor ID from nsx-ncp-config: %w", err)
-			}
+	// Keep a successful session for polling and retry initialization after failures.
+	loadClients := func(ctx context.Context) (*identity.AuthenticatedClients, error) {
+		clientsMu.Lock()
+		defer clientsMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if migrationClients != nil {
+			return migrationClients, nil
 		}
 		operatorConfig, err := config.NewNSXOperatorConfigFromFile()
 		if err != nil {
-			return fmt.Errorf("load NSX Operator configuration for migration: %w", err)
+			return nil, fmt.Errorf("load NSX Operator configuration for migration: %w", err)
 		}
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
 		migrationClients, err = identity.NewAuthenticatedClients(ctx, operatorConfig)
-		if err != nil {
-			return err
-		}
-		identityResolver, err := identity.NewResolver(migrationClients)
-		if err != nil {
-			return err
-		}
+		return migrationClients, err
+	}
+	setupControllers := func(mgr ctrl.Manager) error {
 		evaluateHandler := infrastructure.RuntimeEvaluateHandler{
-			Clients:              migrationClients,
-			Identity:             identityResolver,
-			SupervisorID:         supervisorID,
+			LoadClients:          loadClients,
+			SupervisorID:         opts.supervisorID,
+			OperatorNamespace:    opts.operatorNamespace,
 			KubernetesClient:     mgr.GetClient(),
 			KubernetesReader:     mgr.GetAPIReader(),
 			NetOperatorNamespace: opts.netOperatorNS,

@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/inspection"
@@ -145,7 +146,15 @@ func TestNetOperatorSNATTriesNextVIPWhenFirstIsUnavailable(t *testing.T) {
 	require.NoError(t, api.AddToScheme(scheme))
 	require.NoError(t, netop.AddToScheme(scheme))
 	network := &netop.Network{ObjectMeta: metav1.ObjectMeta{Namespace: "vmware-system-netop", Name: "flb-frontend", UID: "frontend-uid"}, Spec: netop.NetworkSpec{Type: netop.NetworkTypeVDS}}
-	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(resource, &netop.IPAddressAllocation{}).WithObjects(resource, network).Build()
+	var created []string
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(resource, &netop.IPAddressAllocation{}).WithObjects(resource, network).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				created = append(created, obj.(*netop.IPAddressAllocation).Spec.RequestedIP)
+				return c.Create(ctx, obj, opts...)
+			},
+		}).Build()
+	require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(resource), resource))
 	service := NetOperatorSNAT{Client: kubeClient, Reader: kubeClient, Networks: fixedSourceNetwork{key: client.ObjectKey{Namespace: "vmware-system-netop", Name: "flb-frontend"}}}
 	decision := inspection.LBSNATDecision{Selection: inspection.AllocateFromVIPRange, AllocationSource: "dvportgroup-2", VIPRanges: []inspection.VIPRange{{Address: "192.0.2.100", Count: 2}}}
 
@@ -164,15 +173,30 @@ func TestNetOperatorSNATTriesNextVIPWhenFirstIsUnavailable(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ready)
 	require.NoError(t, kubeClient.List(ctx, &allocations))
-	require.Len(t, allocations.Items, 2)
-	for i := range allocations.Items {
-		stored := &allocations.Items[i]
-		if stored.Spec.RequestedIP == "192.0.2.101" {
-			stored.Status.Conditions = first.Status.Conditions
-			require.NoError(t, kubeClient.Status().Update(ctx, stored))
-		}
-	}
+	require.Empty(t, allocations.Items)
+
+	// A fresh reconcile resumes from the persisted cursor after deleting the
+	// failed allocation, even though its former address is no longer listed.
+	resource = &api.ControlPlaneNetworkTransition{}
+	require.NoError(t, kubeClient.Get(ctx, client.ObjectKey{Name: api.ControlPlaneNetworkTransitionName}, resource))
 	_, ready, err = service.Ensure(ctx, resource, decision)
-	require.ErrorContains(t, err, "no free IPv4 address remains")
+	require.NoError(t, err)
 	require.False(t, ready)
+	require.NoError(t, kubeClient.List(ctx, &allocations))
+	require.Len(t, allocations.Items, 1)
+	second := &allocations.Items[0]
+	require.Equal(t, "192.0.2.101", second.Spec.RequestedIP)
+	second.Status.Conditions = first.Status.Conditions
+	require.NoError(t, kubeClient.Status().Update(ctx, second))
+	_, ready, err = service.Ensure(ctx, resource, decision)
+	require.NoError(t, err)
+	require.False(t, ready)
+	for range 2 {
+		_, ready, err = service.Ensure(ctx, resource, decision)
+		require.ErrorContains(t, err, "no free IPv4 address remains")
+		require.False(t, ready)
+	}
+	require.NoError(t, kubeClient.List(ctx, &allocations))
+	require.Empty(t, allocations.Items)
+	require.Equal(t, []string{"192.0.2.100", "192.0.2.101"}, created)
 }
