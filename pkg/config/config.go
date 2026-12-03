@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"go.uber.org/zap"
@@ -42,6 +43,7 @@ var (
 	configFilePath         = ""
 	configLog              *zap.SugaredLogger
 	tokenProvider          auth.TokenProvider
+	configCACacheMu        sync.Mutex
 )
 
 // TODO delete unnecessary config
@@ -55,6 +57,9 @@ type NSXOperatorConfig struct {
 	configCache      configCache
 	LibMode          bool
 	CleanupStateFile string `ini:"-"`
+	// LegacyNSXServiceAccountNames is scoped to the Supervisor configured in [coe].
+	// Populate it from verified NSX records in operator-controlled configuration.
+	LegacyNSXServiceAccountNames map[string]string `ini:"-"`
 }
 
 func init() {
@@ -70,6 +75,8 @@ func (operatorConfig *NSXOperatorConfig) HAEnabled() bool {
 }
 
 func (operatorConfig *NSXOperatorConfig) GetCACert() []byte {
+	configCACacheMu.Lock()
+	defer configCACacheMu.Unlock()
 	ca := operatorConfig.configCache.nsxCA
 	if ca == nil {
 		ca = []byte{}
@@ -274,6 +281,20 @@ func LoadConfigFromFile() (*NSXOperatorConfig, error) {
 	err = cfg.Section("ha").MapTo(nsxOperatorConfig.HAConfig)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.HasSection("nsx_service_account_legacy_names") {
+		names := cfg.Section("nsx_service_account_legacy_names").KeysHash()
+		seen := make(map[string]string, len(names))
+		for uid, name := range names {
+			if name == "" || name != strings.TrimSpace(name) {
+				return nil, fmt.Errorf("invalid legacy NSXServiceAccount name for UID %q", uid)
+			}
+			if previousUID, exists := seen[name]; exists {
+				return nil, fmt.Errorf("legacy NSXServiceAccount name %q is configured for both %q and %q", name, previousUID, uid)
+			}
+			seen[name] = uid
+		}
+		nsxOperatorConfig.LegacyNSXServiceAccountNames = names
 	}
 
 	if err := nsxOperatorConfig.validate(); err != nil {
