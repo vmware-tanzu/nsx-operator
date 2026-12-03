@@ -27,9 +27,9 @@ type SourceNetwork struct {
 }
 
 type SourceInterface struct {
-	Interface types.NamespacedName
-	UID       types.UID
-	DVPGID    string
+	Interface   types.NamespacedName
+	UID         types.UID
+	PortGroupID string
 	SourceNetwork
 	IPs []string
 }
@@ -160,7 +160,7 @@ func DiscoverNamespaces(ctx context.Context, reader client.Reader, namespaces []
 				issue(ref, "SourceInterfaceNotReady")
 			}
 			sort.Strings(ips)
-			result.Interfaces = append(result.Interfaces, SourceInterface{Interface: ref, UID: ni.UID, DVPGID: ni.Status.NetworkID, SourceNetwork: network.source, IPs: ips})
+			result.Interfaces = append(result.Interfaces, SourceInterface{Interface: ref, UID: ni.UID, PortGroupID: ni.Status.NetworkID, SourceNetwork: network.source, IPs: ips})
 		}
 		var allocations netop.IPAddressAllocationList
 		if err := reader.List(ctx, &allocations, client.InNamespace(ns)); err != nil {

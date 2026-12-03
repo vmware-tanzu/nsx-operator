@@ -336,8 +336,8 @@ func TestReservationGateChecksCurrentMultiDVPGLink(t *testing.T) {
 	require.NoError(t, reader.Update(ctx, link))
 	iface := types.NamespacedName{Namespace: workload.owner.Namespace, Name: workload.owner.Name}
 	check(iface, "InterfaceDVPGUnresolved")
-	workload.DVPGID = "dvportgroup-other"
+	workload.PortGroupID = "dvportgroup-other"
 	check(iface, "InterfaceDVPGUnresolved")
-	workload.DVPGID = "dvportgroup-200"
+	workload.PortGroupID = "dvportgroup-200"
 	check(workload.Reservation, "ReservationMissing")
 }

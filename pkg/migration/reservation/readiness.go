@@ -28,7 +28,7 @@ type Workload struct {
 	UID         types.UID
 	Source      SourceNetwork
 	IPs         []string
-	DVPGID      string
+	PortGroupID string
 	owner       stagingSource
 }
 
@@ -120,8 +120,8 @@ func Check(ctx context.Context, reader client.Reader, inventory Inventory) ([]Bl
 		if target.reason != "" {
 			continue
 		}
-		if (w.DVPGID != "" && !target.dvpgs.Has(w.DVPGID)) ||
-			(w.owner.Kind == "NetworkInterface" && w.DVPGID == "" && len(target.dvpgs) > 1) {
+		if (w.PortGroupID != "" && !target.dvpgs.Has(w.PortGroupID)) ||
+			(w.owner.Kind == "NetworkInterface" && w.PortGroupID == "" && len(target.dvpgs) > 1) {
 			ref := types.NamespacedName{Namespace: w.owner.Namespace, Name: w.owner.Name}
 			if ref.Name == "" {
 				ref = w.Reservation

@@ -45,17 +45,17 @@ func CheckNamespaces(ctx context.Context, reader client.Reader, namespaces []str
 	}
 	blockers := slices.Clone(source.Issues)
 	inventory := Inventory{VIPAllocations: staging.VIPAllocations}
-	addWorkload := func(kind string, ref types.NamespacedName, uid types.UID, network SourceNetwork, dvpgID string, ips []string) {
+	addWorkload := func(kind string, ref types.NamespacedName, uid types.UID, network SourceNetwork, portGroupID string, ips []string) {
 		staged, found := staging.Workloads[uid]
 		if !found {
 			blockers = append(blockers, Blocker{ref, "ReservationMissing"})
 			return
 		}
-		inventory.Workloads = append(inventory.Workloads, Workload{Reservation: staged.Resource, UID: staged.UID, Source: network, IPs: ips, DVPGID: dvpgID,
+		inventory.Workloads = append(inventory.Workloads, Workload{Reservation: staged.Resource, UID: staged.UID, Source: network, IPs: ips, PortGroupID: portGroupID,
 			owner: stagingSource{Kind: kind, Namespace: ref.Namespace, Name: ref.Name, UID: uid}})
 	}
 	for _, iface := range source.Interfaces {
-		addWorkload("NetworkInterface", iface.Interface, iface.UID, iface.SourceNetwork, iface.DVPGID, iface.IPs)
+		addWorkload("NetworkInterface", iface.Interface, iface.UID, iface.SourceNetwork, iface.PortGroupID, iface.IPs)
 	}
 	for _, allocation := range source.Allocations {
 		addWorkload("IPAddressAllocation", allocation.Allocation, allocation.UID, allocation.SourceNetwork, "", []string{allocation.IP})
