@@ -66,8 +66,14 @@ func (s *ClusterControlPlaneStore) Apply(i interface{}) error {
 func keyFunc(obj interface{}) (string, error) {
 	switch v := obj.(type) {
 	case *model.ClusterControlPlane:
+		if v == nil || v.Id == nil {
+			return "", fmt.Errorf("cluster control plane is missing an ID")
+		}
 		return *v.Id, nil
 	case *mpmodel.PrincipalIdentity:
+		if v == nil || v.Name == nil {
+			return "", fmt.Errorf("principal identity is missing a name")
+		}
 		return *v.Name, nil
 	default:
 		return "", fmt.Errorf("keyFunc doesn't support unknown type %v", reflect.TypeOf(obj))
