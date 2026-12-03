@@ -116,6 +116,9 @@ func TestDeleteDuringExecuteOrRollback(t *testing.T) {
 			} {
 				t.Run(tc.action+"/"+tc.state+"/"+tc.phase, func(t *testing.T) {
 					old := map[string]any{"metadata": map[string]any{"generation": 4}, "spec": map[string]any{"action": tc.action}, "status": map[string]any{"lastAction": tc.action, "actionState": tc.state, "actionGeneration": tc.generation, "observedGeneration": tc.generation, "phase": tc.phase}}
+					if tc.action == "Rollback" && tc.allowed {
+						old["status"].(map[string]any)["rollbackComplete"] = true
+					}
 					if tc.irreversible != "" {
 						old["status"].(map[string]any)["irreversibleAction"] = tc.irreversible
 					}
