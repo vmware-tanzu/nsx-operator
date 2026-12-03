@@ -86,13 +86,15 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 			}
 			return reservationWait(req, "ReservationsPending", fmt.Sprintf("%d reservation blockers. First: %s", len(blockers), message)), nil
 		}
-		meta.SetStatusCondition(&req.Status.Conditions, metav1.Condition{Type: "StagedReservationsReady", Status: metav1.ConditionTrue,
-			Reason: "ReservationsVerified", Message: "All discovered source addresses have ready staged reservations", ObservedGeneration: req.Generation})
 	}
 	// Discovery and NSX reads can take time. Recheck the live action before
 	// handing off, including when resuming an existing switch.
 	if err := h.checkExecuteCheckpoint(ctx, batch, req.Generation); err != nil {
 		return Result{}, err
+	}
+	if len(pending) != 0 {
+		meta.SetStatusCondition(&req.Status.Conditions, metav1.Condition{Type: "StagedReservationsReady", Status: metav1.ConditionTrue,
+			Reason: "ReservationsVerified", Message: "All discovered source addresses have ready staged reservations", ObservedGeneration: req.Generation})
 	}
 	return h.Cutover.Reconcile(ctx, req)
 }

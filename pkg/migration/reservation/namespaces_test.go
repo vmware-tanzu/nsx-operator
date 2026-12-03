@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	nsx "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
@@ -42,6 +43,30 @@ func TestCheckNamespacesBlocksMissingWorkloadInterfaces(t *testing.T) {
 		{client.ObjectKeyFromObject(pending), "WorkloadInterfaceCoverageUnresolved"},
 		{client.ObjectKeyFromObject(vm), "WorkloadInterfaceCoverageUnresolved"},
 	}, blockers)
+}
+
+func TestCheckNamespacesRejectsSameNameNamespaceReplacement(t *testing.T) {
+	ctx := context.Background()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "original"}}
+	reads := 0
+	reader := reservationClient(t, ns).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, underlying client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := underlying.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if observed, ok := obj.(*corev1.Namespace); ok && key.Name == ns.Name {
+				reads++
+				if reads == 2 {
+					observed.UID = "replacement"
+				}
+			}
+			return nil
+		},
+	}).Build()
+
+	blockers, err := CheckNamespaces(ctx, reader, []string{ns.Name}, StagingReferences{})
+	require.NoError(t, err)
+	require.Equal(t, []Blocker{{Resource: client.ObjectKeyFromObject(ns), Reason: "SourceNamespaceChanged"}}, blockers)
 }
 
 func TestCheckNamespacesRefreshesVIPs(t *testing.T) {

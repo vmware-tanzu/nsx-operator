@@ -55,6 +55,8 @@ type SourceInventory struct {
 	Allocations []SourceAllocation
 	VIPs        []SourceVIP
 	Issues      []Blocker
+
+	namespaceUIDs map[string]types.UID
 }
 
 // +kubebuilder:rbac:groups=netoperator.vmware.com,resources=networkinterfaces;ipaddressallocations,verbs=list
@@ -71,6 +73,7 @@ func DiscoverNamespaces(ctx context.Context, reader client.Reader, namespaces []
 	if reader == nil || len(namespaces) == 0 {
 		return result, fmt.Errorf("reader and namespace batch are required")
 	}
+	result.namespaceUIDs = make(map[string]types.UID, len(namespaces))
 	networks := sourceNetworkCache{}
 	seen := map[string]bool{}
 	for _, ns := range namespaces {
@@ -87,6 +90,7 @@ func DiscoverNamespaces(ctx context.Context, reader client.Reader, namespaces []
 		if err := reader.Get(ctx, types.NamespacedName{Name: ns}, &namespace); err != nil {
 			return SourceInventory{}, fmt.Errorf("reading namespace %s: %w", ns, err)
 		}
+		result.namespaceUIDs[ns] = namespace.UID
 		if !namespace.DeletionTimestamp.IsZero() {
 			issue(types.NamespacedName{Name: ns}, "NamespaceDeleting")
 		}

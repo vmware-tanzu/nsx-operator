@@ -94,6 +94,11 @@ func CheckNamespaces(ctx context.Context, reader client.Reader, namespaces []str
 	if err != nil || len(current.Issues) != 0 {
 		return current.Issues, err
 	}
+	for _, namespace := range namespaces {
+		if source.namespaceUIDs[namespace] != current.namespaceUIDs[namespace] {
+			return []Blocker{{Resource: types.NamespacedName{Name: namespace}, Reason: "SourceNamespaceChanged"}}, nil
+		}
+	}
 	if !reflect.DeepEqual(source, current) {
 		return []Blocker{{Reason: "SourceInventoryChanged"}}, nil
 	}

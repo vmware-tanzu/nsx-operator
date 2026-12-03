@@ -92,10 +92,15 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 	require.Contains(t, ready.Message, cause.Error())
 	require.Equal(t, 2, handoffs)
 
-	batch.Status.ActionGeneration = 1
-	require.NoError(t, kube.Status().Update(ctx, batch))
-	state.SwitchingNamespaces = batch.Spec.Namespaces
+	require.NoError(t, kube.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "before-switch", Namespace: "second-tenant"}}))
+	handler.ReadState = func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error) {
+		// Invalidate the checkpoint after the initial read but before handoff.
+		batch.Status.ActionGeneration = 1
+		require.NoError(t, kube.Status().Update(ctx, batch))
+		return state, nil
+	}
 	_, err = handler.Reconcile(ctx, req)
 	require.ErrorContains(t, err, "has no active checkpoint")
+	require.False(t, meta.IsStatusConditionTrue(status.Conditions, "StagedReservationsReady"))
 	require.Equal(t, 2, handoffs, "a stale checkpoint cannot resume provider cutover")
 }
