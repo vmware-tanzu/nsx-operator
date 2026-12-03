@@ -48,7 +48,7 @@ func (p Publisher) ensureShare(ctx context.Context, path string) error {
 
 // stagingShare checks whether staging can accept a share before NSX conversion.
 // A nil configuration means the path is already present.
-func (p Publisher) stagingShare(ctx context.Context, path string) (*unstructured.Unstructured, map[string]any, error) {
+func (p Publisher) stagingShare(ctx context.Context, paths ...string) (*unstructured.Unstructured, map[string]any, error) {
 	ns := &unstructured.Unstructured{}
 	ns.SetGroupVersionKind(supervisorNamespaceGVK)
 	if err := p.Reader.Get(ctx, client.ObjectKey{Name: StagingNamespace}, ns); err != nil {
@@ -68,19 +68,31 @@ func (p Publisher) stagingShare(ctx context.Context, path string) (*unstructured
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading staging SupervisorNamespace sharedSubnets: %w", err)
 	}
+	present := make(map[string]bool, len(shares))
 	for _, share := range shares {
 		entry, ok := share.(map[string]any)
 		if !ok {
 			return nil, nil, fmt.Errorf("staging SupervisorNamespace has an invalid sharedSubnet entry")
 		}
-		if entry["path"] == path {
-			return ns, nil, nil
+		if path, ok := entry["path"].(string); ok {
+			present[path] = true
 		}
 	}
-	if len(shares) >= maxStagingShares {
-		return nil, nil, fmt.Errorf("staging SupervisorNamespace is at the sharedSubnets limit of %d", maxStagingShares)
+	before := len(shares)
+	for _, path := range paths {
+		if present[path] {
+			continue
+		}
+		if len(shares) >= maxStagingShares {
+			return nil, nil, fmt.Errorf("staging SupervisorNamespace is at the sharedSubnets limit of %d", maxStagingShares)
+		}
+		shares = append(shares, map[string]any{"path": path})
+		present[path] = true
 	}
-	cfg["sharedSubnets"] = append(shares, map[string]any{"path": path})
+	if len(shares) == before {
+		return ns, nil, nil
+	}
+	cfg["sharedSubnets"] = shares
 	return ns, cfg, nil
 }
 
