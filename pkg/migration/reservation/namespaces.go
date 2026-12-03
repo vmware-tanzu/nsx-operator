@@ -35,8 +35,9 @@ type StagingReferences struct {
 }
 
 // CheckNamespaces re-reads the source inventory and verifies that it is covered
-// by Net Operator staging. Call with a direct API reader under cutover protection
-// immediately before switching the provider. Retry with fresh staging references
+// by Net Operator staging. For Stage 2, check only the batch that owns the
+// Supervisor's Namespace Execute slot. Use a direct API reader under cutover
+// protection immediately before switching the provider. Retry with fresh staging references
 // as addresses or ownership change.
 func CheckNamespaces(ctx context.Context, reader client.Reader, namespaces []string, staging StagingReferences) ([]Blocker, error) {
 	source, err := DiscoverNamespaces(ctx, reader, namespaces)

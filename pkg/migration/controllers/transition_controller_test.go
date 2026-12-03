@@ -271,21 +271,40 @@ func TestParallelNamespaceExecuteRequestsAreSerialized(t *testing.T) {
 	require.EqualValues(t, 1, handlerCalls.Load(), "the waiting request must remain blocked while the first Execute is active")
 }
 
-func TestNamespaceExecuteWaitsForPendingNewGeneration(t *testing.T) {
+func TestNamespaceExecuteWaitsForVerifiedCommit(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, api.AddToScheme(scheme))
 	previouslyCompleted := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch-a", Generation: 2},
 		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}},
 		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
-			LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, Phase: api.PhaseCompleted,
+			LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 2, ObservedGeneration: 2, Phase: api.PhaseCompleted,
 		}}}
 	current := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch-b", Generation: 2},
 		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(previouslyCompleted, current).Build()
 	r := Reconciler{Client: c}
-	waiting, err := r.namespaceExecuteBlock(context.Background(), current, nil)
+	waiting, err := r.namespaceExecuteBlock(context.Background(), current)
 	require.NoError(t, err)
-	require.Contains(t, waiting, "has priority under simultaneous Execute requests")
+	require.Contains(t, waiting, "must commit or complete verified rollback")
+
+	ctx := context.Background()
+	previouslyCompleted.Spec.Action = api.ActionCommit
+	require.NoError(t, c.Update(ctx, previouslyCompleted))
+	previouslyCompleted.Status.LastAction = api.ActionCommit
+	previouslyCompleted.Status.ActionState = api.ActionStateFailed
+	previouslyCompleted.Status.IrreversibleAction = string(api.ActionCommit)
+	previouslyCompleted.Status.Phase = api.PhaseCommitting
+	require.NoError(t, c.Update(ctx, previouslyCompleted))
+	waiting, err = r.namespaceExecuteBlock(ctx, current)
+	require.NoError(t, err)
+	require.Contains(t, waiting, "must commit or complete verified rollback")
+
+	previouslyCompleted.Status.ActionState = api.ActionStateSucceeded
+	previouslyCompleted.Status.Phase = api.PhaseCommitted
+	require.NoError(t, c.Update(ctx, previouslyCompleted))
+	waiting, err = r.namespaceExecuteBlock(ctx, current)
+	require.NoError(t, err)
+	require.Empty(t, waiting)
 }
 
 func TestNamespaceExecuteWaitsForRollbackToComplete(t *testing.T) {
@@ -325,6 +344,8 @@ func TestNamespaceExecuteWaitsForRollbackToComplete(t *testing.T) {
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: rollback.Name}, rollback))
 	rollback.Status.Phase = api.PhaseRolledBack
 	rollback.Status.ActionState = api.ActionStateSucceeded
+	rollback.Status.ObservedGeneration = rollback.Generation
+	rollback.Status.RollbackComplete = true
 	require.NoError(t, c.Status().Update(ctx, rollback))
 	_, err = r.Reconcile(ctx, request)
 	require.NoError(t, err)
@@ -382,46 +403,6 @@ func TestNamespaceRollbackWaitsForActiveExecute(t *testing.T) {
 	require.EqualValues(t, 1, rollbackCalls.Load(), "Rollback may start after Execute completes")
 }
 
-func TestCompletedRollbackRequiresCurrentSuccessfulCheckpoint(t *testing.T) {
-	tests := []struct {
-		name       string
-		status     *api.TransitionStatus
-		generation int64
-		completed  bool
-	}{
-		{name: "current successful rollback", status: &api.TransitionStatus{LastAction: api.ActionRollback, ActionState: api.ActionStateSucceeded, ActionGeneration: 4, Phase: api.PhaseRolledBack}, generation: 4, completed: true},
-		{name: "wrong last action", status: &api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 4, Phase: api.PhaseRolledBack}, generation: 4},
-		{name: "rollback still running", status: &api.TransitionStatus{LastAction: api.ActionRollback, ActionState: api.ActionStateRunning, ActionGeneration: 4, Phase: api.PhaseRolledBack}, generation: 4},
-		{name: "stale rollback generation", status: &api.TransitionStatus{LastAction: api.ActionRollback, ActionState: api.ActionStateSucceeded, ActionGeneration: 3, Phase: api.PhaseRolledBack}, generation: 4},
-		{name: "phase is not rolled back", status: &api.TransitionStatus{LastAction: api.ActionRollback, ActionState: api.ActionStateSucceeded, ActionGeneration: 4, Phase: api.PhaseRollingBack}, generation: 4},
-		{name: "missing status", generation: 4},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.completed, completedRollback(tc.status, tc.generation))
-		})
-	}
-}
-
-func TestCompletedExecuteUsesNamespaceTerminalPhases(t *testing.T) {
-	for _, tc := range []struct {
-		phase     string
-		completed bool
-	}{
-		{api.PhaseCompleted, true},
-		{api.PhaseCommitted, true},
-		{api.PhaseRolledBack, true},
-		{api.PhaseInfraTransitionComplete, false},
-		{api.PhaseFinalizing, false},
-		{api.PhaseFinalized, false},
-	} {
-		t.Run(tc.phase, func(t *testing.T) {
-			status := &api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 4, Phase: tc.phase}
-			require.Equal(t, tc.completed, completedExecute(status, 4))
-		})
-	}
-}
-
 func TestNamespaceExecuteExclusivityIgnoresControlPlaneTransition(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, api.AddToScheme(scheme))
@@ -434,7 +415,7 @@ func TestNamespaceExecuteExclusivityIgnoresControlPlaneTransition(t *testing.T) 
 		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(infra, current).Build()
 	r := Reconciler{Client: c}
-	waiting, err := r.namespaceExecuteBlock(context.Background(), current, nil)
+	waiting, err := r.namespaceExecuteBlock(context.Background(), current)
 	require.NoError(t, err)
 	require.Empty(t, waiting)
 }

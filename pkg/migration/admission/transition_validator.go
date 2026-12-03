@@ -18,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/transition"
 )
 
 const TransitionValidationPath = "/validate-migration-transition"
@@ -103,7 +104,7 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 			if status.LastAction == api.ActionCommit && status.IrreversibleAction == string(api.ActionCommit) && status.Phase == api.PhaseCommitted {
 				return admission.Allowed("namespace batch is committed")
 			}
-			if status.LastAction == api.ActionRollback && status.IrreversibleAction == "" && status.Phase == api.PhaseRolledBack {
+			if status.LastAction == api.ActionRollback && rollbackComplete && status.IrreversibleAction == "" && status.Phase == api.PhaseRolledBack {
 				return admission.Allowed("namespace batch is fully rolled back")
 			}
 			return admission.Denied("Namespace inputs remain protected until the batch is committed or fully rolled back")
@@ -148,7 +149,7 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 			return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("checking active migration Execute requests: %w", err))
 		}
 		if conflict != "" {
-			return admission.Denied(fmt.Sprintf("Migration transition %s is already using Execute; wait for it to reach a terminal phase", conflict))
+			return admission.Denied(fmt.Sprintf("Migration transition %s still holds the migration slot", conflict))
 		}
 		return admission.Allowed("current Evaluate succeeded")
 	}
@@ -231,7 +232,8 @@ func findConflictingExecute(ctx context.Context, reader client.Reader, currentUI
 		if other.Status != nil {
 			otherStatus = &other.Status.TransitionStatus
 		}
-		if other.UID != currentUID && executeOccupiesTransition(other.Spec.Action, otherStatus) {
+		if other.UID != currentUID && (transition.NamespaceBatchUnresolved(other) ||
+			(other.Spec.Action == api.ActionExecute && other.DeletionTimestamp.IsZero() && executeOccupiesTransition(other.Spec.Action, otherStatus))) {
 			conflicts = append(conflicts, "namespacenetworktransitions/"+other.Name)
 		}
 	}
