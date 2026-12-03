@@ -233,14 +233,7 @@ func (s *VPCService) GetNamespaceVPCPath(ctx context.Context, namespace string) 
 		}
 		return *vpc.Path, nil
 	}
-	ns, shared, err := s.resolveSharedVPCNamespace(ctx, namespace)
-	if err != nil {
-		return "", err
-	}
-	if shared != nil {
-		ns = shared
-	}
-	vpcs := s.VpcStore.GetVPCsByNamespaceIDFromStore(string(ns.UID))
+	vpcs := s.GetCurrentVPCsByNamespace(ctx, namespace)
 	if len(vpcs) != 1 || vpcs[0].Path == nil || *vpcs[0].Path == "" {
 		return "", fmt.Errorf("expected one VPC with a path for namespace %s, found %d", namespace, len(vpcs))
 	}

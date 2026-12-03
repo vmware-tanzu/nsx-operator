@@ -1961,6 +1961,105 @@ func TestGetVPCNetworkConfigByNamespace(t *testing.T) {
 	}
 }
 
+func TestGetNamespaceVPCPath(t *testing.T) {
+	service, _, _, _, _ := createService(t)
+	validPath := "/orgs/org/projects/project/vpcs/vpc"
+	tests := []struct {
+		name          string
+		networkConfig *v1alpha1.VPCNetworkConfiguration
+		configErr     error
+		vpc           *model.Vpc
+		vpcErr        error
+		currentVPCs   []*model.Vpc
+		wantPath      string
+		wantErr       string
+	}{
+		{
+			name:      "network config lookup error",
+			configErr: errors.New("config lookup failed"),
+			wantErr:   "config lookup failed",
+		},
+		{
+			name:    "network config unavailable",
+			wantErr: "not available",
+		},
+		{
+			name: "pre-created VPC",
+			networkConfig: &v1alpha1.VPCNetworkConfiguration{
+				Spec: v1alpha1.VPCNetworkConfigurationSpec{VPC: validPath},
+			},
+			vpc:      &model.Vpc{Path: common.String(validPath)},
+			wantPath: validPath,
+		},
+		{
+			name: "pre-created VPC lookup error",
+			networkConfig: &v1alpha1.VPCNetworkConfiguration{
+				Spec: v1alpha1.VPCNetworkConfigurationSpec{VPC: validPath},
+			},
+			vpcErr:  errors.New("NSX lookup failed"),
+			wantErr: "NSX lookup failed",
+		},
+		{
+			name: "pre-created VPC has no resolved path",
+			networkConfig: &v1alpha1.VPCNetworkConfiguration{
+				Spec: v1alpha1.VPCNetworkConfigurationSpec{VPC: validPath},
+			},
+			vpc:     &model.Vpc{},
+			wantErr: "not available",
+		},
+		{
+			name: "automatically created VPC unavailable",
+			networkConfig: &v1alpha1.VPCNetworkConfiguration{
+				Spec: v1alpha1.VPCNetworkConfigurationSpec{},
+			},
+			wantErr: "expected one VPC",
+		},
+		{
+			name: "automatically created VPC resolved",
+			networkConfig: &v1alpha1.VPCNetworkConfiguration{
+				Spec: v1alpha1.VPCNetworkConfigurationSpec{},
+			},
+			currentVPCs: []*model.Vpc{{Path: common.String(validPath)}},
+			wantPath:    validPath,
+		},
+		{
+			name: "multiple automatically created VPCs are ambiguous",
+			networkConfig: &v1alpha1.VPCNetworkConfiguration{
+				Spec: v1alpha1.VPCNetworkConfigurationSpec{},
+			},
+			currentVPCs: []*model.Vpc{{Path: common.String(validPath)}, {Path: common.String(validPath + "-other")}},
+			wantErr:     "expected one VPC",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			patches := gomonkey.ApplyMethod(reflect.TypeOf(service), "GetVPCNetworkConfigByNamespace",
+				func(_ *VPCService, _ string) (*v1alpha1.VPCNetworkConfiguration, error) {
+					return tt.networkConfig, tt.configErr
+				})
+			patches.ApplyMethod(reflect.TypeOf(service), "GetVPCFromNSXByPath",
+				func(_ *VPCService, _ string) (*model.Vpc, error) {
+					return tt.vpc, tt.vpcErr
+				})
+			patches.ApplyMethod(reflect.TypeOf(service), "GetCurrentVPCsByNamespace",
+				func(_ *VPCService, _ context.Context, _ string) []*model.Vpc {
+					return tt.currentVPCs
+				})
+			defer patches.Reset()
+
+			path, err := service.GetNamespaceVPCPath(t.Context(), "test-namespace")
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Empty(t, path)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantPath, path)
+		})
+	}
+}
+
 func TestVPCService_ListVPCInfo(t *testing.T) {
 	service, _, _, k8sClient, _ := createService(t)
 	tests := []struct {
