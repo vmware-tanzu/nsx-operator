@@ -36,7 +36,7 @@ type PortSettingClient interface {
 // uses the physical vCenter UUID and plain DVPG managed-object ID.
 type DVPGConversion struct {
 	VCenterUUID string
-	DVPGID      string
+	PortGroupID string
 	SubnetPath  string
 	Workflow    model.DvpgToSubnetWorkflow
 }
@@ -64,7 +64,7 @@ func (c *Converter) reconcile(ctx context.Context, conversion DVPGConversion, li
 	if c.Workflows == nil || c.PortSettings == nil {
 		return ConversionResult{}, fmt.Errorf("DVPG conversion requires NSX workflow and PortSetting clients")
 	}
-	tag, err := inspection.DVPGTag(conversion.VCenterUUID, conversion.DVPGID)
+	tag, err := inspection.DVPGTag(conversion.VCenterUUID, conversion.PortGroupID)
 	if err != nil {
 		return ConversionResult{}, err
 	}
@@ -78,10 +78,10 @@ func (c *Converter) reconcile(ctx context.Context, conversion DVPGConversion, li
 	}
 	settings, err := c.PortSettings.Find(ctx, tag)
 	if err != nil {
-		return ConversionResult{}, fmt.Errorf("finding existing PortSetting for %s: %w", conversion.DVPGID, err)
+		return ConversionResult{}, fmt.Errorf("finding existing PortSetting for %s: %w", conversion.PortGroupID, err)
 	}
 	if len(settings) > 1 {
-		return ConversionResult{}, fmt.Errorf("multiple PortSettings match DVPG %s", conversion.DVPGID)
+		return ConversionResult{}, fmt.Errorf("multiple PortSettings match DVPG %s", conversion.PortGroupID)
 	}
 	id := fmt.Sprintf("migration-dvpg-%x", sha256.Sum256([]byte(*tag.Tag)))
 	workflow, err := c.Workflows.GetStatus(ctx, id)
@@ -94,10 +94,10 @@ func (c *Converter) reconcile(ctx context.Context, conversion DVPGConversion, li
 	if len(settings) == 1 {
 		taggedPath = ptr.Deref(settings[0].Path, "")
 		if !isPortSettingChild(taggedPath, conversion.SubnetPath) {
-			return result, fmt.Errorf("tagged PortSetting %q for DVPG %s is outside expected Subnet %s", taggedPath, conversion.DVPGID, conversion.SubnetPath)
+			return result, fmt.Errorf("tagged PortSetting %q for DVPG %s is outside expected Subnet %s", taggedPath, conversion.PortGroupID, conversion.SubnetPath)
 		}
 		if linkedPath != "" && taggedPath != linkedPath {
-			return result, fmt.Errorf("tagged PortSetting %q for DVPG %s conflicts with published path %q", taggedPath, conversion.DVPGID, linkedPath)
+			return result, fmt.Errorf("tagged PortSetting %q for DVPG %s conflicts with published path %q", taggedPath, conversion.PortGroupID, linkedPath)
 		}
 	}
 	if err == nil {
@@ -133,7 +133,7 @@ func (c *Converter) reconcile(ctx context.Context, conversion DVPGConversion, li
 	}
 	if phase == nsxworkflow.DesiredStatePlan {
 		if linkedPath != "" || taggedPath != "" {
-			return result, fmt.Errorf("DVPG %s already has a mapped or tagged PortSetting but workflow %s is still in PLAN", conversion.DVPGID, id)
+			return result, fmt.Errorf("DVPG %s already has a mapped or tagged PortSetting but workflow %s is still in PLAN", conversion.PortGroupID, id)
 		}
 		if workflow.Revision == nil || workflow.ConversionPayload == nil {
 			return result, fmt.Errorf("NSX workflow %s completed PLAN without a revision and conversion payload", id)
@@ -148,16 +148,16 @@ func (c *Converter) reconcile(ctx context.Context, conversion DVPGConversion, li
 		return result, err
 	}
 	if linkedPath != "" && linkedPath != path {
-		return result, fmt.Errorf("workflow %s realized PortSetting %q for DVPG %s, but the published path is %q", id, path, conversion.DVPGID, linkedPath)
+		return result, fmt.Errorf("workflow %s realized PortSetting %q for DVPG %s, but the published path is %q", id, path, conversion.PortGroupID, linkedPath)
 	}
 	if taggedPath != "" && taggedPath != path {
-		return result, fmt.Errorf("DVPG %s has tagged PortSetting %q but workflow %s realized %q", conversion.DVPGID, taggedPath, id, path)
+		return result, fmt.Errorf("DVPG %s has tagged PortSetting %q but workflow %s realized %q", conversion.PortGroupID, taggedPath, id, path)
 	}
 	return c.confirmSetting(ctx, conversion, tag, result, path, taggedPath == "")
 }
 
 func (conversion DVPGConversion) validate() error {
-	if !subnetPathPattern.MatchString(conversion.SubnetPath) || !dvpgIDPattern.MatchString(conversion.DVPGID) || len(conversion.Workflow.DvpgSpec) != 1 {
+	if !subnetPathPattern.MatchString(conversion.SubnetPath) || !dvpgIDPattern.MatchString(conversion.PortGroupID) || len(conversion.Workflow.DvpgSpec) != 1 {
 		return fmt.Errorf("DVPG conversion requires one DVPG and a complete target VPC/Subnet path")
 	}
 	split := strings.LastIndex(conversion.SubnetPath, "/subnets/")
@@ -165,7 +165,7 @@ func (conversion DVPGConversion) validate() error {
 	dvpg := conversion.Workflow.DvpgSpec[0]
 	managerID, switchID, hasManager := strings.Cut(ptr.Deref(conversion.Workflow.VdsRef, ""), ":")
 	if ptr.Deref(conversion.Workflow.VpcPath, "") != vpcPath || !hasManager || !dvpgIDPattern.MatchString(managerID) ||
-		!dvpgIDPattern.MatchString(switchID) || ptr.Deref(dvpg.DvpgRef, "") != managerID+":"+conversion.DVPGID ||
+		!dvpgIDPattern.MatchString(switchID) || ptr.Deref(dvpg.DvpgRef, "") != managerID+":"+conversion.PortGroupID ||
 		dvpg.SubnetConfig == nil || ptr.Deref(dvpg.SubnetConfig.SubnetId, "") != subnetID ||
 		dvpg.DistributedVlanConnectionConfig == nil || ptr.Deref(dvpg.DistributedVlanConnectionConfig.DistributedVlanConnectionId, "") == "" {
 		return fmt.Errorf("DVPG conversion requires compatible DVPG, VDS, Subnet, and DVC identities")

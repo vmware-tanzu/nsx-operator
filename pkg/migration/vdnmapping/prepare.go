@@ -40,7 +40,7 @@ func (p Preparer) Reconcile(ctx context.Context, plan VDNPlan) (Preparation, err
 	mapping := Mapping{SourceName: plan.SourceName, SourceUID: plan.SourceUID, SubnetPath: plan.DVPGs[0].SubnetPath, PortSettings: map[string]string{}}
 	var dvcID string
 	for _, conversion := range plan.DVPGs {
-		if _, exists := mapping.PortSettings[conversion.DVPGID]; exists || conversion.SubnetPath != mapping.SubnetPath || conversion.VCenterUUID != plan.DVPGs[0].VCenterUUID {
+		if _, exists := mapping.PortSettings[conversion.PortGroupID]; exists || conversion.SubnetPath != mapping.SubnetPath || conversion.VCenterUUID != plan.DVPGs[0].VCenterUUID {
 			return Preparation{}, fmt.Errorf("VDN %s requires distinct DVPGs from one vCenter on one target Subnet", plan.SourceName)
 		}
 		if err := conversion.validate(); err != nil {
@@ -51,7 +51,7 @@ func (p Preparer) Reconcile(ctx context.Context, plan VDNPlan) (Preparation, err
 			return Preparation{}, fmt.Errorf("VDN %s requires one DVC for the shared target Subnet", plan.SourceName)
 		}
 		dvcID = id
-		mapping.PortSettings[conversion.DVPGID] = ""
+		mapping.PortSettings[conversion.PortGroupID] = ""
 	}
 	if err := p.Publisher.checkSource(ctx, mapping); err != nil {
 		return Preparation{}, err
@@ -66,14 +66,14 @@ func (p Preparer) Reconcile(ctx context.Context, plan VDNPlan) (Preparation, err
 	}
 	result := Preparation{WorkflowIDs: make(map[string]string, len(plan.DVPGs))}
 	for _, conversion := range plan.DVPGs {
-		converted, err := p.Converter.reconcile(ctx, conversion, linkedSettings[conversion.DVPGID])
+		converted, err := p.Converter.reconcile(ctx, conversion, linkedSettings[conversion.PortGroupID])
 		if converted.WorkflowID != "" {
-			result.WorkflowIDs[conversion.DVPGID] = converted.WorkflowID
+			result.WorkflowIDs[conversion.PortGroupID] = converted.WorkflowID
 		}
 		if err != nil || converted.PortSettingPath == "" {
 			return result, err
 		}
-		mapping.PortSettings[conversion.DVPGID] = converted.PortSettingPath
+		mapping.PortSettings[conversion.PortGroupID] = converted.PortSettingPath
 	}
 	link, err := p.Publisher.Reconcile(ctx, mapping)
 	if err != nil || link == nil || link.GetGeneration() == 0 {

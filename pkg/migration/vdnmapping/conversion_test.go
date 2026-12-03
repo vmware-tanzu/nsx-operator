@@ -71,7 +71,7 @@ func (s *conversionSettings) EnsureTag(_ context.Context, path, _ string, _ mode
 }
 
 func conversionRequest() DVPGConversion {
-	return DVPGConversion{VCenterUUID: "vc-1", DVPGID: "dvportgroup-1", SubnetPath: targetPath,
+	return DVPGConversion{VCenterUUID: "vc-1", PortGroupID: "dvportgroup-1", SubnetPath: targetPath,
 		Workflow: model.DvpgToSubnetWorkflow{
 			VpcPath: ptr.To("/orgs/default/projects/workload/vpcs/target"), VdsRef: ptr.To("cm-1:dvs-1"),
 			DvpgSpec: []model.DvpgToSubnetDvpgSpec{{DvpgRef: ptr.To("cm-1:dvportgroup-1"),
@@ -132,7 +132,7 @@ func TestConverterRejectsTaggedSettingOnAnotherSubnet(t *testing.T) {
 func TestPreparerWaitsForCurrentLinkReadiness(t *testing.T) {
 	ctx := context.Background()
 	dvpg := conversionRequest()
-	source := testSourceVDN(t, "source", "source-uid", dvpg.DVPGID)
+	source := testSourceVDN(t, "source", "source-uid", dvpg.PortGroupID)
 	subnet := &vpc.Subnet{
 		ObjectMeta: metav1.ObjectMeta{Name: "staging-alias", Namespace: StagingNamespace,
 			Annotations: map[string]string{nsx.AnnotationAssociatedResource: "workload:target:vlan-120"}},
@@ -147,7 +147,7 @@ func TestPreparerWaitsForCurrentLinkReadiness(t *testing.T) {
 	require.False(t, pending.Ready)
 
 	link, err := newLink(Mapping{SourceName: source.GetName(), SourceUID: source.GetUID(), SubnetPath: targetPath,
-		PortSettings: map[string]string{dvpg.DVPGID: settings.path}})
+		PortSettings: map[string]string{dvpg.PortGroupID: settings.path}})
 	require.NoError(t, err)
 	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(link), link))
 	link.SetGeneration(2)
@@ -168,7 +168,7 @@ func TestPreparerWaitsForCurrentLinkReadiness(t *testing.T) {
 func TestPreparerChecksStagingCapacityBeforeConversion(t *testing.T) {
 	ctx := context.Background()
 	dvpg := conversionRequest()
-	source := testSourceVDN(t, "source", "source-uid", dvpg.DVPGID)
+	source := testSourceVDN(t, "source", "source-uid", dvpg.PortGroupID)
 	publisher, kube, staging := testPublisher(t, source)
 	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(staging), staging))
 	shares := make([]any, maxStagingShares)
@@ -217,10 +217,10 @@ func TestConverterChecksExistingWorkflowBeforeReusingTag(t *testing.T) {
 
 func TestPreparerRejectsMixedDVCBeforeAnyConversion(t *testing.T) {
 	first, second := conversionRequest(), conversionRequest()
-	second.DVPGID = "dvportgroup-2"
+	second.PortGroupID = "dvportgroup-2"
 	second.Workflow.DvpgSpec[0].DvpgRef = ptr.To("cm-1:dvportgroup-2")
 	second.Workflow.DvpgSpec[0].DistributedVlanConnectionConfig.DistributedVlanConnectionId = ptr.To("dvc-2")
-	source := testSourceVDN(t, "multi", "source-uid", first.DVPGID, second.DVPGID)
+	source := testSourceVDN(t, "multi", "source-uid", first.PortGroupID, second.PortGroupID)
 	publisher, _, _ := testPublisher(t, source)
 	workflows := &conversionWorkflows{}
 	preparer := Preparer{Publisher: publisher, Converter: &Converter{Workflows: workflows, PortSettings: &conversionSettings{}}}
@@ -243,9 +243,9 @@ func (s settingsByDVPG) EnsureTag(ctx context.Context, path, dvc string, tag mod
 func TestPreparerRecoversMultiDVPGAfterRestart(t *testing.T) {
 	ctx := context.Background()
 	first, second := conversionRequest(), conversionRequest()
-	second.DVPGID = "dvportgroup-2"
+	second.PortGroupID = "dvportgroup-2"
 	second.Workflow.DvpgSpec[0].DvpgRef = ptr.To("cm-1:dvportgroup-2")
-	source := testSourceVDN(t, "multi", "source-uid", first.DVPGID, second.DVPGID)
+	source := testSourceVDN(t, "multi", "source-uid", first.PortGroupID, second.PortGroupID)
 	subnet := &vpc.Subnet{
 		ObjectMeta: metav1.ObjectMeta{Name: "staging-alias", Namespace: StagingNamespace,
 			Annotations: map[string]string{nsx.AnnotationAssociatedResource: "workload:target:vlan-120"}},
@@ -261,9 +261,9 @@ func TestPreparerRecoversMultiDVPGAfterRestart(t *testing.T) {
 	preparer := Preparer{Publisher: publisher, Converter: &Converter{Workflows: workflows, PortSettings: settings}}
 	pending, err := preparer.Reconcile(ctx, plan)
 	require.NoError(t, err)
-	handle := pending.WorkflowIDs[second.DVPGID]
+	handle := pending.WorkflowIDs[second.PortGroupID]
 	require.NotEmpty(t, handle)
-	require.NotContains(t, pending.WorkflowIDs, first.DVPGID)
+	require.NotContains(t, pending.WorkflowIDs, first.PortGroupID)
 	require.False(t, pending.Ready)
 
 	workflows.current.DesiredState = ptr.To(nsxworkflow.DesiredStateConversion)
@@ -276,10 +276,10 @@ func TestPreparerRecoversMultiDVPGAfterRestart(t *testing.T) {
 	require.NoError(t, err)
 	published, err := preparer.Reconcile(ctx, plan)
 	require.NoError(t, err)
-	require.Equal(t, map[string]string{second.DVPGID: handle}, published.WorkflowIDs)
+	require.Equal(t, map[string]string{second.PortGroupID: handle}, published.WorkflowIDs)
 
 	mapping := Mapping{SourceName: source.GetName(), SourceUID: source.GetUID(), SubnetPath: targetPath,
-		PortSettings: map[string]string{first.DVPGID: settings["vc-1:dvportgroup-1"].path, second.DVPGID: setting.path}}
+		PortSettings: map[string]string{first.PortGroupID: settings["vc-1:dvportgroup-1"].path, second.PortGroupID: setting.path}}
 	link, err := newLink(mapping)
 	require.NoError(t, err)
 	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(link), link))
@@ -290,13 +290,13 @@ func TestPreparerRecoversMultiDVPGAfterRestart(t *testing.T) {
 func TestPreparerVerifiesPublishedMappingBeforeConversion(t *testing.T) {
 	ctx := context.Background()
 	dvpg := conversionRequest()
-	source := testSourceVDN(t, "source", "source-uid", dvpg.DVPGID)
+	source := testSourceVDN(t, "source", "source-uid", dvpg.PortGroupID)
 	plan := VDNPlan{SourceName: source.GetName(), SourceUID: source.GetUID(), DVPGs: []DVPGConversion{dvpg}}
 
 	t.Run("conflicting Subnet blocks NSX writes", func(t *testing.T) {
 		other := targetPath + "-other"
 		link, err := newLink(Mapping{SourceName: plan.SourceName, SourceUID: plan.SourceUID, SubnetPath: other,
-			PortSettings: map[string]string{dvpg.DVPGID: other + "/port-settings/dvpg-1"}})
+			PortSettings: map[string]string{dvpg.PortGroupID: other + "/port-settings/dvpg-1"}})
 		require.NoError(t, err)
 		publisher, _, _ := testPublisher(t, source, link)
 		workflows := &conversionWorkflows{}
@@ -310,7 +310,7 @@ func TestPreparerVerifiesPublishedMappingBeforeConversion(t *testing.T) {
 	t.Run("direct read reuses a published setting while search lags", func(t *testing.T) {
 		path := targetPath + "/port-settings/dvpg-1"
 		link, err := newLink(Mapping{SourceName: plan.SourceName, SourceUID: plan.SourceUID, SubnetPath: targetPath,
-			PortSettings: map[string]string{dvpg.DVPGID: path}})
+			PortSettings: map[string]string{dvpg.PortGroupID: path}})
 		require.NoError(t, err)
 		publisher, kube, staging := testPublisher(t, source, link)
 		workflows := &conversionWorkflows{}
