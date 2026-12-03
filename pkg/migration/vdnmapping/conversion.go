@@ -4,6 +4,7 @@
 package vdnmapping
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -56,6 +57,10 @@ type Converter struct {
 // Reconcile reuses a compatible tagged setting, or plans and converts exactly
 // one physical DVPG. An empty PortSettingPath means the operation is pending.
 func (c *Converter) Reconcile(ctx context.Context, conversion DVPGConversion) (ConversionResult, error) {
+	return c.reconcile(ctx, conversion, "")
+}
+
+func (c *Converter) reconcile(ctx context.Context, conversion DVPGConversion, linkedPath string) (ConversionResult, error) {
 	if c.Workflows == nil || c.PortSettings == nil {
 		return ConversionResult{}, fmt.Errorf("DVPG conversion requires NSX workflow and PortSetting clients")
 	}
@@ -91,6 +96,9 @@ func (c *Converter) Reconcile(ctx context.Context, conversion DVPGConversion) (C
 		if !isPortSettingChild(taggedPath, conversion.SubnetPath) {
 			return result, fmt.Errorf("tagged PortSetting %q for DVPG %s is outside expected Subnet %s", taggedPath, conversion.DVPGID, conversion.SubnetPath)
 		}
+		if linkedPath != "" && taggedPath != linkedPath {
+			return result, fmt.Errorf("tagged PortSetting %q for DVPG %s conflicts with published path %q", taggedPath, conversion.DVPGID, linkedPath)
+		}
 	}
 	if err == nil {
 		result.WorkflowID = id
@@ -100,9 +108,10 @@ func (c *Converter) Reconcile(ctx context.Context, conversion DVPGConversion) (C
 		if err := conversion.checkWorkflow(workflow); err != nil {
 			return result, err
 		}
-	} else if taggedPath != "" {
-		// A previously committed conversion can outlive its workflow.
-		return c.confirmSetting(ctx, conversion, tag, result, taggedPath, false)
+	} else if publishedPath := cmp.Or(linkedPath, taggedPath); publishedPath != "" {
+		// A committed conversion can outlive its workflow. A published link
+		// gives us the exact path to verify even when the search index lags.
+		return c.confirmSetting(ctx, conversion, tag, result, publishedPath, false)
 	}
 	request := conversion.Workflow
 	request.Id = ptr.To(id)
@@ -123,8 +132,8 @@ func (c *Converter) Reconcile(ctx context.Context, conversion DVPGConversion) (C
 		return result, err
 	}
 	if phase == nsxworkflow.DesiredStatePlan {
-		if taggedPath != "" {
-			return result, fmt.Errorf("DVPG %s already has a tagged PortSetting but workflow %s is still in PLAN", conversion.DVPGID, id)
+		if linkedPath != "" || taggedPath != "" {
+			return result, fmt.Errorf("DVPG %s already has a mapped or tagged PortSetting but workflow %s is still in PLAN", conversion.DVPGID, id)
 		}
 		if workflow.Revision == nil || workflow.ConversionPayload == nil {
 			return result, fmt.Errorf("NSX workflow %s completed PLAN without a revision and conversion payload", id)
@@ -137,6 +146,9 @@ func (c *Converter) Reconcile(ctx context.Context, conversion DVPGConversion) (C
 	path, err := convertedSettingPath(workflow.WorkflowState.MigrationStatus.NsxObject, conversion.SubnetPath)
 	if err != nil {
 		return result, err
+	}
+	if linkedPath != "" && linkedPath != path {
+		return result, fmt.Errorf("workflow %s realized PortSetting %q for DVPG %s, but the published path is %q", id, path, conversion.DVPGID, linkedPath)
 	}
 	if taggedPath != "" && taggedPath != path {
 		return result, fmt.Errorf("DVPG %s has tagged PortSetting %q but workflow %s realized %q", conversion.DVPGID, taggedPath, id, path)

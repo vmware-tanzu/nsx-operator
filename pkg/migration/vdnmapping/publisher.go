@@ -63,8 +63,7 @@ func (p Publisher) Reconcile(ctx context.Context, mapping Mapping) (*unstructure
 	if err := p.checkSource(ctx, mapping); err != nil {
 		return nil, err
 	}
-	existing, err := p.findLink(ctx, desired, mapping)
-	if err != nil {
+	if _, err := p.findLink(ctx, mapping); err != nil {
 		return nil, err
 	}
 	if err := p.ensureShare(ctx, mapping.SubnetPath); err != nil {
@@ -77,8 +76,9 @@ func (p Publisher) Reconcile(ctx context.Context, mapping Mapping) (*unstructure
 	if err := p.checkSource(ctx, mapping); err != nil {
 		return nil, err
 	}
-	if existing != nil {
-		return p.findLink(ctx, desired, mapping)
+	// The share can become ready after another reconcile publishes a link.
+	if existing, err := p.findLink(ctx, mapping); err != nil || existing != nil {
+		return existing, err
 	}
 	if err := p.Writer.Create(ctx, desired); err == nil {
 		return desired, nil
@@ -86,7 +86,7 @@ func (p Publisher) Reconcile(ctx context.Context, mapping Mapping) (*unstructure
 		return nil, fmt.Errorf("creating VDNSubnetLink for %s: %w", mapping.SourceName, err)
 	}
 	// The name may belong to a concurrent reconcile or an unrelated link.
-	return p.findLink(ctx, desired, mapping)
+	return p.findLink(ctx, mapping)
 }
 
 func newLink(mapping Mapping) (*unstructured.Unstructured, error) {
@@ -114,17 +114,23 @@ func newLink(mapping Mapping) (*unstructured.Unstructured, error) {
 	}
 	// The pinned net-operator-api module predates this CRD. Keep the wire fields
 	// aligned with the published CRD until the typed API is available upstream.
-	link := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{
+	link := linkForSource(mapping)
+	link.Object["spec"] = map[string]any{
 		"sourceVDN":    map[string]any{"name": mapping.SourceName},
 		"subnetPath":   mapping.SubnetPath,
 		"dvpgMappings": mappings,
-	}}}
+	}
+	return link, nil
+}
+
+func linkForSource(mapping Mapping) *unstructured.Unstructured {
+	link := &unstructured.Unstructured{}
 	link.SetGroupVersionKind(netop.SchemeGroupVersion.WithKind(linkKind))
 	link.SetName(fmt.Sprintf("vdn-subnet-link-%x", sha256.Sum256([]byte(mapping.SourceUID))))
 	link.SetOwnerReferences([]metav1.OwnerReference{{
 		APIVersion: netop.SchemeGroupVersion.String(), Kind: sourceKind, Name: mapping.SourceName, UID: mapping.SourceUID,
 	}})
-	return link, nil
+	return link
 }
 
 func (p Publisher) checkSource(ctx context.Context, mapping Mapping) error {
@@ -159,7 +165,8 @@ func (p Publisher) checkSource(ctx context.Context, mapping Mapping) error {
 	return nil
 }
 
-func (p Publisher) findLink(ctx context.Context, desired *unstructured.Unstructured, mapping Mapping) (*unstructured.Unstructured, error) {
+func (p Publisher) findLink(ctx context.Context, mapping Mapping) (*unstructured.Unstructured, error) {
+	desired := linkForSource(mapping)
 	var links unstructured.UnstructuredList
 	links.SetGroupVersionKind(netop.SchemeGroupVersion.WithKind(linkKind + "List"))
 	if err := p.Reader.List(ctx, &links, client.MatchingFields{sourceNameField: mapping.SourceName}); err != nil {
@@ -204,19 +211,42 @@ func hasOwner(link *unstructured.Unstructured, owner metav1.OwnerReference) bool
 func matchesMapping(link *unstructured.Unstructured, mapping Mapping) bool {
 	sourceName, _, _ := unstructured.NestedString(link.Object, "spec", "sourceVDN", "name")
 	path, _, _ := unstructured.NestedString(link.Object, "spec", "subnetPath")
-	entries, _, _ := unstructured.NestedSlice(link.Object, "spec", "dvpgMappings")
-	if !link.GetDeletionTimestamp().IsZero() || sourceName != mapping.SourceName || path != mapping.SubnetPath || len(entries) != len(mapping.PortSettings) {
+	if !link.GetDeletionTimestamp().IsZero() || sourceName != mapping.SourceName || path != mapping.SubnetPath {
 		return false
 	}
+	actual := mappedPortSettings(link)
+	if len(actual) != len(mapping.PortSettings) {
+		return false
+	}
+	for id, expected := range mapping.PortSettings {
+		setting := actual[id]
+		// An empty expected path checks the backing set before conversion.
+		if !isPortSettingChild(setting, path) || (expected != "" && setting != expected) {
+			return false
+		}
+	}
+	return true
+}
+
+func mappedPortSettings(link *unstructured.Unstructured) map[string]string {
+	if link == nil {
+		return nil
+	}
+	entries, _, _ := unstructured.NestedSlice(link.Object, "spec", "dvpgMappings")
 	actual := make(map[string]string, len(entries))
+	paths := make(map[string]bool, len(entries))
 	for _, value := range entries {
 		entry, ok := value.(map[string]any)
 		if !ok {
-			return false
+			return nil
 		}
 		id, _, _ := unstructured.NestedString(entry, "dvpgID")
 		setting, _, _ := unstructured.NestedString(entry, "portSettingPath")
+		if _, duplicate := actual[id]; duplicate || paths[setting] {
+			return nil
+		}
 		actual[id] = setting
+		paths[setting] = true
 	}
-	return maps.Equal(actual, mapping.PortSettings)
+	return actual
 }

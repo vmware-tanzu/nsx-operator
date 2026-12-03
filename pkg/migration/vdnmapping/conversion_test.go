@@ -45,13 +45,14 @@ func (f *conversionWorkflows) Put(_ context.Context, workflow model.DvpgToSubnet
 }
 
 type conversionSettings struct {
-	path   string
-	tagged bool
-	writes int
+	path      string
+	tagged    bool
+	unindexed bool
+	writes    int
 }
 
 func (s *conversionSettings) Find(context.Context, model.Tag) ([]model.VpcSubnetPortSetting, error) {
-	if !s.tagged {
+	if !s.tagged || s.unindexed {
 		return nil, nil
 	}
 	return []model.VpcSubnetPortSetting{{Path: &s.path}}, nil
@@ -284,4 +285,44 @@ func TestPreparerRecoversMultiDVPGAfterRestart(t *testing.T) {
 	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(link), link))
 	require.True(t, matchesMapping(link, mapping))
 	require.Equal(t, []string{nsxworkflow.DesiredStatePlan}, workflows.puts)
+}
+
+func TestPreparerVerifiesPublishedMappingBeforeConversion(t *testing.T) {
+	ctx := context.Background()
+	dvpg := conversionRequest()
+	source := testSourceVDN(t, "source", "source-uid", dvpg.DVPGID)
+	plan := VDNPlan{SourceName: source.GetName(), SourceUID: source.GetUID(), DVPGs: []DVPGConversion{dvpg}}
+
+	t.Run("conflicting Subnet blocks NSX writes", func(t *testing.T) {
+		other := targetPath + "-other"
+		link, err := newLink(Mapping{SourceName: plan.SourceName, SourceUID: plan.SourceUID, SubnetPath: other,
+			PortSettings: map[string]string{dvpg.DVPGID: other + "/port-settings/dvpg-1"}})
+		require.NoError(t, err)
+		publisher, _, _ := testPublisher(t, source, link)
+		workflows := &conversionWorkflows{}
+		preparer := Preparer{Publisher: publisher, Converter: &Converter{Workflows: workflows, PortSettings: &conversionSettings{}}}
+
+		_, err = preparer.Reconcile(ctx, plan)
+		require.ErrorContains(t, err, "conflicts with the mapping")
+		require.Empty(t, workflows.puts)
+	})
+
+	t.Run("direct read reuses a published setting while search lags", func(t *testing.T) {
+		path := targetPath + "/port-settings/dvpg-1"
+		link, err := newLink(Mapping{SourceName: plan.SourceName, SourceUID: plan.SourceUID, SubnetPath: targetPath,
+			PortSettings: map[string]string{dvpg.DVPGID: path}})
+		require.NoError(t, err)
+		publisher, kube, staging := testPublisher(t, source, link)
+		workflows := &conversionWorkflows{}
+		settings := &conversionSettings{path: path, tagged: true, unindexed: true}
+		preparer := Preparer{Publisher: publisher, Converter: &Converter{Workflows: workflows, PortSettings: settings}}
+
+		// A committed conversion may have no remaining base workflow.
+		_, err = preparer.Reconcile(ctx, plan)
+		require.NoError(t, err)
+		require.Empty(t, workflows.puts)
+		require.Zero(t, settings.writes)
+		require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(staging), staging))
+		require.Contains(t, subnetShares(t, staging), map[string]any{"path": targetPath})
+	})
 }

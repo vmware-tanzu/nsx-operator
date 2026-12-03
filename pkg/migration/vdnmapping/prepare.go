@@ -56,12 +56,17 @@ func (p Preparer) Reconcile(ctx context.Context, plan VDNPlan) (Preparation, err
 	if err := p.Publisher.checkSource(ctx, mapping); err != nil {
 		return Preparation{}, err
 	}
+	existing, err := p.Publisher.findLink(ctx, mapping)
+	if err != nil {
+		return Preparation{}, err
+	}
+	linkedSettings := mappedPortSettings(existing)
 	if _, _, err := p.Publisher.stagingShare(ctx, mapping.SubnetPath); err != nil {
 		return Preparation{}, err
 	}
 	result := Preparation{WorkflowIDs: make(map[string]string, len(plan.DVPGs))}
 	for _, conversion := range plan.DVPGs {
-		converted, err := p.Converter.Reconcile(ctx, conversion)
+		converted, err := p.Converter.reconcile(ctx, conversion, linkedSettings[conversion.DVPGID])
 		if converted.WorkflowID != "" {
 			result.WorkflowIDs[conversion.DVPGID] = converted.WorkflowID
 		}

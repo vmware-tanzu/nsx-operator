@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	nsx "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
@@ -192,4 +193,36 @@ func TestSameNameVDNReplacementUsesNewLinkIdentity(t *testing.T) {
 	require.NotNil(t, link)
 	require.NotEqual(t, oldLink.GetName(), link.GetName())
 	require.Equal(t, source.GetUID(), link.GetOwnerReferences()[0].UID)
+}
+
+func TestPublisherReusesLinkPublishedWhileCheckingShare(t *testing.T) {
+	ctx := context.Background()
+	source := testSourceVDN(t, "vdn", "source-uid", "dvportgroup-1")
+	mapping := Mapping{SourceName: source.GetName(), SourceUID: source.GetUID(), SubnetPath: targetPath,
+		PortSettings: map[string]string{"dvportgroup-1": targetPath + "/port-settings/first"}}
+	link, err := newLink(mapping)
+	require.NoError(t, err)
+	canonicalName := link.GetName()
+	link.SetName("existing-vdn-link")
+	subnet := &vpc.Subnet{
+		ObjectMeta: metav1.ObjectMeta{Name: "staging-alias", Namespace: StagingNamespace,
+			Annotations: map[string]string{nsx.AnnotationAssociatedResource: "workload:target:vlan-120"}},
+		Status: vpc.SubnetStatus{Shared: true, Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}}},
+	}
+	publisher, kube, _ := testPublisher(t, source, subnet)
+	publisher.Reader = interceptor.NewClient(kube.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*vpc.SubnetList); ok {
+				require.NoError(t, c.Create(ctx, link))
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+
+	current, err := publisher.Reconcile(ctx, mapping)
+	require.NoError(t, err)
+	require.Equal(t, link.GetName(), current.GetName())
+	desired, err := newLink(mapping)
+	require.NoError(t, err)
+	require.True(t, apierrors.IsNotFound(kube.Get(ctx, client.ObjectKey{Name: canonicalName}, desired)))
 }
