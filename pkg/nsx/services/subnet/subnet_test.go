@@ -2561,6 +2561,10 @@ func TestRemoveSubnetFromCache(t *testing.T) {
 }
 
 func TestGetSharedSubnetResourceMapSnapshot(t *testing.T) {
+	empty := (&SubnetService{}).GetSharedSubnetResourceMapSnapshot()
+	assert.NotNil(t, empty)
+	assert.Empty(t, empty)
+
 	const associatedResource = "project1:vpc1:subnet1"
 	original := types.NamespacedName{Namespace: "test-ns", Name: "subnet-original"}
 	snapshotOnly := types.NamespacedName{Namespace: "test-ns", Name: "subnet-snapshot"}
@@ -2635,6 +2639,7 @@ func TestGetNSXSubnetCacheKeys(t *testing.T) {
 			}),
 		},
 	}
+	assert.Empty(t, service.GetNSXSubnetCacheKeys())
 	service.UpdateNSXSubnetCache("project1:vpc1:subnet1", &model.VpcSubnet{}, nil)
 	service.UpdateNSXSubnetCache("project1:vpc1:subnet2", &model.VpcSubnet{}, nil)
 	keys := service.GetNSXSubnetCacheKeys()
@@ -2678,6 +2683,130 @@ func TestRemoveSubnetFromCacheIfUnshared(t *testing.T) {
 	assert.True(t, service.RemoveSubnetFromCacheIfUnshared(associatedResource))
 	assert.Equal(t, []string{"project1:vpc1:subnet2"}, service.GetNSXSubnetCacheKeys())
 	assert.False(t, service.RemoveSubnetFromCacheIfUnshared(associatedResource), "a missing cache entry must not be reported as removed")
+}
+
+func TestAddAndRemoveSharedSubnetToResourceMap(t *testing.T) {
+	service := &SubnetService{
+		SharedSubnetData: SharedSubnetData{
+			SharedSubnetResourceMap: make(map[string]sets.Set[types.NamespacedName]),
+		},
+	}
+
+	resKey := "res-1"
+	sub1 := types.NamespacedName{Namespace: "ns1", Name: "sub1"}
+	sub2 := types.NamespacedName{Namespace: "ns1", Name: "sub2"}
+
+	// Add first subnet
+	service.AddSharedSubnetToResourceMap(resKey, sub1)
+	assert.True(t, service.HasSharedSubnetResource(resKey))
+	assert.Equal(t, 1, service.SharedSubnetResourceMap[resKey].Len())
+	assert.True(t, service.SharedSubnetResourceMap[resKey].Has(sub1))
+
+	// Add second subnet to same resource
+	service.AddSharedSubnetToResourceMap(resKey, sub2)
+	assert.Equal(t, 2, service.SharedSubnetResourceMap[resKey].Len())
+	assert.True(t, service.SharedSubnetResourceMap[resKey].Has(sub2))
+
+	// Remove first subnet
+	service.RemoveSharedSubnetFromResourceMap(resKey, sub1)
+	assert.True(t, service.HasSharedSubnetResource(resKey))
+	assert.Equal(t, 1, service.SharedSubnetResourceMap[resKey].Len())
+	assert.False(t, service.SharedSubnetResourceMap[resKey].Has(sub1))
+	assert.True(t, service.SharedSubnetResourceMap[resKey].Has(sub2))
+
+	// Remove second subnet - map entry should be deleted
+	service.RemoveSharedSubnetFromResourceMap(resKey, sub2)
+	assert.False(t, service.HasSharedSubnetResource(resKey))
+	_, exists := service.SharedSubnetResourceMap[resKey]
+	assert.False(t, exists)
+
+	// Remove from non-existent key should not panic
+	service.RemoveSharedSubnetFromResourceMap("non-existent", sub1)
+}
+
+func TestHasSharedSubnetResource(t *testing.T) {
+	service := &SubnetService{
+		SharedSubnetData: SharedSubnetData{
+			SharedSubnetResourceMap: make(map[string]sets.Set[types.NamespacedName]),
+		},
+	}
+
+	assert.False(t, service.HasSharedSubnetResource("res-1"))
+	service.SharedSubnetResourceMap["res-1"] = sets.New[types.NamespacedName]()
+	assert.False(t, service.HasSharedSubnetResource("res-1"))
+	service.AddSharedSubnetToResourceMap("res-1", types.NamespacedName{Namespace: "ns1", Name: "sub1"})
+	assert.True(t, service.HasSharedSubnetResource("res-1"))
+	assert.False(t, service.HasSharedSubnetResource("res-2"))
+}
+
+func TestSharedSubnetConcurrentAccess(t *testing.T) {
+	service := &SubnetService{
+		SharedSubnetData: SharedSubnetData{
+			NSXSubnetCache: make(map[string]struct {
+				Subnet     *model.VpcSubnet
+				StatusList []model.VpcSubnetStatus
+			}),
+			SharedSubnetResourceMap: make(map[string]sets.Set[types.NamespacedName]),
+		},
+	}
+
+	done := make(chan bool)
+	workers := 8
+	iterations := 100
+
+	for i := 0; i < workers; i++ {
+		workerID := i
+		go func() {
+			for j := 0; j < iterations; j++ {
+				cycle := j / 5
+				resKey := fmt.Sprintf("res-%d", (workerID+cycle)%4)
+				sn := types.NamespacedName{Namespace: "ns", Name: fmt.Sprintf("sub-%d", workerID)}
+
+				switch j % 5 {
+				case 0:
+					service.AddSharedSubnetToResourceMap(resKey, sn)
+				case 1:
+					service.RemoveSharedSubnetFromResourceMap(resKey, sn)
+				case 2:
+					snapshot := service.GetSharedSubnetResourceMapSnapshot()
+					for _, set := range snapshot {
+						_ = set.Len()
+					}
+				case 3:
+					_ = service.HasSharedSubnetResource(resKey)
+					service.UpdateNSXSubnetCache(resKey, &model.VpcSubnet{}, nil)
+				case 4:
+					keys := service.GetNSXSubnetCacheKeys()
+					for _, k := range keys {
+						if !service.HasSharedSubnetResource(k) {
+							service.RemoveSubnetFromCache(k, "test")
+						}
+					}
+				}
+			}
+			done <- true
+		}()
+	}
+
+	for i := 0; i < workers; i++ {
+		<-done
+	}
+
+	// Clean up all entries and assert final empty state
+	for w := 0; w < workers; w++ {
+		sn := types.NamespacedName{Namespace: "ns", Name: fmt.Sprintf("sub-%d", w)}
+		for r := 0; r < 4; r++ {
+			service.RemoveSharedSubnetFromResourceMap(fmt.Sprintf("res-%d", r), sn)
+		}
+	}
+	assert.Empty(t, service.GetSharedSubnetResourceMapSnapshot(), "SharedSubnetResourceMap should be empty after removing all subnets")
+
+	for _, k := range service.GetNSXSubnetCacheKeys() {
+		if !service.HasSharedSubnetResource(k) {
+			service.RemoveSubnetFromCache(k, "cleanup")
+		}
+	}
+	assert.Empty(t, service.GetNSXSubnetCacheKeys(), "NSXSubnetCache should be empty after cleanup")
 }
 
 func TestSubnetService_CreateOrUpdateSubnet_ConnectivityState(t *testing.T) {

@@ -1064,6 +1064,14 @@ func (service *SubnetService) GetSharedSubnetResourceMapSnapshot() map[string]se
 	return snapshot
 }
 
+// HasSharedSubnetResource reports whether the source has a registered shared Subnet.
+func (service *SubnetService) HasSharedSubnetResource(associatedResource string) bool {
+	service.sharedSubnetResourceMapMutex.RLock()
+	defer service.sharedSubnetResourceMapMutex.RUnlock()
+
+	return len(service.SharedSubnetResourceMap[associatedResource]) > 0
+}
+
 // AddSharedSubnetToResourceMap adds a shared subnet CR to the resource map
 func (service *SubnetService) AddSharedSubnetToResourceMap(associatedResource string, namespacedName types.NamespacedName) {
 	service.sharedSubnetResourceMapMutex.Lock()
