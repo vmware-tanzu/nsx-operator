@@ -687,7 +687,7 @@ func GetTLSConfigForCert(pemCerts []byte) (*tls.Config, error) {
 
 func FindTag(tags []model.Tag, tagScope string) string {
 	for _, tag := range tags {
-		if *tag.Scope == tagScope {
+		if tag.Scope != nil && *tag.Scope == tagScope && tag.Tag != nil {
 			return *tag.Tag
 		}
 	}
