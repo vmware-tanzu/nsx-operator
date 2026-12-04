@@ -160,6 +160,22 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 		(status.ActionState == api.ActionStateRunning || status.ActionState == api.ActionStateFailed || status.ActionState == api.ActionStateSucceeded) {
 		return admission.Allowed("namespace Execute may be rolled back before Commit")
 	}
+	if oldAction == api.ActionCommit && newAction == api.ActionRollback && isNamespace && status != nil &&
+		status.IrreversibleAction == "" && oldGeneration > 1 {
+		commitPreflight := status.LastAction == api.ActionCommit && status.ActionGeneration == oldGeneration &&
+			status.ObservedGeneration == oldGeneration &&
+			(status.ActionState == api.ActionStateRunning || status.ActionState == api.ActionStateFailed)
+		// Commit may be queued or Blocked before the engine records its
+		// checkpoint. The immediately preceding successful Execute still owns
+		// the batch, even if the controller observed the Commit generation.
+		commitRequested := status.LastAction == api.ActionExecute && status.ActionState == api.ActionStateSucceeded &&
+			status.ActionGeneration == oldGeneration-1 &&
+			(status.ObservedGeneration == oldGeneration-1 || status.ObservedGeneration == oldGeneration) &&
+			(status.Phase == api.PhaseCompleted || status.Phase == api.PhaseBlocked)
+		if commitPreflight || commitRequested {
+			return admission.Allowed("namespace Commit may be rolled back before its irreversible checkpoint")
+		}
+	}
 	if oldAction == api.ActionExecute && newAction == api.ActionCommit && isNamespace {
 		if currentSuccessfulCheckpoint(status, oldGeneration, api.ActionExecute) && status.Phase == api.PhaseCompleted && status.IrreversibleAction == "" {
 			return admission.Allowed("current namespace Execute succeeded")
