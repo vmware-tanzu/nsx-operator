@@ -506,8 +506,9 @@ before execution as the race backstop. This is not a durable global lock.
 
 The webhook requires a new transition to start with Evaluate. Unchanged Execute,
 Rollback, Commit and Finalize requests remain retryable. Namespace Rollback may
-be requested only for a current checkpointed Execute before the irreversible
-Commit boundary. Inputs reopen only after successful whole-batch Rollback. The
+be requested after a checkpointed Execute, including while Commit is queued or
+in preflight. A persisted irreversible Commit checkpoint closes Rollback.
+Inputs reopen after successful whole-batch Rollback. The
 transition webhook rejects deletion while an action is unresolved and performs a
 best-effort cross-CR Execute check. Namespace lifecycle protection is described
 below. Workload admission has a separate fail-closed baseline, while its controller

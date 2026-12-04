@@ -78,7 +78,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 	// Terminal batch records are retained for audit after infrastructure finalization.
 	// New requests still pass dependency gates; recovery uses action-specific checks.
 	if isBatchActionCompleted(r.Stage, status, action, obj.GetGeneration()) {
-		return ctrl.Result{}, nil
+		batch := obj.(*api.NamespaceNetworkTransition)
+		if action != api.ActionRollback || (batch.Status.RollbackComplete && status.ObservedGeneration == obj.GetGeneration()) {
+			return ctrl.Result{}, nil
+		}
 	}
 	request := transition.Request{Stage: r.Stage, Object: obj, Action: action, Generation: obj.GetGeneration(), Status: status}
 	var result transition.Result
