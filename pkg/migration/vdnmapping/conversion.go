@@ -188,6 +188,9 @@ func (c *Converter) advanceWorkflow(ctx context.Context, request, workflow model
 			return nil, fmt.Errorf("NSX workflow %s completed PLAN without a revision and conversion payload", id)
 		}
 		request.DesiredState = ptr.To(nsxworkflow.DesiredStateConversion)
+		// The saved spec was checked against the approved inputs. Carry any
+		// NSX defaults forward with the same revision and plan payload.
+		request.DvpgSpec = workflow.DvpgSpec
 		request.Revision = workflow.Revision
 		request.ConversionPayload = workflow.ConversionPayload
 		return nil, c.Workflows.Put(ctx, request)
