@@ -151,15 +151,23 @@ func validateServiceAccountSecretIdentity(secret *v1.Secret, obj *v1alpha1.NSXSe
 }
 
 // reusableServiceAccountCertificate validates credentials before reusing them on a retry.
-// TODO: Also validate the subject against util.DefaultSubject, allowing only
-// CommonName to differ, and require CommonName to equal normalizedClusterName.
-func reusableServiceAccountCertificate(secret *v1.Secret, rotate bool, now time.Time) bool {
+func reusableServiceAccountCertificate(secret *v1.Secret, normalizedClusterName string, rotate bool, now time.Time) bool {
 	pair, err := tls.X509KeyPair(secret.Data[SecretCertName], secret.Data[SecretKeyName])
-	if err != nil || len(pair.Certificate) == 0 {
+	if err != nil || len(pair.Certificate) != 1 {
 		return false
 	}
 	cert, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil || now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
+	if err != nil || cert.Subject.CommonName != normalizedClusterName || now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
+		return false
+	}
+	// Require a single common name so consumers cannot interpret the subject differently.
+	commonNames := 0
+	for _, attribute := range cert.Subject.Names {
+		if attribute.Type.Equal([]int{2, 5, 4, 3}) {
+			commonNames++
+		}
+	}
+	if commonNames != 1 {
 		return false
 	}
 	return !rotate || !now.AddDate(0, 0, util.DefaultRotateDays).After(cert.NotAfter)
@@ -194,7 +202,7 @@ func (s *NSXServiceAccountService) ensureServiceAccountSecret(ctx context.Contex
 		switch ownership {
 		case secretOwnedByCurrentCR:
 			rotate := obj.Spec.EnableCertRotation && s.NSXClient.NSXCheckVersion(nsx.ServiceAccountCertRotation)
-			if reusableServiceAccountCertificate(existingSecret, rotate, time.Now()) {
+			if reusableServiceAccountCertificate(existingSecret, normalizedClusterName, rotate, time.Now()) {
 				cert = string(existingSecret.Data[SecretCertName])
 				key = string(existingSecret.Data[SecretKeyName])
 			}
@@ -282,8 +290,10 @@ func (s *NSXServiceAccountService) CreateOrUpdateNSXServiceAccount(ctx context.C
 	// TODO: Serialize credential changes per account with garbage-collection
 	// certificate rotation in ValidateAndUpdateRealizedNSXServiceAccount. Secret
 	// conflict retries alone cannot coordinate changes to the Secret, PI and CCP.
-	clusterName := s.getClusterName(string(obj.UID), obj.Namespace, obj.Name)
-	normalizedClusterName := util.NormalizeId(clusterName)
+	normalizedClusterName, err := s.getClusterName(obj.UID, obj.Namespace, obj.Name)
+	if err != nil {
+		return err
+	}
 	// TODO: Use WCPConfig.NSXTProject as project when WCPConfig.EnableWCPVPCNetwork is true
 	project := s.NSXConfig.CoeConfig.Cluster
 	vpcName := obj.Namespace + "-default-vpc"
@@ -343,7 +353,10 @@ func (s *NSXServiceAccountService) CreateOrUpdateNSXServiceAccount(ctx context.C
 // RestoreRealizedNSXServiceAccount restores missing PI/CCP resources for a realized
 // NSXServiceAccount, including a PI left behind by a failed CCP restore.
 func (s *NSXServiceAccountService) RestoreRealizedNSXServiceAccount(ctx context.Context, obj *v1alpha1.NSXServiceAccount) error {
-	normalizedClusterName := obj.Status.ClusterName
+	normalizedClusterName, err := s.getClusterName(obj.UID, obj.Namespace, obj.Name)
+	if err != nil {
+		return err
+	}
 
 	// check PI and CCP is missing
 	hasPI := len(s.PrincipalIdentityStore.GetByIndex(common.TagScopeNSXServiceAccountCRUID, string(obj.UID))) > 0
@@ -354,18 +367,19 @@ func (s *NSXServiceAccountService) RestoreRealizedNSXServiceAccount(ctx context.
 	if piObj != nil {
 		pi = piObj.(*mpmodel.PrincipalIdentity)
 	}
-	// TODO: Generate fresh Secret credentials when recreating PI/CCP during
-	// restore instead of reusing the discovered Secret. Coordinate the new
-	// credentials with consumers as part of that separate restore enhancement.
-	// read Secret
-	if len(obj.Status.Secrets) == 0 {
-		return fmt.Errorf("realized NSXServiceAccount %s/%s has no secret in status", obj.Namespace, obj.Name)
-	}
-	secretName := obj.Status.Secrets[0].Name
-	secretNamespace := obj.Status.Secrets[0].Namespace
+	secretKey := types.NamespacedName{Namespace: obj.Namespace, Name: obj.Name + SecretSuffix}
 	secret := &v1.Secret{}
-	if err := s.Client.Get(ctx, types.NamespacedName{Name: secretName, Namespace: secretNamespace}, secret); err != nil {
+	if err := s.Client.Get(ctx, secretKey, secret); err != nil {
 		return err
+	}
+	if err := validateServiceAccountSecretIdentity(secret, obj, ""); err != nil {
+		return err
+	}
+	// Reuse an active credential on restore. Replacing it requires coordinating
+	// rotation with the PI, CCP, and existing consumers of the Secret.
+	if !reusableServiceAccountCertificate(secret, normalizedClusterName, false, time.Now()) {
+		return fmt.Errorf("cannot restore NSXServiceAccount %s: Secret %s has no valid certificate and key for cluster %q",
+			client.ObjectKeyFromObject(obj), secretKey, normalizedClusterName)
 	}
 	cert := secret.Data[SecretCertName]
 
@@ -374,12 +388,6 @@ func (s *NSXServiceAccountService) RestoreRealizedNSXServiceAccount(ctx context.
 		if !principalOwnedByAccount(pi, obj.UID) || !ccpOwnedByAccount(ccp, obj.UID) {
 			return fmt.Errorf("principal identity %q or cluster control plane %q for cluster %q is not owned by NSXServiceAccount %s/%s (UID %s)",
 				ptr.Deref(pi.Id, ""), ptr.Deref(ccp.Id, ""), normalizedClusterName, obj.Namespace, obj.Name, obj.UID)
-		}
-		if len(cert) == 0 {
-			log.Error(fmt.Errorf("missing %s in Secret %s/%s", SecretCertName, secretNamespace, secretName),
-				"Skipping principal identity certificate verification for realized NSXServiceAccount",
-				"nsxserviceaccount", client.ObjectKeyFromObject(obj), "uid", obj.UID, "cluster", normalizedClusterName)
-			return nil
 		}
 		same, err := s.piHasCertificate(pi, string(cert))
 		if err != nil {
@@ -399,17 +407,12 @@ func (s *NSXServiceAccountService) RestoreRealizedNSXServiceAccount(ctx context.
 	if !partialRestore && (hasPI || hasCCP || piObj != nil || ccpObj != nil) {
 		return fmt.Errorf("PI/CCP doesn't match")
 	}
-	if len(cert) == 0 {
-		return fmt.Errorf("cannot restore cluster %q for NSXServiceAccount %s: missing %s in Secret %s/%s",
-			normalizedClusterName, client.ObjectKeyFromObject(obj), SecretCertName, secretNamespace, secretName)
-	}
-
 	if requeueAfter, skip := CCPConnectionCapacityFullBackoffRequeue(time.Now()); skip {
 		log.Info("skipping NSX API calls for restore while cluster control plane connection capacity backoff is active",
 			"nsxserviceaccount", types.NamespacedName{Name: obj.Name, Namespace: obj.Namespace}, "requeueAfter", requeueAfter)
 		return CCPBackoffError{RequeueAfter: requeueAfter}
 	}
-	_, err := s.NSXClient.ClusterControlPlanesClient.Get(siteId, enforcementpointId, normalizedClusterName)
+	_, err = s.NSXClient.ClusterControlPlanesClient.Get(siteId, enforcementpointId, normalizedClusterName)
 	log.Debug("RestoreRealizedNSXServiceAccount s.NSXClient.ClusterControlPlanesClient.Get", "err", err)
 	err = nsxutil.TransNSXApiError(err)
 	if err == nil {
@@ -850,8 +853,10 @@ func (s *NSXServiceAccountService) DeleteNSXServiceAccount(ctx context.Context, 
 func (s *NSXServiceAccountService) ValidateAndUpdateRealizedNSXServiceAccount(ctx context.Context, obj *v1alpha1.NSXServiceAccount, ca []byte,
 	nsxRestoreStatus *v1alpha1.NSXRestoreStatus) error {
 
-	clusterName := s.getClusterName(string(obj.UID), obj.Namespace, obj.Name)
-	normalizedClusterName := util.NormalizeId(clusterName)
+	normalizedClusterName, err := s.getClusterName(obj.UID, obj.Namespace, obj.Name)
+	if err != nil {
+		return err
+	}
 	secretName := obj.Name + SecretSuffix
 	secretNamespace := obj.Namespace
 	secret := &v1.Secret{}
@@ -1352,38 +1357,55 @@ func (s *NSXServiceAccountService) GetNSXServiceAccountNameByUID(uid string) (na
 	return
 }
 
-// getNormalizedClusterNameByUID returns the normalized cluster name of an existing NSXServiceAccount,
-// parsed from its PrincipalIdentity NodeId or ClusterControlPlane Id. It returns "" if neither exists.
-// NSXServiceAccount.Status.ClusterName is deliberately not used because users can modify it.
-func (s *NSXServiceAccountService) getNormalizedClusterNameByUID(uid string) string {
-	pi, err := s.getPrincipalIdentityByNSXServiceAccountUID(uid)
+// getClusterName reuses a verified NSX identity to preserve legacy names.
+// For accounts without NSX resources, derive the name from the CR and Supervisor.
+func (s *NSXServiceAccountService) getClusterName(uid types.UID, namespace, name string) (string, error) {
+	pis, err := s.PrincipalIdentityStore.ByIndex(common.TagScopeNSXServiceAccountCRUID, string(uid))
 	if err != nil {
-		log.Error(err, "failed to search PrincipalIdentityStore by NSXServiceAccount UID", "UID", uid)
-		return ""
+		return "", err
 	}
-	if pi != nil && pi.NodeId != nil && *pi.NodeId != "" {
-		return *pi.NodeId
+	ccps, err := s.ClusterControlPlaneStore.ByIndex(common.TagScopeNSXServiceAccountCRUID, string(uid))
+	if err != nil {
+		return "", err
+	}
+	if len(pis) > 1 || len(ccps) > 1 {
+		return "", fmt.Errorf("multiple NSX identities for NSXServiceAccount UID %s", uid)
 	}
 
-	ccp, err := s.getClusterControlPlaneByNSXServiceAccountUID(uid)
-	if err != nil {
-		log.Error(err, "failed to search ClusterControlPlaneStore by NSXServiceAccount UID", "UID", uid)
-		return ""
+	var piName, ccpName string
+	if len(pis) == 1 {
+		pi := pis[0].(*mpmodel.PrincipalIdentity)
+		if !principalOwnedByAccount(pi, uid) {
+			return "", fmt.Errorf("principal identity is not owned by NSXServiceAccount UID %s", uid)
+		}
+		piName = ptr.Deref(pi.NodeId, "")
+		if piName == "" {
+			piName = ptr.Deref(pi.Name, "")
+		}
+		if piName == "" {
+			return "", fmt.Errorf("principal identity for NSXServiceAccount UID %s has no name", uid)
+		}
 	}
-	if ccp != nil && ccp.Id != nil {
-		return *ccp.Id
+	if len(ccps) == 1 {
+		ccp := ccps[0].(*model.ClusterControlPlane)
+		if !ccpOwnedByAccount(ccp, uid) {
+			return "", fmt.Errorf("cluster control plane is not owned by NSXServiceAccount UID %s", uid)
+		}
+		ccpName = ptr.Deref(ccp.Id, "")
+		if ccpName == "" {
+			return "", fmt.Errorf("cluster control plane for NSXServiceAccount UID %s has no ID", uid)
+		}
 	}
-	return ""
-}
-
-// getClusterName reuses the cluster name of an existing PI/CCP of the NSXServiceAccount so that
-// existing NSX objects keep their names (e.g. legacy names using "-" as delimiter). Otherwise it
-// generates a new name.
-func (s *NSXServiceAccountService) getClusterName(uid, namespace, name string) string {
-	if clusterName := s.getNormalizedClusterNameByUID(uid); clusterName != "" {
-		return clusterName
+	if piName != "" && ccpName != "" && piName != ccpName {
+		return "", fmt.Errorf("principal identity name %q and cluster control plane ID %q disagree for NSXServiceAccount UID %s", piName, ccpName, uid)
 	}
-	return fmt.Sprintf("%s_%s_%s", s.NSXConfig.CoeConfig.Cluster, namespace, name)
+	if piName != "" {
+		return piName, nil
+	}
+	if ccpName != "" {
+		return ccpName, nil
+	}
+	return util.NormalizeId(fmt.Sprintf("%s_%s_%s", s.NSXConfig.CoeConfig.Cluster, namespace, name)), nil
 }
 
 func GenerateNSXServiceAccountConditions(existingConditions []metav1.Condition, generation int64, realizedStatus metav1.ConditionStatus, realizedReason string, message string) []metav1.Condition {
