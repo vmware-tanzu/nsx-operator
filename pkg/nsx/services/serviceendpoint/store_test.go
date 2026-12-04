@@ -53,3 +53,20 @@ func TestServiceEndpointStoreApply(t *testing.T) {
 	assert.NoError(t, store.Apply(obj))
 	assert.Nil(t, store.GetByKey("se-1"))
 }
+
+func TestGetPath(t *testing.T) {
+	service := &ServiceEndpointService{ServiceEndpointStore: buildServiceEndpointStore()}
+	id := "se-1"
+	path := "/orgs/default/projects/proj/vpcs/vpc-1/vpc-service-endpoints/se-1"
+	uid := "uid-1"
+	scope := common.TagScopeServiceEndpointCRUID
+	assert.NoError(t, service.ServiceEndpointStore.Apply(&model.VpcServiceEndpoint{Id: &id, Path: &path, Tags: []model.Tag{{Scope: &scope, Tag: &uid}}}))
+
+	got, err := service.GetPath("uid-1")
+	assert.NoError(t, err)
+	assert.Equal(t, path, got)
+
+	got, err = service.GetPath("missing")
+	assert.NoError(t, err)
+	assert.Empty(t, got)
+}

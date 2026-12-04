@@ -283,7 +283,7 @@ func startServiceController(mgr manager.Manager, nsxClient *nsx.Client) {
 			pod.NewPodReconciler(reconcilerMgr, subnetPortService, subnetService, vpcService, nodeService),
 			subnetport.NewSubnetPortReconciler(reconcilerMgr, subnetPortService, subnetService, vpcService, ipAddressAllocationService, nodeService),
 			// Reconcile ServiceEndpoint before VPCEndpoint, which depends on it.
-			serviceendpoint.NewServiceEndpointReconciler(reconcilerMgr, serviceEndpointService),
+			serviceendpoint.NewServiceEndpointReconciler(reconcilerMgr, serviceEndpointService, vpcEndpointService),
 			vpcendpoint.NewVPCEndpointReconciler(reconcilerMgr, vpcEndpointService),
 			networkpolicycontroller.NewNetworkPolicyReconciler(reconcilerMgr, commonService, vpcService),
 			gateway.NewGatewayReconciler(reconcilerMgr, dnsRecordService),
