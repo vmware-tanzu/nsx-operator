@@ -85,10 +85,8 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 				return admission.Denied("Resolve the unfinished Evaluate or accepted reservation before deleting the transition")
 			}
 			if status.Phase == api.PhaseEvaluationFailed && status.ActionState != api.ActionStateRunning {
-				// Evaluate failures before Execute can be abandoned when no SNAT
-				// allocation was accepted. Refine this check when SNAT allocation
-				// handling and the cleanup finalizer are wired, so in-flight or
-				// unrecorded preparation resources are accounted for too.
+				// The Evaluate finalizer cleans up tracked workflows and
+				// unaccepted allocations after deletion is requested.
 				return admission.Allowed("deleting after failed Evaluate with no accepted SNAT reservation")
 			}
 			if !currentSuccessfulCheckpoint(status, oldGeneration, api.ActionEvaluate) || len(status.RequiredInputs) != 0 {

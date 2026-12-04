@@ -7,6 +7,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"maps"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -32,6 +33,8 @@ type Reconciler struct {
 	Stage     transition.Stage
 	// Infrastructure validates Stage 1 start/resume prerequisites.
 	Infrastructure *infrastructure.Service
+	// EvaluateResources reconciles preflight resources even if prerequisites fail.
+	EvaluateResources func(context.Context, *api.ControlPlaneNetworkTransition) (bool, error)
 }
 
 // +kubebuilder:rbac:groups=migration.network.vmware.com,resources=controlplanenetworktransitions;namespacenetworktransitions,verbs=get;list;watch
@@ -56,6 +59,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 	}
 	if err := r.reader().Get(ctx, key.NamespacedName, obj); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if resource, ok := obj.(*api.ControlPlaneNetworkTransition); ok && r.Engine.Enabled && r.EvaluateResources != nil {
+		pending, err := r.EvaluateResources(ctx, resource)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("reconcile infrastructure Evaluate resources: %w", err)
+		}
+		if pending {
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
 	}
 	if !obj.GetDeletionTimestamp().IsZero() {
 		return ctrl.Result{}, nil
@@ -145,6 +157,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 		if err := r.Status().Update(ctx, obj); err != nil {
 			return ctrl.Result{}, fmt.Errorf("persisting transition status: %w", err)
 		}
+	}
+	// The successful status checkpoint owns the accepted SNAT address.
+	// Schedule cleanup only after that checkpoint has been persisted.
+	if result.Outcome == transition.OutcomeSucceeded && r.Stage == transition.Infrastructure && action == api.ActionEvaluate &&
+		r.EvaluateResources != nil && obj.GetAnnotations()[infrastructure.EvaluateResourcesAnnotation] != "" {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	return ctrl.Result{RequeueAfter: result.RequeueAfter}, reconcileErr
 }
@@ -414,9 +432,19 @@ func transitionEvents() predicate.Predicate {
 		return old.GetUID() != current.GetUID() || old.GetGeneration() != current.GetGeneration() ||
 			!equality.Semantic.DeepEqual(old.GetDeletionTimestamp(), current.GetDeletionTimestamp()) ||
 			!equality.Semantic.DeepEqual(old.GetFinalizers(), current.GetFinalizers()) ||
-			!equality.Semantic.DeepEqual(old.GetAnnotations(), current.GetAnnotations()) ||
+			!maps.Equal(transitionAnnotations(old), transitionAnnotations(current)) ||
 			!equality.Semantic.DeepEqual(old.GetLabels(), current.GetLabels())
 	}}
+}
+
+// Internal Evaluate bookkeeping must not queue a new attempt after NeedsInput.
+func transitionAnnotations(obj client.Object) map[string]string {
+	annotations := obj.GetAnnotations()
+	if _, tracked := annotations[infrastructure.EvaluateResourcesAnnotation]; tracked {
+		annotations = maps.Clone(annotations)
+		delete(annotations, infrastructure.EvaluateResourcesAnnotation)
+	}
+	return annotations
 }
 
 // SetupWithManager registers the stage's independent work queue.
