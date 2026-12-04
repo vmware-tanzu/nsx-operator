@@ -6,6 +6,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/infrastructure"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/namespaces"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/transition"
 )
 
@@ -40,6 +42,8 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=list,namespace=vmware-system-nsx
 // +kubebuilder:rbac:groups=netoperator.vmware.com,resources=workloadnetworkconfigurations,verbs=get
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get
+// +kubebuilder:rbac:groups=iaas.vmware.com,resources=supervisornamespaces,verbs=get
 
 // Reconcile persists observed status separately from desired state.
 func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Result, error) {
@@ -113,7 +117,23 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 		if err := r.checkCurrentRequest(ctx, request); err != nil {
 			return ctrl.Result{}, err
 		}
-		if r.Engine.Enabled && r.Stage == transition.Namespaces && action == api.ActionExecute &&
+		readyForDispatch := true
+		if r.Engine.Enabled && r.Stage == transition.Namespaces &&
+			r.Engine.Handlers[transition.Key{Stage: r.Stage, Action: action}] != nil &&
+			(action != api.ActionCommit || status.IrreversibleAction != string(api.ActionCommit)) {
+			batch := obj.(*api.NamespaceNetworkTransition)
+			if identityErr := namespaces.Validate(ctx, r.reader(), batch.Spec.Namespaces); identityErr != nil {
+				var unavailable *namespaces.UnavailableError
+				if !errors.As(identityErr, &unavailable) {
+					return ctrl.Result{}, fmt.Errorf("validating namespace members before %s: %w", action, identityErr)
+				}
+				transition.Block(status, obj.GetGeneration(), "NamespaceUnavailable",
+					fmt.Sprintf("Could not validate namespace members before %s: %v", action, identityErr))
+				reconcileErr = fmt.Errorf("validating namespace members before %s: %w", action, identityErr)
+				readyForDispatch = false
+			}
+		}
+		if readyForDispatch && r.Engine.Enabled && r.Stage == transition.Namespaces && action == api.ActionExecute &&
 			r.Engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionExecute}] != nil {
 			waiting, err := r.namespaceExecuteBlock(ctx, obj.(*api.NamespaceNetworkTransition), status)
 			if err != nil {
@@ -125,7 +145,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 			} else {
 				result, reconcileErr = r.Engine.Reconcile(ctx, request)
 			}
-		} else if r.Engine.Enabled && r.Stage == transition.Namespaces && action == api.ActionRollback &&
+		} else if readyForDispatch && r.Engine.Enabled && r.Stage == transition.Namespaces && action == api.ActionRollback &&
 			r.Engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionRollback}] != nil {
 			waiting, err := r.namespaceRollbackBlock(ctx, obj.(*api.NamespaceNetworkTransition))
 			if err != nil {
@@ -137,10 +157,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 			} else {
 				result, reconcileErr = r.Engine.Reconcile(ctx, request)
 			}
-		} else {
+		} else if readyForDispatch {
 			result, reconcileErr = r.Engine.Reconcile(ctx, request)
 		}
 	}
+	// Persist status mutations even when the engine returned an error so the
+	// failed action result remains observable.
 	if !equality.Semantic.DeepEqual(previous, obj) {
 		if err := r.Status().Update(ctx, obj); err != nil {
 			return ctrl.Result{}, fmt.Errorf("persisting transition status: %w", err)
