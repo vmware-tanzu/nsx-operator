@@ -269,6 +269,29 @@ spec:
                 - Succeeded
                 - Failed
                 type: string
+              commit:
+                description: Commit records the authorized workflow scope and cleanup
+                  progress.
+                properties:
+                  completedWorkflowIDs:
+                    description: CompletedWorkflowIDs lists the authorized workflows
+                      whose deletion is confirmed.
+                    items:
+                      maxLength: 256
+                      type: string
+                    maxItems: 1000
+                    type: array
+                    x-kubernetes-list-type: set
+                  workflowScopeDigest:
+                    description: |-
+                      WorkflowScopeDigest binds the recorded workflow identities to the
+                      transition UID, Commit action and actionGeneration.
+                    maxLength: 64
+                    pattern: ^[0-9a-f]{64}$
+                    type: string
+                required:
+                - workflowScopeDigest
+                type: object
               conditions:
                 description: Conditions report the current operation's readiness and
                   failures.
@@ -502,6 +525,12 @@ spec:
             x-kubernetes-validations:
             - message: Namespace irreversibleAction must be Commit
               rule: '!has(self.irreversibleAction) || self.irreversibleAction == ''Commit'''
+            - message: commit status requires an irreversible Commit checkpoint
+              rule: '!has(self.commit) || (has(self.irreversibleAction) && self.irreversibleAction
+                == ''Commit'')'
+            - message: commit workflow scope cannot change or be cleared
+              rule: '!has(oldSelf.commit) || (has(self.commit) && self.commit.workflowScopeDigest
+                == oldSelf.commit.workflowScopeDigest)'
         required:
         - spec
         type: object

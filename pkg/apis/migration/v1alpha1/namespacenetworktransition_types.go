@@ -88,8 +88,13 @@ type NamespaceResourceNaming struct {
 
 // NamespaceNetworkTransitionStatus contains aggregate and per-Namespace progress.
 // +kubebuilder:validation:XValidation:rule="!has(self.irreversibleAction) || self.irreversibleAction == 'Commit'",message="Namespace irreversibleAction must be Commit"
+// +kubebuilder:validation:XValidation:rule="!has(self.commit) || (has(self.irreversibleAction) && self.irreversibleAction == 'Commit')",message="commit status requires an irreversible Commit checkpoint"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.commit) || (has(self.commit) && self.commit.workflowScopeDigest == oldSelf.commit.workflowScopeDigest)",message="commit workflow scope cannot change or be cleared"
 type NamespaceNetworkTransitionStatus struct {
 	TransitionStatus `json:",inline"`
+	// Commit records the authorized workflow scope and cleanup progress.
+	// +optional
+	Commit *NamespaceCommitStatus `json:"commit,omitempty"`
 	// RollbackComplete records that a successful Rollback fully restored the batch.
 	// It remains true during Evaluate so infrastructure Finalize can recognize the
 	// batch as closed while inputs are re-evaluated. A new Execute, Rollback, or
@@ -104,6 +109,22 @@ type NamespaceNetworkTransitionStatus struct {
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=1000
 	NamespaceStatuses []NamespaceStatus `json:"namespaceStatuses,omitempty"`
+}
+
+// NamespaceCommitStatus supplements the authoritative irreversibleAction checkpoint.
+type NamespaceCommitStatus struct {
+	// WorkflowScopeDigest binds the recorded workflow identities to the
+	// transition UID, Commit action and actionGeneration.
+	// +required
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
+	WorkflowScopeDigest string `json:"workflowScopeDigest"`
+	// CompletedWorkflowIDs lists the authorized workflows whose deletion is confirmed.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=1000
+	// +kubebuilder:validation:items:MaxLength=256
+	CompletedWorkflowIDs []string `json:"completedWorkflowIDs,omitempty"`
 }
 
 // NamespaceNetworkTransition requests Stage 2 migration of an explicit Namespace batch.

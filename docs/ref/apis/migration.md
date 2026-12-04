@@ -323,6 +323,23 @@ _Appears in:_
 | `workflowID` _string_ | WorkflowID is the persisted NSX handle used for retries, rollback, and cleanup. |  | MaxLength: 256 <br />MinLength: 1 <br /> |
 
 
+#### NamespaceCommitStatus
+
+
+
+NamespaceCommitStatus supplements the authoritative irreversibleAction checkpoint.
+
+
+
+_Appears in:_
+- [NamespaceNetworkTransitionStatus](#namespacenetworktransitionstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `workflowScopeDigest` _string_ | WorkflowScopeDigest binds the recorded workflow identities to the<br />transition UID, Commit action and actionGeneration. |  | MaxLength: 64 <br />Pattern: `^[0-9a-f]\{64\}$` <br /> |
+| `completedWorkflowIDs` _string array_ | CompletedWorkflowIDs lists the authorized workflows whose deletion is confirmed. |  | MaxItems: 1000 <br /> |
+
+
 #### NamespaceNetworkConfiguration
 
 
@@ -402,6 +419,7 @@ _Appears in:_
 | `nsxWorkflows` _[NSXWorkflowStatus](#nsxworkflowstatus) array_ | NSXWorkflows records the exact external workflow handle for each source VDN. |  | MaxItems: 1000 <br /> |
 | `requiredInputs` _[RequiredInput](#requiredinput) array_ | RequiredInputs describe administrator inputs required before proceeding. |  | MaxItems: 1000 <br /> |
 | `optionalInputs` _[OptionalInput](#optionalinput) array_ | OptionalInputs describe optional overrides the UI may offer during Evaluate.<br />Omitting these inputs uses defaults and does not block evaluation. Handlers<br />publish/clear them with RequiredInputs for ObservedGeneration, remove frozen<br />resource names, and revalidate live eligibility before accepting overrides.<br />This is advisory UI information, not a resource inventory or a review gate. |  | MaxItems: 5000 <br /> |
+| `commit` _[NamespaceCommitStatus](#namespacecommitstatus)_ | Commit records the authorized workflow scope and cleanup progress. |  |  |
 | `rollbackComplete` _boolean_ | RollbackComplete records that a successful Rollback fully restored the batch.<br />It remains true during Evaluate so infrastructure Finalize can recognize the<br />batch as closed while inputs are re-evaluated. A new Execute, Rollback, or<br />Commit action clears it. |  |  |
 | `namespaceStatuses` _[NamespaceStatus](#namespacestatus) array_ | NamespaceStatuses records progress without creating separate status resources.<br />Entries must belong to spec.namespaces; missing entries and empty phases are Pending.<br />Clients derive aggregate counts with NamespacePhaseCounts; counters are not persisted. |  | MaxItems: 1000 <br /> |
 
