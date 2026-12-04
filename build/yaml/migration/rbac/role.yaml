@@ -14,6 +14,15 @@ rules:
   - create
   - patch
 - apiGroups:
+  - iaas.vmware.com
+  resourceNames:
+  - vmware-system-net-staging
+  resources:
+  - supervisornamespaces
+  verbs:
+  - get
+  - patch
+- apiGroups:
   - migration.network.vmware.com
   resources:
   - controlplanenetworktransitions
@@ -38,6 +47,14 @@ rules:
   - networks
   - vspheredistributednetworks
   verbs:
+  - get
+  - list
+- apiGroups:
+  - netoperator.vmware.com
+  resources:
+  - vdnsubnetlinks
+  verbs:
+  - create
   - get
   - list
 - apiGroups:

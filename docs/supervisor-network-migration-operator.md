@@ -506,8 +506,9 @@ before execution as the race backstop. This is not a durable global lock.
 
 The webhook requires a new transition to start with Evaluate. Unchanged Execute,
 Rollback, Commit and Finalize requests remain retryable. Namespace Rollback may
-be requested only for a current checkpointed Execute before the irreversible
-Commit boundary. Inputs reopen only after successful whole-batch Rollback. The
+be requested after a checkpointed Execute, including while Commit is queued or
+in preflight. A persisted irreversible Commit checkpoint closes Rollback.
+Inputs reopen after successful whole-batch Rollback. The
 transition webhook rejects deletion while an action is unresolved and performs a
 best-effort cross-CR Execute check. Namespace lifecycle protection is described
 below. Workload admission has a separate fail-closed baseline, while its controller
@@ -622,11 +623,19 @@ Keep source identities/backing available through existing child/workflow lifecyc
 contracts until no longer needed. If required historical identity or rollback state
 cannot be reconstructed, stop with the specific missing-contract diagnostic.
 
-The transition admission webhook checks both CR kinds before accepting Execute,
-but a list-before-write check cannot guarantee exclusivity for simultaneous
-requests. The 1.4.9 dispatch path must re-read live transition state as the race
-backstop. Failed or incomplete Namespace Execute/Rollback keeps namespace
-lifecycle protection active; changing phase or action alone does not release it.
+One unresolved Namespace migration batch can own the Supervisor's Execute
+slot. Other Namespace batches may Evaluate. The controller reads live status
+under the reconcile lock and persists the Execute checkpoint before external
+writes. Ownership survives successful Execute, failures, retries and restarts.
+Release the slot after a successful Commit with its irreversible checkpoint
+or a verified whole-batch Rollback with `rollbackComplete`. Evaluate after a
+verified rollback preserves the restored baseline.
+
+WBS 1.4.4 deduplicates approved DVPGs across the owning batch. A later batch
+verifies reusable backing after Commit or rediscovers backing after Rollback.
+WBS 1.4.5 checks live source and staging reservations for the owning batch
+before its provider switch. Net Operator continues staging eligible source
+addresses during coexistence.
 
 Admission webhooks validate requests before Kubernetes accepts them: the
 transition and namespace lifecycle guards are wired for WBS 1.1.4. The workload
@@ -702,6 +711,12 @@ patch, not a standalone Deployment. The packaging owner must:
    new container. The TB1 NCP Deployment uses `ncp-svc-account`; the migration
    container shares that Pod identity. Match both bindings to the ServiceAccount
    configured on the downstream NCP Deployment.
+   Once `vmware-system-net-staging` exists, install `build/yaml/migration/rbac-staging`
+   before running the staging share and reservation steps. Its RoleBinding uses
+   the same ServiceAccount and scopes the staging inventory reads to that namespace.
+   Create its `SupervisorNamespace` with VPC networking configured. WBS 1.4.4
+   appends converted Subnet paths to `spec.networking.vpcNetworkConfig.sharedSubnets`
+   and publishes the `VDNSubnetLink` after NSX Operator reflects the ready Subnet.
 2. Merge the container patch into the actual NCP Pod template and replace its
    image placeholder with the pinned image containing the migration binary.
 3. Mount the existing NSX operator config at `/etc/nsx-operator/nsxop.ini`, along

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
@@ -107,6 +108,10 @@ func (v NamespaceLifecycleValidator) Handle(ctx context.Context, req admission.R
 		return admission.Allowed("new namespace is admitted on the Stage 1 VDS provider")
 	}
 	if req.Operation == admissionv1.Update && namespaceProviderConfigurationChanged(oldObject, object) {
+		if req.Name == "vmware-system-net-staging" && v.ControllerUser != "" && req.UserInfo.Username == v.ControllerUser &&
+			onlyStagingSharesAdded(oldObject, object) {
+			return admission.Allowed("migration controller added staging subnet shares")
+		}
 		coexistence, err := v.inCoexistenceMode(ctx)
 		if err != nil {
 			return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("checking namespace provider update: %w", err))
@@ -125,6 +130,33 @@ func (v NamespaceLifecycleValidator) Handle(ctx context.Context, req admission.R
 	// Existing, unprotected namespaces remain usable. The migration-scope guard
 	// above blocks conflicting edits only for namespaces in unresolved batches.
 	return admission.Allowed("namespace is not in an unresolved migration scope")
+}
+
+func onlyStagingSharesAdded(oldObject, newObject *unstructured.Unstructured) bool {
+	configPath := []string{"spec", "networking", "vpcNetworkConfig"}
+	oldConfig, _, _ := unstructured.NestedFieldNoCopy(oldObject.Object, configPath...)
+	if _, ok := oldConfig.(map[string]any); !ok {
+		return false
+	}
+	sharesPath := append(configPath, "sharedSubnets")
+	oldShares, _, oldErr := unstructured.NestedSlice(oldObject.Object, sharesPath...)
+	newShares, _, newErr := unstructured.NestedSlice(newObject.Object, sharesPath...)
+	if oldErr != nil || newErr != nil || len(newShares) <= len(oldShares) ||
+		!slices.EqualFunc(oldShares, newShares[:len(oldShares)], reflect.DeepEqual) {
+		return false
+	}
+	for _, newShare := range newShares[len(oldShares):] {
+		entry, _ := newShare.(map[string]any)
+		path, _ := entry["path"].(string)
+		if len(entry) != 1 || path == "" {
+			return false
+		}
+	}
+	oldValue := comparableNamespace(oldObject)
+	newValue := comparableNamespace(newObject)
+	unstructured.RemoveNestedField(oldValue, sharesPath...)
+	unstructured.RemoveNestedField(newValue, sharesPath...)
+	return reflect.DeepEqual(oldValue, newValue)
 }
 
 func namespaceProviderConfigurationChanged(oldObject, newObject *unstructured.Unstructured) bool {
@@ -369,16 +401,9 @@ func onlyVPCNetworkConfigChanged(oldObject, newObject *unstructured.Unstructured
 	if !networkProviderConfigChanged(oldObject, newObject) {
 		return false
 	}
-	oldValue := oldObject.DeepCopy().Object
-	newValue := newObject.DeepCopy().Object
+	oldValue := comparableNamespace(oldObject)
+	newValue := comparableNamespace(newObject)
 	for _, object := range []map[string]interface{}{oldValue, newValue} {
-		metadata, found, _ := unstructured.NestedMap(object, "metadata")
-		if found {
-			for _, key := range []string{"resourceVersion", "generation", "managedFields", "creationTimestamp"} {
-				delete(metadata, key)
-			}
-			object["metadata"] = metadata
-		}
 		spec, found, _ := unstructured.NestedMap(object, "spec")
 		if found {
 			delete(spec, "vpcNetworkConfig")
@@ -391,6 +416,14 @@ func onlyVPCNetworkConfigChanged(oldObject, newObject *unstructured.Unstructured
 		}
 	}
 	return reflect.DeepEqual(oldValue, newValue)
+}
+
+func comparableNamespace(object *unstructured.Unstructured) map[string]any {
+	value := object.DeepCopy().Object
+	for _, key := range []string{"resourceVersion", "generation", "managedFields", "creationTimestamp"} {
+		unstructured.RemoveNestedField(value, "metadata", key)
+	}
+	return value
 }
 
 func networkProviderConfigChanged(oldObject, newObject *unstructured.Unstructured) bool {
