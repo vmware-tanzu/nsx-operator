@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -41,15 +42,16 @@ var (
 
 type SecurityPolicyService struct {
 	common.Service
-	VPCMode             bool
-	securityPolicyStore *SecurityPolicyStore
-	ruleStore           *RuleStore
-	groupStore          *GroupStore
-	infraGroupStore     *GroupStore
-	infraShareStore     *ShareStore
-	projectGroupStore   *GroupStore
-	projectShareStore   *ShareStore
-	vpcService          common.VPCServiceProvider
+	VPCMode              bool
+	nativeGroupsRejected atomic.Bool
+	securityPolicyStore  *SecurityPolicyStore
+	ruleStore            *RuleStore
+	groupStore           *GroupStore
+	infraGroupStore      *GroupStore
+	infraShareStore      *ShareStore
+	projectGroupStore    *GroupStore
+	projectShareStore    *ShareStore
+	vpcService           common.VPCServiceProvider
 
 	securityPolicyBuilder *common.PolicyTreeBuilder[*model.SecurityPolicy]
 	ruleBuilder           *common.PolicyTreeBuilder[*model.Rule]
@@ -712,6 +714,11 @@ func (service *SecurityPolicyService) createOrUpdateVPCSecurityPolicy(obj *v1alp
 		return err
 	}
 
+	// Native inventory peer groups use Infra scope for every Project because
+	// NSX rejects Namespace conditions in Project groups. The Infra lifecycle
+	// creates shares before VPC references and removes them after references.
+	usingNativeGroups := service.isNamespaceGroupSupported()
+	isDefaultProject = isDefaultProject || usingNativeGroups
 	finalSecurityPolicy, finalGroups, finalShares, finalShareGroups, isChanged, err := service.getFinalSecurityPolicyResource(obj, createdFor, vpcInfo, isDefaultProject)
 	if err != nil {
 		log.Error(err, "Failed to get SecurityPolicy resources from CR", "securityPolicyUID", obj.UID)
@@ -731,6 +738,14 @@ func (service *SecurityPolicyService) createOrUpdateVPCSecurityPolicy(obj *v1alp
 	} else {
 		finalGetNSXSecurityPolicy, err = service.createOrUpdateNSXSecurityPolicyForDefaultProject(finalSecurityPolicy, finalGroups, finalShares, finalShareGroups, vpcInfo)
 	}
+	if usingNativeGroups && isNativeGroupCompatibilityError(err) {
+		// Version gating is insufficient on builds that reject mixed inventory
+		// conditions. Cache the rejection and rebuild with the existing selector
+		// implementation, preserving namespace isolation and policy semantics.
+		service.nativeGroupsRejected.Store(true)
+		log.Error(err, "NSX rejected native inventory groups; retrying with compatible selector groups")
+		return service.createOrUpdateVPCSecurityPolicy(obj, createdFor)
+	}
 	if err != nil {
 		return err
 	}
@@ -746,6 +761,15 @@ func (service *SecurityPolicyService) createOrUpdateVPCSecurityPolicy(obj *v1alp
 
 	log.Info("Successfully created or updated NSX SecurityPolicy resources in VPC", "nsxSecurityPolicy", *finalGetNSXSecurityPolicy)
 	return nil
+}
+
+func isNativeGroupCompatibilityError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := err.Error()
+	return strings.Contains(message, "nsx error code: 500059") &&
+		strings.Contains(message, "Member type used across all conditions in a nested expression")
 }
 
 func (service *SecurityPolicyService) DeleteSecurityPolicy(spUid types.UID, isGC bool, createdFor string) error {
@@ -885,10 +909,20 @@ func (service *SecurityPolicyService) deleteVPCSecurityPolicy(spUID types.UID, i
 		log.Info("Successfully deleted NSX SecurityPolicy and rules only", "nsxSecurityPolicyUID", spUID)
 	}
 
-	if !isDefaultProject {
+	// Clean both scopes: native inventory groups use Infra even for non-default
+	// Projects, and older Project resources may still exist after an update.
+	if !isDefaultProject || len(nsxProjectShares) != 0 || len(nsxProjectShareGroups) != 0 {
 		err = service.deleteNSXSecurityPolicyGroupShare(nsxGroups, nsxProjectShares, nsxProjectShareGroups, &vpcInfo)
-	} else {
+		if err == nil {
+			err = service.applyVPCGroupShareStore(nsxGroups, nsxProjectShares, nsxProjectShareGroups, false)
+		}
+		nsxGroups = nil
+	}
+	if err == nil && (isDefaultProject || len(nsxInfraShares) != 0 || len(nsxInfraShareGroups) != 0) {
 		err = service.deleteNSXSecurityPolicyGroupShareForDefaultProject(nsxGroups, nsxInfraShares, nsxInfraShareGroups, &vpcInfo)
+		if err == nil {
+			err = service.applyVPCGroupShareStore(nsxGroups, nsxInfraShares, nsxInfraShareGroups, true)
+		}
 	}
 	// Ignore error here to make groups/shares to be deleted in GC.
 	// Because NSX SecurityPolicy is deleted, it's unable to get SecurityPolicyUID from SecurityPolicyStore for fetching groups/shares even by requeuing the error.
@@ -896,15 +930,6 @@ func (service *SecurityPolicyService) deleteVPCSecurityPolicy(spUID types.UID, i
 	if err != nil {
 		log.Error(err, "Failed to delete NSX groups and shares after NSX SecurityPolicy is deleted, and the groups and shares will be GC", "nsxSecurityPolicyUID", spUID)
 		return nil
-	}
-
-	if !isDefaultProject {
-		err = service.applyVPCGroupShareStore(nsxGroups, nsxProjectShares, nsxProjectShareGroups, isDefaultProject)
-	} else {
-		err = service.applyVPCGroupShareStore(nsxGroups, nsxInfraShares, nsxInfraShareGroups, isDefaultProject)
-	}
-	if err != nil {
-		return err
 	}
 
 	if isGC {

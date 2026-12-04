@@ -24,7 +24,7 @@ import (
 // isNamespaceGroupSupported checks whether the NSX backend supports inventory-based
 // Namespace/VirtualMachine member types for group expressions.
 func (service *SecurityPolicyService) isNamespaceGroupSupported() bool {
-	if service.NSXClient == nil || service.NSXClient.Cluster == nil {
+	if service.nativeGroupsRejected.Load() || service.NSXClient == nil || service.NSXClient.Cluster == nil {
 		return false
 	}
 	return nsx.NamespaceGroupFeatureEnabled(service.NSXClient, service.NSXConfig)
@@ -39,8 +39,8 @@ func (service *SecurityPolicyService) buildNativeCondition(memberType, value, op
 	return condition
 }
 
-// buildNativeNamespaceCondition builds a Namespace tag condition for the given memberType.
-// value format: "scope|tag" (e.g., "vm_namespace|ns-uid-123")
+// buildNativeNamespaceCondition builds a SupervisorNamespace tag condition.
+// The tag must exist on the inventory object discovered by NSX.
 func (service *SecurityPolicyService) buildNativeNamespaceCondition(tagScope, tagValue, operator string) *data.StructValue {
 	return service.buildNativeCondition(
 		common.MemberTypeNamespace,
@@ -49,9 +49,18 @@ func (service *SecurityPolicyService) buildNativeNamespaceCondition(tagScope, ta
 	)
 }
 
-// buildNativeVMTypeCondition builds a VirtualMachine NodeType condition (key=NodeType, not Tag/Type).
+// buildNativeVMTypeCondition builds a VirtualMachine Type condition (POD or REGULAR).
 func (service *SecurityPolicyService) buildNativeVMTypeCondition(vmType string) *data.StructValue {
-	return service.buildExpression("Condition", common.MemberTypeVirtualMachine, vmType, "NodeType", "EQUALS", "EQUALS")
+	return service.buildExpression("Condition", common.MemberTypeVirtualMachine, vmType, "Type", "EQUALS", "EQUALS")
+}
+
+// buildNativeNamespaceScopeConditions scopes a namespace name to its Supervisor.
+// Discovery stores the namespace UID as external_id, not as an operator UID tag.
+func (service *SecurityPolicyService) buildNativeNamespaceScopeConditions(namespace string) []*data.StructValue {
+	return []*data.StructValue{
+		service.buildNativeNamespaceCondition(common.TagScopeSupervisorCluster, getCluster(service), "EQUALS"),
+		service.buildNativeNamespaceCondition(common.TagScopeSupervisorNamespaceName, namespace, "EQUALS"),
+	}
 }
 
 // buildNativeNestedExpression validates the per-criteria condition limit and wraps the conditions.
@@ -228,11 +237,8 @@ func (service *SecurityPolicyService) updateNativeTargetExpressions(
 
 	var baseConditions []*data.StructValue
 
-	// Namespace condition: scope to the SecurityPolicy's own namespace
-	isVM := target.VMSelector != nil
-	nsTagScope := getScopeNamespaceUIDTag(service, isVM)
-	nsUID := string(service.GetNamespaceUID(obj.ObjectMeta.Namespace))
-	baseConditions = append(baseConditions, service.buildNativeNamespaceCondition(nsTagScope, nsUID, "EQUALS"))
+	// Scope to the policy namespace using tags provided by Supervisor discovery.
+	baseConditions = append(baseConditions, service.buildNativeNamespaceScopeConditions(obj.Namespace)...)
 
 	// VM/Pod selector conditions
 	selectorConds, inExpr, err := service.buildNativeSelectorConditions(selector, common.MemberTypeVirtualMachine)
@@ -329,15 +335,12 @@ func (service *SecurityPolicyService) updateNativePeerExpressions(
 		nsInExpr = nsIn
 		// Namespace labels are not cluster-unique. Scope every selector branch to this cluster.
 		allBaseConditions = append(allBaseConditions, service.buildNativeNamespaceCondition(
-			getScopeCluserTag(service), getCluster(service), "EQUALS",
+			common.TagScopeSupervisorCluster, getCluster(service), "EQUALS",
 		))
 		allBaseConditions = append(allBaseConditions, nsConds...)
 	} else {
-		// No namespace selector: scope to the SecurityPolicy's own namespace
-		isVM := peer.VMSelector != nil
-		nsTagScope := getScopeNamespaceUIDTag(service, isVM)
-		nsUID := string(service.GetNamespaceUID(obj.ObjectMeta.Namespace))
-		allBaseConditions = append(allBaseConditions, service.buildNativeNamespaceCondition(nsTagScope, nsUID, "EQUALS"))
+		// No namespace selector: scope to the policy namespace and Supervisor.
+		allBaseConditions = append(allBaseConditions, service.buildNativeNamespaceScopeConditions(obj.Namespace)...)
 	}
 
 	// Build VM/Pod conditions
@@ -509,7 +512,7 @@ func (service *SecurityPolicyService) buildNativeRuleAppliedGroupByRule(
 }
 
 // buildNativeRulePeerGroup builds a rule peer group (source or destination) using inventory-based expressions.
-// In the inventory-based model, groups are placed under Project or Infra scope based on isDefaultProject.
+// Native Namespace conditions require Infra scope rather than Project scope.
 func (service *SecurityPolicyService) buildNativeRulePeerGroup(
 	obj *v1alpha1.SecurityPolicy, rule *v1alpha1.SecurityPolicyRule,
 	ruleIdx int, ruleBaseID string, isSource bool, createdFor string,
@@ -526,10 +529,7 @@ func (service *SecurityPolicyService) buildNativeRulePeerGroup(
 		ruleDirection = "destination"
 	}
 
-	groupScope := ProjectInfraScopeGroup
-	if IsVPCEnabled(service) && isDefaultProject {
-		groupScope = InfraScopeGroup
-	}
+	groupScope := InfraScopeGroup
 
 	rulePeerGroupID := service.buildRulePeerGroupID(obj, ruleIdx, ruleBaseID, isSource, groupScope)
 	rulePeerGroupName := service.buildRulePeerGroupName(obj, ruleIdx, isSource)
