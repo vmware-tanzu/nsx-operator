@@ -36,7 +36,7 @@ func NewSubnetIPPoolsStorage(nsxClient *nsx.Client, k8sClient k8sclient.Client) 
 
 // Get retrieves SubnetIPPools for the namespaced Subnet CR identified by name.
 // The NSX subnet must match both the CR UID and its namespace ownership tag.
-func (s *SubnetIPPoolsStorage) Get(ctx context.Context, namespace, name string) (*easv1alpha1.SubnetIPPoolsList, error) {
+func (s *SubnetIPPoolsStorage) Get(ctx context.Context, namespace, name string) (*easv1alpha1.SubnetIPPoolList, error) {
 	subnet, info, err := resolveSubnet(ctx, s.k8sClient, s.nsxClient, namespace, name, "subnetippools")
 	if err != nil {
 		return nil, err
@@ -51,7 +51,7 @@ func (s *SubnetIPPoolsStorage) Get(ctx context.Context, namespace, name string) 
 
 // fetchIPPools calls NSX for the IP pools of a specific NSX subnet and returns the result
 // with metadata.name set to name (the Subnet CR name).
-func (s *SubnetIPPoolsStorage) fetchIPPools(namespace, nsxSubnetID, name string, info nsxcommon.VPCResourceInfo) (*easv1alpha1.SubnetIPPoolsList, error) {
+func (s *SubnetIPPoolsStorage) fetchIPPools(namespace, nsxSubnetID, name string, info nsxcommon.VPCResourceInfo) (*easv1alpha1.SubnetIPPoolList, error) {
 	log := logger.Log
 	nsxPools, err := s.nsxClient.IPPoolClient.List(info.OrgID, info.ProjectID, info.VPCID, nsxSubnetID,
 		nil, nil, nil, nil, nil, nil, nil)
@@ -60,19 +60,19 @@ func (s *SubnetIPPoolsStorage) fetchIPPools(namespace, nsxSubnetID, name string,
 	}
 	log.Debug("Got subnet IP pools", "subnetID", nsxSubnetID, "name", name, "poolCount", len(nsxPools.Results))
 
-	result := &easv1alpha1.SubnetIPPoolsList{
+	result := &easv1alpha1.SubnetIPPoolList{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: easv1alpha1.GroupVersion.String(),
-			Kind:       "SubnetIPPoolsList",
+			Kind:       "SubnetIPPoolList",
 		},
-		Items: make([]easv1alpha1.SubnetIPPools, 0, len(nsxPools.Results)),
+		Items: make([]easv1alpha1.SubnetIPPool, 0, len(nsxPools.Results)),
 	}
 
 	for _, pool := range nsxPools.Results {
-		item := easv1alpha1.SubnetIPPools{
+		item := easv1alpha1.SubnetIPPool{
 			TypeMeta: metav1.TypeMeta{
 				APIVersion: easv1alpha1.GroupVersion.String(),
-				Kind:       "SubnetIPPools",
+				Kind:       "SubnetIPPool",
 			},
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      name,
@@ -81,12 +81,12 @@ func (s *SubnetIPPoolsStorage) fetchIPPools(namespace, nsxSubnetID, name string,
 		}
 
 		if pool.IpAddressType != nil {
-			item.IPAddressType = string(controllercommon.ConvertNSXIPAddressTypeToCR(*pool.IpAddressType))
+			item.IPAddressType = easv1alpha1.IPAddressType(controllercommon.ConvertNSXIPAddressTypeToCR(*pool.IpAddressType))
 		}
 
 		if pool.PoolUsage != nil {
 			pu := pool.PoolUsage
-			item.PoolUsage = &easv1alpha1.PoolUsage{
+			item.PoolUsage = &easv1alpha1.IPPoolUsage{
 				TotalIPs:               DerefInt64(pu.TotalIps),
 				AvailableIPs:           DerefInt64(pu.AvailableIps),
 				AllocatedIPAllocations: DerefInt64(pu.AllocatedIpAllocations),
