@@ -52,8 +52,9 @@ type NSXOperatorConfig struct {
 	*K8sConfig
 	*VCConfig
 	*HAConfig
-	configCache configCache
-	LibMode     bool
+	configCache      configCache
+	LibMode          bool
+	CleanupStateFile string `ini:"-"`
 }
 
 func init() {
@@ -96,7 +97,8 @@ type configCache struct {
 }
 
 type DefaultConfig struct {
-	Debug bool `ini:"debug"`
+	Debug         bool `ini:"debug"`
+	AntreaNSXOnly bool `ini:"antrea_nsx_only"`
 }
 
 type CoeConfig struct {
@@ -298,23 +300,39 @@ func NewNSXOperatorConfigFromFile() (*NSXOperatorConfig, error) {
 
 func NewNSXOpertorConfig() *NSXOperatorConfig {
 	defaultNSXOperatorConfig := &NSXOperatorConfig{
-		&DefaultConfig{},
-		&CoeConfig{EnableSha: true},
-		&NsxConfig{
+		DefaultConfig: &DefaultConfig{},
+		CoeConfig:     &CoeConfig{EnableSha: true},
+		NsxConfig: &NsxConfig{
 			InventoryBatchPeriod: 5,
 			InventoryBatchSize:   50,
 			TnIdCheckInterval:    300,
 		},
-		&K8sConfig{},
-		&VCConfig{},
-		&HAConfig{},
-		configCache{},
-		false,
+		K8sConfig: &K8sConfig{},
+		VCConfig:  &VCConfig{},
+		HAConfig:  &HAConfig{},
 	}
 	return defaultNSXOperatorConfig
 }
 
+func (operatorConfig *NSXOperatorConfig) IsAntreaNSXOnly() bool {
+	return operatorConfig != nil && operatorConfig.DefaultConfig != nil && operatorConfig.AntreaNSXOnly
+}
+
+func (operatorConfig *NSXOperatorConfig) applyAntreaNSXOnly() {
+	if !operatorConfig.IsAntreaNSXOnly() {
+		return
+	}
+	if operatorConfig.CoeConfig != nil {
+		operatorConfig.CoeConfig.EnableVPCNetwork = false
+	}
+	if operatorConfig.K8sConfig == nil {
+		operatorConfig.K8sConfig = &K8sConfig{}
+	}
+	operatorConfig.K8sConfig.EnableAntreaNSXInterworking = true
+}
+
 func (operatorConfig *NSXOperatorConfig) validate() error {
+	operatorConfig.applyAntreaNSXOnly()
 	if err := operatorConfig.CoeConfig.validate(); err != nil {
 		return err
 	}

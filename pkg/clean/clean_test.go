@@ -87,6 +87,42 @@ func TestClean_InitError(t *testing.T) {
 	assert.Contains(t, err.Error(), "init cleanup service failed")
 }
 
+func TestCleanGuestRegistrationsBeforeVPCDiscovery(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		vpcErr error
+	}{
+		{name: "VPC unavailable on VVF", vpcErr: errVPCCleanupUnavailable},
+		{name: "VPC discovery fails", vpcErr: errors.New("authentication failed")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := *cf
+			cfg.CoeConfig = &config.CoeConfig{Cluster: "supervisor"}
+			log := logr.Discard()
+			guestCleanupCalled := false
+			patches := gomonkey.ApplyFuncReturn(nsx.GetClient, &nsx.Client{})
+			defer patches.Reset()
+			patches.ApplyFunc(cleanGuestRegistrations, func(_ context.Context, service common.Service) error {
+				assert.Equal(t, "supervisor", service.NSXConfig.Cluster)
+				assert.Empty(t, service.NSXConfig.CleanupStateFile)
+				guestCleanupCalled = true
+				return nil
+			})
+			patches.ApplyFunc(InitializeCleanupService, func(_ *config.NSXOperatorConfig, _ *nsx.Client, _ *logr.Logger) (*CleanupService, error) {
+				assert.True(t, guestCleanupCalled)
+				return nil, test.vpcErr
+			})
+			err := Clean(context.Background(), &cfg, &log, false, 0)
+			assert.True(t, guestCleanupCalled)
+			if errors.Is(test.vpcErr, errVPCCleanupUnavailable) {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorIs(t, err, test.vpcErr)
+			}
+		})
+	}
+}
+
 func TestClean_Cleanup(t *testing.T) {
 	ctx := context.Background()
 

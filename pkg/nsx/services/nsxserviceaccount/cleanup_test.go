@@ -1,0 +1,186 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+package nsxserviceaccount
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	mpmodel "github.com/vmware/vsphere-automation-sdk-go/services/nsxt-mp/nsx/model"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
+
+	"github.com/vmware-tanzu/nsx-operator/pkg/config"
+	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
+	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
+	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
+)
+
+type cleanupPrincipals struct {
+	fakePrincipalIdentitiesClient
+	deleted []string
+}
+
+func (c *cleanupPrincipals) Delete(id string) error {
+	c.deleted = append(c.deleted, id)
+	if len(c.deleted) > 1 {
+		return nsxutil.HttpNotFoundError
+	}
+	return nil
+}
+
+type cleanupCertificates struct {
+	fakeCertificatesClient
+	deleted []string
+	err     error
+}
+
+func (c *cleanupCertificates) Delete(id string) error {
+	c.deleted = append(c.deleted, id)
+	return c.err
+}
+
+func TestCleanupGuestRegistrationsRetriesCertificateAfterPrincipalDeletion(t *testing.T) {
+	ctx := context.Background()
+	stateFile := filepath.Join(t.TempDir(), "cleanup.json")
+	cfg := config.NewNSXOpertorConfig()
+	cfg.Cluster = "supervisor"
+	principals := &cleanupPrincipals{}
+	failure := errors.New("certificate deletion unavailable")
+	certificates := &cleanupCertificates{err: failure}
+	service := NSXServiceAccountService{Service: common.Service{
+		NSXConfig: cfg,
+		NSXClient: &nsx.Client{PrincipalIdentitiesClient: principals, CertificatesClient: certificates},
+	}}
+	service.SetUpStore()
+
+	clusterScope, accountScope := common.TagScopeCluster, common.TagScopeNSXServiceAccountCRUID
+	piID, certificateID, accountUID := "principal", "certificate", "account"
+	otherID, otherCluster := "other-principal", "other-supervisor"
+	require.NoError(t, service.PrincipalIdentityStore.Add(&mpmodel.PrincipalIdentity{
+		Id: &piID, Name: &piID, CertificateId: &certificateID,
+		Tags: []mpmodel.Tag{{Scope: &clusterScope, Tag: &cfg.Cluster}, {Scope: &accountScope, Tag: &accountUID}},
+	}))
+	require.NoError(t, service.PrincipalIdentityStore.Add(&mpmodel.PrincipalIdentity{
+		Id: &otherID, Name: &otherID,
+		Tags: []mpmodel.Tag{{Scope: &clusterScope, Tag: &otherCluster}, {Scope: &accountScope, Tag: &accountUID}},
+	}))
+
+	require.ErrorIs(t, service.CleanupGuestRegistrations(ctx, stateFile, nil), failure)
+	require.FileExists(t, stateFile)
+	service.SetUpStore() // A new invocation no longer discovers the deleted principal.
+	certificates.err = nil
+	require.NoError(t, service.CleanupGuestRegistrations(ctx, stateFile, nil))
+	require.Equal(t, []string{piID, piID}, principals.deleted)
+	require.Equal(t, []string{certificateID, certificateID}, certificates.deleted)
+	require.NoFileExists(t, stateFile)
+}
+
+type cleanupControlPlanes struct {
+	fakeClusterControlPlanesClient
+	deleted []string
+}
+
+func (c *cleanupControlPlanes) Delete(_, _, id string, cascade *bool) error {
+	c.deleted = append(c.deleted, id)
+	return nil
+}
+
+func TestCleanupGuestRegistrationsDeletesGuestInventoryBeforeCCP(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.NewNSXOpertorConfig()
+	cfg.Cluster = "supervisor"
+	ccps := &cleanupControlPlanes{}
+	service := NSXServiceAccountService{Service: common.Service{
+		NSXConfig: cfg,
+		NSXClient: &nsx.Client{ClusterControlPlanesClient: ccps},
+	}}
+	service.SetUpStore()
+	clusterScope, accountScope := common.TagScopeCluster, common.TagScopeNSXServiceAccountCRUID
+	ccpID, nodeID, accountUID := "ccp", "guest", "account"
+	require.NoError(t, service.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{
+		Id: &ccpID, NodeId: &nodeID,
+		Tags: []model.Tag{{Scope: &clusterScope, Tag: &cfg.Cluster}, {Scope: &accountScope, Tag: &accountUID}},
+	}))
+
+	stateFile := filepath.Join(t.TempDir(), "cleanup.json")
+	failure := errors.New("guest inventory deletion unavailable")
+	require.ErrorIs(t, service.CleanupGuestRegistrations(ctx, stateFile, func(id string, _ context.Context) error {
+		require.Equal(t, nodeID, id)
+		return failure
+	}), failure)
+	require.Empty(t, ccps.deleted)
+	require.NoError(t, service.CleanupGuestRegistrations(ctx, stateFile, func(id string, _ context.Context) error {
+		require.Equal(t, nodeID, id)
+		require.Empty(t, ccps.deleted)
+		// A second invocation opens the same lock independently while this
+		// cleanup is between inventory and CCP deletion.
+		require.ErrorIs(t, service.CleanupGuestRegistrations(ctx, stateFile, nil), syscall.EWOULDBLOCK)
+		return nsxutil.HttpNotFoundError
+	}))
+	require.Equal(t, []string{ccpID}, ccps.deleted)
+}
+
+func TestCleanupGuestRegistrationsRejectsInvalidState(t *testing.T) {
+	for _, tc := range []struct{ name, content string }{
+		{"missing cluster", `{"Principals":{"p":"c"}}`},
+		{"wrong cluster", `{"Cluster":"other","Principals":{"p":"c"}}`},
+		{"missing principals", `{"Cluster":"supervisor"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cleanup.json")
+			require.NoError(t, os.WriteFile(path, []byte(tc.content), 0600))
+			svc := NSXServiceAccountService{Service: newFakeCommonService()}
+			svc.NSXConfig.Cluster = "supervisor"
+			principals, certificates := &cleanupPrincipals{}, &cleanupCertificates{}
+			svc.NSXClient.PrincipalIdentitiesClient = principals
+			svc.NSXClient.CertificatesClient = certificates
+			svc.SetUpStore()
+			require.ErrorContains(t, svc.CleanupGuestRegistrations(context.Background(), path, nil), "invalid cleanup state")
+			require.Empty(t, principals.deleted)
+			require.Empty(t, certificates.deleted)
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, tc.content, string(data))
+		})
+	}
+}
+
+type blockedCleanupQuery struct{ started, release chan struct{} }
+
+func (q *blockedCleanupQuery) List(string, *string, *string, *int64, *bool, *string) (model.SearchResponse, error) {
+	close(q.started)
+	<-q.release
+	return model.SearchResponse{}, nil
+}
+
+func TestCleanupDiscoveryCancellation(t *testing.T) {
+	service := newFakeCommonService()
+	query := &blockedCleanupQuery{make(chan struct{}), make(chan struct{})}
+	defer close(query.release)
+	service.NSXClient.QueryClient = query
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := InitializeNSXServiceAccountWithContext(ctx, service)
+		done <- err
+	}()
+	select {
+	case <-query.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("search did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("discovery did not return after cancellation")
+	}
+}
