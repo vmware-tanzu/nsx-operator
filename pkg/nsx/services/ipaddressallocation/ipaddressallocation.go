@@ -124,6 +124,8 @@ func (service *IPAddressAllocationService) CreateOrUpdateIPAddressAllocation(obj
 	}
 
 	if existingIPAddressAllocation != nil {
+		// NSX fixes the allocation intent at creation, including an omitted intent.
+		nsxIPAddressAllocation.UsedFor = existingIPAddressAllocation.UsedFor
 		if !dnsEnabled {
 			nsxIPAddressAllocation.DnsHostname = existingIPAddressAllocation.DnsHostname
 		}
@@ -301,8 +303,15 @@ func (service *IPAddressAllocationService) Apply(nsxIPAddressAllocation *model.V
 		return errGet
 	}
 	if nsxIPAddressAllocationNew.AllocationIps == nil {
+		if errPatch != nil {
+			return errPatch
+		}
 		err := fmt.Errorf("cidr not realized yet")
 		return err
+	}
+	// A cached allocation must not hide a failed VIP allocation update.
+	if errPatch != nil && len(nsxIPAddressAllocation.UsedFor) > 0 {
+		return errPatch
 	}
 	err := service.ipAddressAllocationStore.Apply(&nsxIPAddressAllocationNew)
 	if err != nil {

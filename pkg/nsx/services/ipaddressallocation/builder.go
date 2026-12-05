@@ -1,15 +1,19 @@
 package ipaddressallocation
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	controllerscommon "github.com/vmware-tanzu/nsx-operator/pkg/controllers/common"
+	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 	"github.com/vmware-tanzu/nsx-operator/pkg/util"
 )
@@ -45,10 +49,35 @@ func ipAddressTypeToNSX(ipAddressType v1alpha1.IPAllocationAddressType) string {
 }
 
 func (service *IPAddressAllocationService) isLBAllocation(o *v1alpha1.IPAddressAllocation) bool {
-	if o == nil {
-		return false
+	return o != nil && o.Spec.UsedFor == v1alpha1.UsedForLBFrontend
+}
+
+// vipIntent determines the NSX creation intent. Only an explicit usedFor
+// selects LoadBalancerVPC or marks an allocation for transition.
+func (service *IPAddressAllocationService) vipIntent(o *v1alpha1.IPAddressAllocation) ([]string, error) {
+	if (!service.isLBAllocation(o) && len(o.OwnerReferences) == 0) || !service.NSXClient.NSXCheckVersion(nsx.VpcIngressEgressSeparation) {
+		return nil, nil
 	}
-	return o.Spec.UsedFor == v1alpha1.UsedForLBFrontend
+	if service.isLBAllocation(o) {
+		return []string{model.VpcIpAddressAllocation_USED_FOR_FRONTEND}, nil
+	}
+	for _, owner := range o.OwnerReferences {
+		if owner.APIVersion != "v1" || owner.Kind != "Service" || owner.UID == "" {
+			continue
+		}
+		var svc corev1.Service
+		err := service.Client.Get(context.Background(), types.NamespacedName{Namespace: o.Namespace, Name: owner.Name}, &svc)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if svc.UID == owner.UID && svc.Spec.Type == corev1.ServiceTypeLoadBalancer {
+			return []string{model.VpcIpAddressAllocation_USED_FOR_FRONTEND}, nil
+		}
+	}
+	return nil, nil
 }
 
 func (service *IPAddressAllocationService) getVPCInfo(ns string, isLB bool) ([]common.VPCResourceInfo, error) {
@@ -108,10 +137,11 @@ func (service *IPAddressAllocationService) BuildIPAddressAllocation(obj metav1.O
 	switch o := obj.(type) {
 	case *v1alpha1.IPAddressAllocation:
 		ipAddressType = ipAddressTypeToNSX(o.Spec.IPAddressType)
-		if service.isLBAllocation(o) {
-			usedFor = []string{model.VpcIpAddressAllocation_USED_FOR_FRONTEND}
-		}
 		var err error
+		usedFor, err = service.vipIntent(o)
+		if err != nil {
+			return nil, nil, err
+		}
 		vpcInfo, err = service.getVPCInfoForCR(o)
 		if err != nil {
 			return nil, nil, err
