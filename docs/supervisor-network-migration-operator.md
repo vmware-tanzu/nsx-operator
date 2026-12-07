@@ -807,12 +807,11 @@ The following source topologies are also outside the migration scope:
 
 ## WBS 1.2.1: Infrastructure start prerequisites
 
-Before infrastructure actions run, the service checks the platform-published
-VPC provider, readiness of the normal `nsx-operator` container in
-`vmware-system-nsx`, and the selected existing NSX Project. An omitted
-`spec.nsxProjectID` selects the `default` Project. These checks are read-only:
-they do not register providers, create Projects or migration resources, or mark
-Evaluate complete.
+Before infrastructure actions run, the service resolves the selected existing
+NSX Project. An omitted `spec.nsxProjectID` selects the `default` Project.
+Evaluate can inspect a VDS Supervisor before VPC provider registration and NCP
+deployment. Execute and Finalize also require the platform-published VPC provider
+and a ready `nsx-operator` container in `vmware-system-nsx`.
 
 The resolved Project path is recorded in `status.targetNSXProjectPath` and
 rechecked on retries. Once an action checkpoint or infrastructure resource is

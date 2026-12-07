@@ -39,7 +39,7 @@ func (f infraHandler) Reconcile(ctx context.Context, req transition.Request) (tr
 	return f(ctx, req)
 }
 
-func TestInfrastructureStartGateAndResume(t *testing.T) {
+func TestInfrastructureEvaluateBeforeReadiness(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
@@ -52,15 +52,11 @@ func TestInfrastructureStartGateAndResume(t *testing.T) {
 		},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(obj).WithObjects(obj).Build()
-	ready := false
 	checks, projectReads, handlerCalls := 0, 0, 0
 	service := &infrastructure.Service{
 		Readiness: infraReadiness(func(context.Context, bool, string) error {
 			checks++
-			if !ready {
-				return &infrastructure.Issue{Reason: "NCPNotReady", Message: "NCP not ready"}
-			}
-			return nil
+			return &infrastructure.Issue{Reason: "ProviderNotRegistered", Message: "VPC provider is missing"}
 		}),
 		Projects: infraProjects(func(_ context.Context, id string) (infrastructure.Project, error) {
 			projectReads++
@@ -80,22 +76,11 @@ func TestInfrastructureStartGateAndResume(t *testing.T) {
 	r := &Reconciler{Client: c, APIReader: c, Engine: engine, Stage: transition.Infrastructure, Infrastructure: service}
 	key := ctrl.Request{NamespacedName: types.NamespacedName{Name: obj.Name}}
 
-	result, err := r.Reconcile(ctx, key)
-	require.NoError(t, err)
-	require.Positive(t, result.RequeueAfter)
-	require.Zero(t, handlerCalls, "unready prerequisites must block action dispatch")
-	require.Zero(t, projectReads, "do not resolve a project before readiness passes")
 	var saved api.ControlPlaneNetworkTransition
-	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: obj.Name}, &saved))
-	require.Equal(t, "EvaluationFailed", saved.Status.Phase)
-	require.Equal(t, "NCPNotReady", meta.FindStatusCondition(saved.Status.Conditions, infrastructure.ConditionReady).Reason)
-
-	ready = true
-	checks, projectReads = 0, 0
-	_, err = r.Reconcile(ctx, key)
+	_, err := r.Reconcile(ctx, key)
 	require.NoError(t, err)
 	require.Zero(t, handlerCalls, "the engine persists its action checkpoint before dispatch")
-	require.Equal(t, 1, checks)
+	require.Zero(t, checks)
 	require.Equal(t, 1, projectReads)
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: obj.Name}, &saved))
 	require.Equal(t, "/orgs/default/projects/tenant-project", saved.Status.TargetNSXProjectPath)
@@ -106,4 +91,17 @@ func TestInfrastructureStartGateAndResume(t *testing.T) {
 	require.Equal(t, 1, handlerCalls)
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: obj.Name}, &saved))
 	require.Equal(t, api.ActionStateSucceeded, saved.Status.ActionState)
+
+	saved.Spec.Action = api.ActionExecute
+	saved.Generation++
+	require.NoError(t, c.Update(ctx, &saved))
+	projectReads = 0
+	result, err := r.Reconcile(ctx, key)
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	require.Equal(t, 1, checks)
+	require.Zero(t, projectReads)
+	require.NoError(t, c.Get(ctx, key.NamespacedName, &saved))
+	require.Equal(t, "ProviderNotRegistered", meta.FindStatusCondition(saved.Status.Conditions, "Ready").Reason)
+	require.Equal(t, api.ActionEvaluate, saved.Status.LastAction)
 }
