@@ -977,17 +977,19 @@ func (r *NetworkInfoReconciler) listNamespaceCRsNameIDSet(ctx context.Context) (
 // 3. loop all the NSX VPC to get its namespace, check if the namespace still exist
 // 4. if ns do not exist anymore, delete the NSX VPC resource
 // it implements the interface GarbageCollector method.
-func (r *NetworkInfoReconciler) CollectGarbage(ctx context.Context) error {
+func (r *NetworkInfoReconciler) CollectGarbage(ctx context.Context) (err error) {
 	startTime := time.Now()
 	defer func() {
+		if err != nil {
+			log.Error(err, "VPC garbage collection failed")
+		}
 		log.Info("VPC garbage collection completed", "duration(ms)", time.Since(startTime).Milliseconds())
 	}()
 
 	// read all NSX VPC from VPC store
 	nsxVPCList := r.Service.ListVPC()
 	if len(nsxVPCList) == 0 {
-		log.Info("No NSX VPCs found in the store, skipping garbage collection")
-		return nil
+		return r.pruneVPCStatus(ctx, nil, sets.New[string]())
 	}
 
 	_, idSet, err := r.listNamespaceCRsNameIDSet(ctx)
@@ -997,6 +999,7 @@ func (r *NetworkInfoReconciler) CollectGarbage(ctx context.Context) error {
 	}
 
 	var errList []error
+	deletedPaths := sets.New[string]()
 	for i, nsxVPC := range nsxVPCList {
 		nsxVPCNamespaceName := filterTagFromNSXVPC(&nsxVPCList[i], commonservice.TagScopeNamespace)
 		nsxVPCNamespaceID := filterTagFromNSXVPC(&nsxVPCList[i], commonservice.TagScopeNamespaceUID)
@@ -1013,11 +1016,15 @@ func (r *NetworkInfoReconciler) CollectGarbage(ctx context.Context) error {
 			continue
 		}
 
+		deletedPaths.Insert(*nsxVPC.Path)
 		r.StatusUpdater.IncreaseDeleteSuccessTotal()
 		log.Info("Successfully deleted NSX VPC", "VPC", nsxVPC.Id)
 	}
+	if err := r.pruneVPCStatus(ctx, deletedPaths, vpcPaths(nsxVPCList)); err != nil {
+		errList = append(errList, err)
+	}
 	if len(errList) > 0 {
-		return fmt.Errorf("errors found in NetworkInfo garbage collection: %s", errList)
+		return fmt.Errorf("errors found in NetworkInfo garbage collection: %w", errors.Join(errList...))
 	}
 	return nil
 }
@@ -1025,7 +1032,8 @@ func (r *NetworkInfoReconciler) CollectGarbage(ctx context.Context) error {
 func (r *NetworkInfoReconciler) deleteVPCsByNamespace(ctx context.Context, ns string) error {
 	staleVPCs := r.Service.GetVPCsByNamespace(ns)
 	if len(staleVPCs) == 0 {
-		return nil
+		// GC may already have evicted the VPC before its status write succeeded.
+		return r.pruneVPCStatus(ctx, nil, vpcPaths(r.Service.ListVPC()))
 	}
 
 	_, idSet, err := r.listNamespaceCRsNameIDSet(ctx)
@@ -1052,6 +1060,7 @@ func (r *NetworkInfoReconciler) deleteVPCs(ctx context.Context, staleVPCs []*mod
 		return nil
 	}
 	var deleteErrs []error
+	deletedPaths := sets.New[string]()
 	for _, nsxVPC := range staleVPCs {
 		if nsxVPC.Path == nil {
 			log.Error(nil, "VPC path is nil, skipping", "VPC", nsxVPC)
@@ -1060,33 +1069,29 @@ func (r *NetworkInfoReconciler) deleteVPCs(ctx context.Context, staleVPCs []*mod
 		if err := r.Service.DeleteVPC(*nsxVPC.Path); err != nil {
 			log.Error(err, "Failed to delete VPC in NSX", "VPC", nsxVPC.Path)
 			deleteErrs = append(deleteErrs, fmt.Errorf("failed to delete VPC %s: %w", *nsxVPC.Path, err))
+			continue
+		}
+		deletedPaths.Insert(*nsxVPC.Path)
+	}
+	if deletedPaths.Len() > 0 {
+		if err := r.pruneVPCStatus(ctx, deletedPaths, nil); err != nil {
+			deleteErrs = append(deleteErrs, err)
 		}
 	}
 	if len(deleteErrs) > 0 {
-		return fmt.Errorf("multiple errors occurred while deleting VPCs: %v", deleteErrs)
-	}
-	// Update the VPCNetworkConfiguration Status
-	vpcNetConfig, err := r.Service.GetVPCNetworkConfigByNamespace(ns)
-	if err != nil {
-		log.Error(err, "Failed to get VPCNetworkConfig", "Namespace", ns)
-		return nil
-	}
-	if vpcNetConfig != nil {
-		updateVPCNetworkConfigurationStatusWithAliveVPCs(ctx, r.Client, vpcNetConfig.Name, r.listVPCsByNetworkConfigName)
+		return fmt.Errorf("multiple errors occurred while deleting VPCs: %w", errors.Join(deleteErrs...))
 	}
 	return nil
 }
 
-func (r *NetworkInfoReconciler) listVPCsByNetworkConfigName(ncName string) ([]*model.Vpc, error) {
-	aliveVPCs := make([]*model.Vpc, 0)
-	namespacesUsingNC, err := r.Service.GetNamespacesByNetworkconfigName(ncName)
-	if err != nil {
-		return aliveVPCs, err
+func vpcPaths(vpcs []model.Vpc) sets.Set[string] {
+	paths := sets.New[string]()
+	for _, v := range vpcs {
+		if v.Path != nil {
+			paths.Insert(*v.Path)
+		}
 	}
-	for _, namespace := range namespacesUsingNC {
-		aliveVPCs = append(aliveVPCs, r.Service.GetVPCsByNamespace(namespace)...)
-	}
-	return aliveVPCs, nil
+	return paths
 }
 
 func (r *NetworkInfoReconciler) syncPreCreatedVpcs(ctx context.Context) {

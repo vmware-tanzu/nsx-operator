@@ -11,7 +11,9 @@ import (
 
 	gomonkey "github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/require"
+	stderrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
+	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,8 +28,10 @@ import (
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/controllers/common"
+	mockvpc "github.com/vmware-tanzu/nsx-operator/pkg/mock/vpcclient"
 	servicecommon "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/vpc"
+	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
 )
 
 func TestSetVPCNetworkConfigurationStatusWithLBSErrors(t *testing.T) {
@@ -156,4 +160,144 @@ func TestSystemAVIStatusWriteRetriesUntilRecovery(t *testing.T) {
 	actual := &v1alpha1.VPCNetworkConfiguration{}
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "system"}, actual))
 	require.Equal(t, subnetPath, actual.Status.VPCs[0].AVISESubnetPath)
+}
+
+func TestVPCStatusAfterGarbageCollection(t *testing.T) {
+	const path = "/orgs/default/projects/p/vpcs/old"
+	old := v1alpha1.VPCInfo{Name: "tenant", VPCPath: path}
+	// Same display name and VPC ID in a different project.
+	live := v1alpha1.VPCInfo{Name: old.Name, VPCPath: "/orgs/default/projects/other/vpcs/old", AVISESubnetPath: "/keep"}
+	for _, tc := range []struct {
+		name             string
+		initial          []v1alpha1.VPCInfo
+		want             []v1alpha1.VPCInfo
+		failStatus       bool
+		concurrentUpdate bool
+	}{
+		{name: "last VPC", initial: []v1alpha1.VPCInfo{old}},
+		{name: "concurrent status update", initial: []v1alpha1.VPCInfo{old}, want: []v1alpha1.VPCInfo{live}, concurrentUpdate: true},
+		{name: "recover failed write after eviction", initial: []v1alpha1.VPCInfo{old}, failStatus: true},
+		{name: "preserve other entry", initial: []v1alpha1.VPCInfo{old, live}, want: []v1alpha1.VPCInfo{live}},
+		{name: "newer VPC already replaced the deleted one", initial: []v1alpha1.VPCInfo{live}, want: []v1alpha1.VPCInfo{live}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			nc := &v1alpha1.VPCNetworkConfiguration{
+				ObjectMeta: metav1.ObjectMeta{Name: "shared"},
+				Status: v1alpha1.VPCNetworkConfigurationStatus{
+					VPCs:       tc.initial,
+					Conditions: []v1alpha1.Condition{{Type: v1alpha1.GatewayConnectionReady, Status: corev1.ConditionTrue}},
+				},
+			}
+			r := createNetworkInfoReconciler([]client.Object{nc})
+			vpcs := mockvpc.NewMockVpcsClient(gomock.NewController(t))
+			r.Service.NSXClient.VPCClient = vpcs
+			vpcs.EXPECT().Delete("default", "p", "old").Return(nil)
+			if tc.want != nil {
+				vpcs.EXPECT().Get("default", "other", "old").Return(model.Vpc{}, nil).AnyTimes()
+			}
+			require.NoError(t, r.Service.VpcStore.Apply(&model.Vpc{
+				Id: servicecommon.String("old"), Path: servicecommon.String(path),
+				Tags: []model.Tag{
+					{Scope: servicecommon.String(servicecommon.TagScopeNamespace), Tag: servicecommon.String("removed")},
+					{Scope: servicecommon.String(servicecommon.TagScopeNamespaceUID), Tag: servicecommon.String("old-uid")},
+				},
+			}))
+
+			var writes int
+			gcCtx, cancelGC := context.WithCancel(ctx)
+			defer cancelGC()
+			failStatus := tc.failStatus
+			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					writes++
+					if failStatus {
+						cancelGC() // The next reconcile must recover without the deleted store entry.
+						return apierrors.NewServiceUnavailable("temporary status outage")
+					}
+					if tc.concurrentUpdate && writes == 1 {
+						var newer v1alpha1.VPCNetworkConfiguration
+						require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), &newer))
+						newer.Status.VPCs = append(newer.Status.VPCs, live)
+						require.NoError(t, c.Status().Update(ctx, &newer))
+					}
+					return c.SubResource(sub).Update(ctx, obj, opts...)
+				},
+			})
+			checkStatus := func(want []v1alpha1.VPCInfo) {
+				t.Helper()
+				var got v1alpha1.VPCNetworkConfiguration
+				require.NoError(t, r.Client.Get(ctx, client.ObjectKeyFromObject(nc), &got))
+				require.Equal(t, want, got.Status.VPCs)
+				require.Equal(t, nc.Status.Conditions, got.Status.Conditions)
+			}
+			err := r.CollectGarbage(gcCtx)
+			require.Empty(t, r.Service.ListVPC())
+			if tc.failStatus {
+				require.ErrorContains(t, err, "temporary status outage")
+				checkStatus(tc.initial)
+				failStatus = false
+				vpcs.EXPECT().Get("default", "p", "old").Return(model.Vpc{}, nsxutil.NewNSXApiError(nil, stderrors.ErrorType_NOT_FOUND))
+			} else {
+				require.NoError(t, err)
+				checkStatus(tc.want)
+			}
+			result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "removed", Name: "removed"}})
+			require.NoError(t, err)
+			require.Equal(t, common.ResultNormal, result)
+			checkStatus(tc.want)
+			if tc.concurrentUpdate {
+				require.Equal(t, 2, writes)
+			} else if len(tc.initial) == len(tc.want) {
+				require.Zero(t, writes)
+			}
+		})
+	}
+}
+
+func TestVPCStatusWithoutStoreEntry(t *testing.T) {
+	const path = "/orgs/default/projects/p/vpcs/old"
+	for _, tc := range []struct {
+		name       string
+		precreated bool
+		getErr     error
+		wantErr    bool
+		wantEmpty  bool
+	}{
+		{name: "already gone", getErr: nsxutil.NewNSXApiError(nil, stderrors.ErrorType_NOT_FOUND), wantEmpty: true},
+		{name: "still present"},
+		{name: "backend unavailable", getErr: fmt.Errorf("unavailable"), wantErr: true},
+		{name: "not yet indexed", getErr: nsxutil.NewNSXApiError(&model.ApiError{ErrorCode: servicecommon.Int64(500090)}, stderrors.ErrorType_NOT_FOUND), wantErr: true},
+		{name: "pre-created VPC", precreated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			nc := &v1alpha1.VPCNetworkConfiguration{
+				ObjectMeta: metav1.ObjectMeta{Name: "config"},
+				Status:     v1alpha1.VPCNetworkConfigurationStatus{VPCs: []v1alpha1.VPCInfo{{Name: "old", VPCPath: path}}},
+			}
+			if tc.precreated {
+				nc.Spec.VPC = path
+			}
+			r := createNetworkInfoReconciler([]client.Object{nc})
+			vpcs := mockvpc.NewMockVpcsClient(gomock.NewController(t))
+			r.Service.NSXClient.VPCClient = vpcs
+			if !tc.precreated {
+				vpcs.EXPECT().Get("default", "p", "old").Return(model.Vpc{}, tc.getErr).MinTimes(1)
+			}
+			err := r.CollectGarbage(ctx)
+			if tc.wantErr {
+				require.ErrorIs(t, err, tc.getErr)
+			} else {
+				require.NoError(t, err)
+			}
+			var got v1alpha1.VPCNetworkConfiguration
+			require.NoError(t, r.Client.Get(ctx, client.ObjectKeyFromObject(nc), &got))
+			if tc.wantEmpty {
+				require.Empty(t, got.Status.VPCs)
+			} else {
+				require.Equal(t, nc.Status.VPCs, got.Status.VPCs)
+			}
+		})
+	}
 }
