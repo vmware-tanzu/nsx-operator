@@ -1659,6 +1659,8 @@ func TestFindTag(t *testing.T) {
 		{
 			name: "TagFound",
 			tags: []model.Tag{
+				{Tag: Ptr("unscoped")},
+				{Scope: Ptr("scope1")},
 				{Scope: Ptr("scope1"), Tag: Ptr("tag1")},
 				{Scope: Ptr("scope2"), Tag: Ptr("tag2")},
 			},
