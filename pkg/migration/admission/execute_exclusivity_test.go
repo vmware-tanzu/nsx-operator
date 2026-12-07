@@ -64,13 +64,13 @@ func TestExecuteExclusivityAcrossTransitionKinds(t *testing.T) {
 			wantName: "controlplanenetworktransitions/running-checkpoint",
 		},
 		{
-			name: "terminal phase does not block",
+			name: "successful Execute still owns the slot",
 			other: &api.NamespaceNetworkTransition{
 				ObjectMeta: metav1.ObjectMeta{Name: "done", UID: "done-uid"},
 				Spec:       api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}},
 				Status:     &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{Phase: api.PhaseCompleted, LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded}},
 			},
-			allowed: true,
+			wantName: "namespacenetworktransitions/done",
 		},
 		{
 			name: "same UID is excluded",

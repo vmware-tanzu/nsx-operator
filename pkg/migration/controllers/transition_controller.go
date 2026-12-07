@@ -94,7 +94,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 	// Terminal batch records are retained for audit after infrastructure finalization.
 	// New requests still pass dependency gates; recovery uses action-specific checks.
 	if isBatchActionCompleted(r.Stage, status, action, obj.GetGeneration()) {
-		return ctrl.Result{}, nil
+		batch := obj.(*api.NamespaceNetworkTransition)
+		if action != api.ActionRollback || (batch.Status.RollbackComplete && status.ObservedGeneration == obj.GetGeneration()) {
+			return ctrl.Result{}, nil
+		}
 	}
 	request := transition.Request{Stage: r.Stage, Object: obj, Action: action, Generation: obj.GetGeneration(), Status: status}
 	var result transition.Result
@@ -147,7 +150,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 		}
 		if readyForDispatch && r.Engine.Enabled && r.Stage == transition.Namespaces && action == api.ActionExecute &&
 			r.Engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionExecute}] != nil {
-			waiting, err := r.namespaceExecuteBlock(ctx, obj.(*api.NamespaceNetworkTransition), status)
+			waiting, err := r.namespaceExecuteBlock(ctx, obj.(*api.NamespaceNetworkTransition))
 			if err != nil {
 				return ctrl.Result{}, err
 			}
@@ -189,45 +192,28 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 	return ctrl.Result{RequeueAfter: result.RequeueAfter}, reconcileErr
 }
 
-// namespaceExecuteBlock closes the race in admission's list check. The reconcile
-// lock stays held through this live read, the Execute checkpoint, and its status
-// write, so simultaneous requests cannot both claim the namespace Execute slot.
-func (r *Reconciler) namespaceExecuteBlock(ctx context.Context, current *api.NamespaceNetworkTransition, status *api.TransitionStatus) (string, error) {
-	currentStarted := namespaceExecuteStarted(status, current.Generation)
+// namespaceExecuteBlock arbitrates the slot while the reconcile lock is held.
+// The action checkpoint persists ownership across retries and restarts until
+// the owner successfully commits or verifies rollback.
+func (r *Reconciler) namespaceExecuteBlock(ctx context.Context, current *api.NamespaceNetworkTransition) (string, error) {
+	currentStarted := transition.NamespaceBatchUnresolved(current)
 	var namespaces api.NamespaceNetworkTransitionList
 	if err := r.reader().List(ctx, &namespaces); err != nil {
-		return "", fmt.Errorf("listing NamespaceNetworkTransition objects to check Execute exclusivity: %w", err)
+		return "", fmt.Errorf("listing namespace batches to check Execute availability: %w", err)
 	}
 	for i := range namespaces.Items {
 		other := &namespaces.Items[i]
-		if other.Name == current.Name || !other.DeletionTimestamp.IsZero() {
+		if other.Name == current.Name {
 			continue
 		}
-		var otherStatus *api.TransitionStatus
-		if other.Status != nil {
-			otherStatus = &other.Status.TransitionStatus
+		if transition.NamespaceBatchUnresolved(other) {
+			return fmt.Sprintf("NamespaceNetworkTransition %q must commit or complete verified rollback before %q can execute", other.Name, current.Name), nil
 		}
-		if other.Spec.Action == api.ActionRollback && !completedRollback(otherStatus, other.Generation) {
-			// A pending Rollback must not strand an Execute that already owns the
-			// execution slot. The Rollback reconciler will wait for this Execute,
-			// then checkpoint and run Rollback.
-			if rollbackStarted(otherStatus, other.Generation) || !currentStarted {
-				return fmt.Sprintf("NamespaceNetworkTransition %q has an unfinished Rollback; %q must wait", other.Name, current.Name), nil
-			}
-			continue
-		}
-		if other.Spec.Action != api.ActionExecute {
-			continue
-		}
-		if namespaceExecuteStarted(otherStatus, other.Generation) {
-			return fmt.Sprintf("NamespaceNetworkTransition %q has an unfinished Execute; %q must wait", other.Name, current.Name), nil
-		}
-		if completedExecute(otherStatus, other.Generation) {
-			continue
-		}
-		// Both requests may have passed admission before either status checkpoint
-		// was written. Let exactly one stable name claim the slot.
-		if !currentStarted && canRequestExecute(otherStatus) && other.Name < current.Name {
+		// Pending Execute requests admitted at the same time use stable name
+		// priority. A waiting request does not prevent the owner's recovery.
+		if !currentStarted && other.DeletionTimestamp.IsZero() && other.Spec.Action == api.ActionExecute &&
+			other.Status != nil && other.Status.LastAction == api.ActionEvaluate &&
+			other.Status.ActionState == api.ActionStateSucceeded && other.Name < current.Name {
 			return fmt.Sprintf("NamespaceNetworkTransition %q has priority under simultaneous Execute requests; %q must wait", other.Name, current.Name), nil
 		}
 	}
@@ -258,44 +244,9 @@ func (r *Reconciler) namespaceRollbackBlock(ctx context.Context, current *api.Na
 	return "", nil
 }
 
-func canRequestExecute(status *api.TransitionStatus) bool {
-	if status == nil {
-		return false
-	}
-	if status.LastAction == api.ActionEvaluate && status.ActionState == api.ActionStateSucceeded {
-		return true
-	}
-	return status.LastAction == api.ActionExecute &&
-		(status.ActionState == api.ActionStateRunning || status.ActionState == api.ActionStateFailed || status.ActionState == api.ActionStateSucceeded)
-}
-
 func namespaceExecuteStarted(status *api.TransitionStatus, generation int64) bool {
 	return status != nil && status.LastAction == api.ActionExecute && status.ActionGeneration == generation &&
 		(status.ActionState == api.ActionStateRunning || status.ActionState == api.ActionStateFailed)
-}
-
-func completedExecute(status *api.TransitionStatus, generation int64) bool {
-	return status != nil && status.LastAction == api.ActionExecute && status.ActionState == api.ActionStateSucceeded &&
-		status.ActionGeneration == generation && terminalNamespaceExecutePhase(status.Phase)
-}
-
-func completedRollback(status *api.TransitionStatus, generation int64) bool {
-	return status != nil && status.LastAction == api.ActionRollback && status.ActionState == api.ActionStateSucceeded &&
-		status.ActionGeneration == generation && status.Phase == api.PhaseRolledBack
-}
-
-func rollbackStarted(status *api.TransitionStatus, generation int64) bool {
-	return status != nil && status.LastAction == api.ActionRollback && status.ActionGeneration == generation &&
-		(status.ActionState == api.ActionStateRunning || status.ActionState == api.ActionStateFailed)
-}
-
-func terminalNamespaceExecutePhase(phase string) bool {
-	switch phase {
-	case api.PhaseCompleted, api.PhaseCommitted, api.PhaseRolledBack:
-		return true
-	default:
-		return false
-	}
 }
 
 func (r *Reconciler) reader() client.Reader {
