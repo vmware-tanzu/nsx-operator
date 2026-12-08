@@ -11,6 +11,7 @@ import (
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	nsxsubnets "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/vpcs/subnets"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -81,6 +82,13 @@ func (podRestoreNodeService) GetNodeByName(string) []*model.HostTransportNode {
 // Model informer lag for SubnetPort lists, while writes and the APIReader see
 // the real objects. Restore must not rely on a new CR appearing in the cache.
 type podRestoreCachedClient struct{ client.Client }
+
+func (c podRestoreCachedClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*v1alpha1.SubnetPort); ok {
+		return apierrors.NewNotFound(v1.Resource("subnetports"), key.Name)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
 
 func (c podRestoreCachedClient) List(ctx context.Context, list client.ObjectList, options ...client.ListOption) error {
 	if ports, ok := list.(*v1alpha1.SubnetPortList); ok {

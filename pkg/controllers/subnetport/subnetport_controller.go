@@ -584,7 +584,13 @@ func (r *SubnetPortReconciler) reconcileSubnetPort(
 		subnetPort.Status.Conditions = nil
 	}
 
-	r.StatusUpdater.UpdateSuccess(ctx, subnetPort, setReadyStatusTrue, r.SubnetPortService, isPublicSubnet)
+	statusFn := setReadyStatusTrue
+	if r.restoreMode && r.APIReader != nil {
+		statusFn = func(c client.Client, ctx context.Context, obj client.Object, transitionTime metav1.Time, args ...interface{}) {
+			setReadyStatusTrue(restoreStatusClient{Client: c, reader: r.APIReader}, ctx, obj, transitionTime, args...)
+		}
+	}
+	r.StatusUpdater.UpdateSuccess(ctx, subnetPort, statusFn, r.SubnetPortService, isPublicSubnet)
 	if isSegmentTracking {
 		// SegmentPort restore preserves the original VIF without restore annotations.
 		return common.ResultNormal, nil
@@ -1870,6 +1876,18 @@ func (r *SubnetPortReconciler) CollectGarbage(ctx context.Context) error {
 		return fmt.Errorf("errors found in SubnetPort garbage collection: %s", errList)
 	}
 	return nil
+}
+
+type restoreStatusClient struct {
+	client.Client
+	reader client.Reader
+}
+
+func (c restoreStatusClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*v1alpha1.SubnetPort); ok {
+		return c.reader.Get(ctx, key, obj, opts...)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
 }
 
 func setReadyStatusTrue(client client.Client, ctx context.Context, obj client.Object, transitionTime metav1.Time, args ...interface{}) {
