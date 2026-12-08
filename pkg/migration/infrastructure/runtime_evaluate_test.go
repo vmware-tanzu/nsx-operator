@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -167,7 +168,7 @@ func TestRuntimeEvaluateRecordsIdentityAfterDVPGValidationAndSNAT(t *testing.T) 
 					IPPools: []netop.IPPoolReference{{Name: "cpvm-pool"}},
 				},
 				Status: netop.VSphereDistributedNetworkStatus{
-					DefaultPortConfig: &netop.VSphereDistributedPortConfig{Vlan: &netop.VlanSpec{Type: netop.VLANTypeStandard}},
+					DefaultPortConfig: &netop.VSphereDistributedPortConfig{Vlan: &netop.VlanSpec{Type: netop.VLANTypeStandard, VlanID: ptr.To(int32(100))}},
 				},
 			},
 			&netop.IPPool{ObjectMeta: metav1.ObjectMeta{Name: "cpvm-pool"}, Spec: netop.IPPoolSpec{StartingAddress: "192.0.2.10", AddressCount: 10}},
