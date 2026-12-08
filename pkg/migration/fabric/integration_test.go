@@ -62,7 +62,7 @@ func (c *chainBlock) Get(_, _, id string, _ *bool) (model.IpAddressBlock, error)
 }
 func (c *chainBlock) Patch(o, p, id string, x model.IpAddressBlock) error {
 	c.writes++
-	x.ParentPath = ptr.To("/orgs/" + o + "/projects/" + p + "/infra")
+	x.ParentPath = ptr.To("/infra")
 	x.Path = ptr.To(*x.ParentPath + "/ip-blocks/" + id)
 	c.objs[id] = x
 	return nil
@@ -134,7 +134,7 @@ func (c *chainAttachment) Patch(o, p, v, id string, x model.VpcAttachment) error
 	return nil
 }
 func chainService(tgw *chainTGW, blocks *chainBlock, profiles *chainProfile, vpc *chainVPC, attach *chainAttachment) *FabricService {
-	return &FabricService{TransitGateways: TransitGatewayService{Client: tgw, Realizer: &snatReady{ready: true}, Store: NewResourceStore[model.TransitGateway]()}, IPBlocks: IPBlockService{Client: blocks, Realizer: &snatReady{ready: true}, Store: NewResourceStore[model.IpAddressBlock]()}, Profiles: ConnectivityProfileService{Client: profiles, Realizer: &snatReady{ready: true}, Store: NewResourceStore[model.VpcConnectivityProfile]()}, VPCs: VPCService{Client: vpc, Realizer: &snatReady{ready: true}, Store: NewResourceStore[model.Vpc]()}, Attachments: AttachmentService{Client: attach, Realizer: &snatReady{ready: true}, Store: NewResourceStore[model.VpcAttachment]()}, cluster: "cluster", initialized: true}
+	return &FabricService{TransitGateways: TransitGatewayService{Client: tgw, Realizer: &snatReady{ready: true}, Store: NewResourceStore[model.TransitGateway]()}, IPBlocks: IPBlockService{Client: blocks, Realizer: &snatReady{ready: true}, Store: NewResourceStore[model.IpAddressBlock]()}, Profiles: ConnectivityProfileService{Client: profiles, Realizer: &snatReady{ready: true}, Store: NewResourceStore[model.VpcConnectivityProfile]()}, VPCs: VPCService{Client: vpc, Realizer: &snatReady{ready: true}, Store: NewResourceStore[model.Vpc]()}, Attachments: AttachmentService{Client: attach, Realizer: &snatReady{ready: true}, Store: NewResourceStore[model.VpcAttachment]()}, cluster: "cluster", initialized: true, projects: &fakeProjectZones{}, shares: &testShares{}, sharedResources: &testSharedBlocks{}}
 }
 func TestFabricSNATRecoveryAndLiveChanges(t *testing.T) {
 	ctx := context.Background()
@@ -158,7 +158,7 @@ func TestFabricSNATRecoveryAndLiveChanges(t *testing.T) {
 	require.True(t, result.Ready)
 	require.Equal(t, []int{1, 1, 1, 1, 1}, []int{tgw.writes, blocks.writes, profiles.writes, vpc.writes, attach.writes})
 	snatReq := SNATPreparationRequest{Identity: "transition", VPCPath: result.VPC.Path, ProfilePath: result.Profile.Path, IPAddress: "198.51.100.5", LBSize: "SMALL"}
-	snat, err := NewSNATPreparationService(SNATPreparationDependencies{Cluster: "cluster", IPBlocks: blocks, Profiles: profiles, Allocations: &snatAllocations{}, LBServices: &snatLBs{}, Realizer: &snatReady{ready: true}})
+	snat, err := NewSNATPreparationService(SNATPreparationDependencies{Cluster: "cluster", IPBlocks: blocks, Shares: &testShares{}, SharedResources: &testSharedBlocks{}, Profiles: profiles, Allocations: &snatAllocations{}, LBServices: &snatLBs{}, Realizer: &snatReady{ready: true}})
 	require.NoError(t, err)
 	var sr SNATPreparationResult
 	for i := 0; i < 5; i++ {
@@ -316,7 +316,7 @@ func TestRecoverReusedNonDefaultResourcesAfterSNAT(t *testing.T) {
 	}
 	require.True(t, before.Ready)
 	snatReq := SNATPreparationRequest{Identity: "transition", VPCPath: before.VPC.Path, ProfilePath: before.Profile.Path, IPAddress: "198.51.100.5", LBSize: "SMALL"}
-	snat, err := NewSNATPreparationService(SNATPreparationDependencies{Cluster: "cluster", IPBlocks: blocks, Profiles: profiles, Allocations: &snatAllocations{}, LBServices: &snatLBs{}, Realizer: &snatReady{ready: true}})
+	snat, err := NewSNATPreparationService(SNATPreparationDependencies{Cluster: "cluster", IPBlocks: blocks, Shares: &testShares{}, SharedResources: &testSharedBlocks{}, Profiles: profiles, Allocations: &snatAllocations{}, LBServices: &snatLBs{}, Realizer: &snatReady{ready: true}})
 	require.NoError(t, err)
 	for i := 0; i < 5; i++ {
 		var state SNATPreparationResult
@@ -385,7 +385,7 @@ func TestSNATProfileWritePreservesFabricDiscovery(t *testing.T) {
 	vpcPath := project + "/vpcs/lb"
 	profilePath := project + "/vpc-connectivity-profiles/accepted"
 	attachPath := vpcPath + "/attachments/default"
-	ordinaryBlock := project + "/infra/ip-blocks/ordinary"
+	ordinaryBlock := "/infra/ip-blocks/ordinary"
 	plan, _, err := buildSNATPlan(SNATPreparationRequest{
 		Identity: "transition", VPCPath: vpcPath, ProfilePath: profilePath, IPAddress: "198.51.100.5", LBSize: "SMALL",
 	}, "cluster", SNATPreparationResult{})
@@ -398,7 +398,7 @@ func TestSNATProfileWritePreservesFabricDiscovery(t *testing.T) {
 	s := chainService(&chainTGW{}, &chainBlock{}, profiles, &chainVPC{}, &chainAttachment{})
 	var profileMu sync.Mutex
 	s.profileMu = &profileMu
-	snat := &SNATPreparationService{cluster: "cluster", profiles: profiles, realizer: &snatReady{ready: true}, profileMu: &profileMu}
+	snat := &SNATPreparationService{cluster: "cluster", profiles: profiles, realizer: &snatReady{ready: true}, profileMu: &profileMu, shares: &testShares{}, sharedResources: &testSharedBlocks{}}
 	require.NoError(t, s.Profiles.Store.Put(profilePath, profiles.obj))
 	require.NoError(t, s.Attachments.Store.Put(attachPath, attached))
 

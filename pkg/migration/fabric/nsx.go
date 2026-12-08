@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	vapierrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects"
 	projectinfra "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/infra"
@@ -30,6 +31,9 @@ type FabricServiceClients struct {
 	VPCsClient             projects.VpcsClient
 	AttachmentsClient      vpcs.AttachmentsClient
 	RealizedEntitiesClient RealizationClient
+	Shares                 ipBlockShareAPI
+	SharedResources        sharedIPBlockAPI
+	Projects               projectZonesClient
 }
 type RealizationClient interface {
 	List(string, *string) (model.GenericPolicyRealizedResourceListResult, error)
@@ -78,6 +82,26 @@ type IPBlockService struct {
 	Client   projectinfra.IpBlocksClient
 	Store    *ResourceStore[model.IpAddressBlock]
 }
+
+// rootIPBlocks adapts the existing resource interface to the provider-level API.
+type rootIPBlocks struct {
+	projectinfra.IpBlocksClient
+	root infra.IpBlocksClient
+}
+
+func (c rootIPBlocks) Get(_, _, id string, ignore *bool) (model.IpAddressBlock, error) {
+	if isNil(c.root) {
+		return model.IpAddressBlock{}, fmt.Errorf("root IP block client is required")
+	}
+	return c.root.Get(id, ignore)
+}
+func (c rootIPBlocks) Patch(_, _, id string, block model.IpAddressBlock) error {
+	if isNil(c.root) {
+		return fmt.Errorf("root IP block client is required")
+	}
+	return c.root.Patch(id, block)
+}
+
 type ConnectivityProfileService struct {
 	Realizer Realizer
 	Client   projects.VpcConnectivityProfilesClient
@@ -106,6 +130,12 @@ func value(p *string) string {
 	return *p
 }
 func scope(r Resource, kind Kind) (string, string, error) {
+	if kind == IPBlock && validResourceID(r.ID) && r.Path == "/infra/ip-blocks/"+r.ID && (r.Kind == "" || r.Kind == kind) {
+		return "", "", nil
+	}
+	if kind == IPBlock {
+		return "", "", fmt.Errorf("invalid resource path %q", r.Path)
+	}
 	parts := strings.Split(r.Path, "/")
 	var collection string
 	switch kind {

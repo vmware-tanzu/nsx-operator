@@ -36,7 +36,7 @@ func (c *snatBlocks) Get(_, _, _ string, _ *bool) (model.IpAddressBlock, error) 
 }
 func (c *snatBlocks) Patch(o, p, id string, obj model.IpAddressBlock) error {
 	c.writes++
-	obj.Path = ptr.To("/orgs/" + o + "/projects/" + p + "/infra/ip-blocks/" + id)
+	obj.Path = ptr.To("/infra/ip-blocks/" + id)
 	c.object = &obj
 	if c.lost {
 		c.lost = false
@@ -109,7 +109,7 @@ func TestSNATPreparationRetriesAndReusesResources(t *testing.T) {
 	allocations := &snatAllocations{}
 	lbs := &snatLBs{}
 	realizer := &snatReady{ready: true}
-	service, err := NewSNATPreparationService(SNATPreparationDependencies{Cluster: "cluster", IPBlocks: blocks, Profiles: profiles, Allocations: allocations, LBServices: lbs, Realizer: realizer})
+	service, err := NewSNATPreparationService(SNATPreparationDependencies{Cluster: "cluster", Shares: &testShares{}, SharedResources: &testSharedBlocks{}, IPBlocks: blocks, Profiles: profiles, Allocations: allocations, LBServices: lbs, Realizer: realizer})
 	require.NoError(t, err)
 	req := SNATPreparationRequest{Identity: "transition", VPCPath: "/orgs/o/projects/p/vpcs/v", ProfilePath: profilePath, IPAddress: "192.0.2.5", LBSize: "SMALL"}
 	store := &coordinatorCheckpointStoreStub{}
@@ -138,7 +138,7 @@ func TestSNATPreparationRetriesAndReusesResources(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, result.Ready)
 	require.Equal(t, []int{1, 1, 1, 1}, []int{blocks.writes, profiles.writes, allocations.writes, lbs.writes})
-	require.Len(t, result.Resources, 3)
+	require.Len(t, result.Resources, 5)
 	require.Equal(t, ResourceOriginUnknown, result.Resources[0].Origin)
 	require.Equal(t, IPBlock, result.Resources[0].Kind)
 	require.Equal(t, ResourceOriginCreated, result.Resources[1].Origin)
@@ -148,9 +148,13 @@ func TestSNATPreparationRetriesAndReusesResources(t *testing.T) {
 	require.NoError(t, err)
 	adopted, err := service.Prepare(WithPreparationCheckpoint(context.Background(), store, adoptKey), req)
 	require.NoError(t, err)
-	require.Len(t, adopted.Resources, 3)
+	require.Len(t, adopted.Resources, 5)
 	for _, resource := range adopted.Resources {
-		require.Equal(t, ResourceOriginAdopted, resource.Origin)
+		if resource.Kind == Kind("ip-block-share") || resource.Kind == Kind("shared-ip-block") {
+			require.Equal(t, ResourceOriginUnknown, resource.Origin)
+		} else {
+			require.Equal(t, ResourceOriginAdopted, resource.Origin)
+		}
 	}
 
 	allocations.object.AllocationIp = ptr.To("192.0.2.6")
@@ -167,7 +171,7 @@ func TestSNATPreparationRetriesAndReusesResources(t *testing.T) {
 }
 
 func TestSNATPreparationRejectsInvalidInputsBeforeNSXCalls(t *testing.T) {
-	service, err := NewSNATPreparationService(SNATPreparationDependencies{Cluster: "cluster", IPBlocks: &snatBlocks{}, Profiles: &snatProfiles{}, Allocations: &snatAllocations{}, LBServices: &snatLBs{}, Realizer: &snatReady{ready: true}})
+	service, err := NewSNATPreparationService(SNATPreparationDependencies{Cluster: "cluster", Shares: &testShares{}, SharedResources: &testSharedBlocks{}, IPBlocks: &snatBlocks{}, Profiles: &snatProfiles{}, Allocations: &snatAllocations{}, LBServices: &snatLBs{}, Realizer: &snatReady{ready: true}})
 	require.NoError(t, err)
 	valid := SNATPreparationRequest{Identity: "transition", VPCPath: "/orgs/o/projects/p/vpcs/v", ProfilePath: "/orgs/o/projects/p/vpc-connectivity-profiles/profile", IPAddress: "192.0.2.5", LBSize: model.LBService_SIZE_SMALL}
 	for _, path := range []string{"foo/orgs/o/projects/p/vpc-connectivity-profiles/profile", "/orgs/o/projects/p/vpc-connectivity-profiles/..", "/orgs/o/projects/p/vpc-connectivity-profiles/.", "/orgs/o/projects/p/vpc-connectivity-profiles/id/extra", "/orgs/o/projects/p/vpc-connectivity-profiles/"} {
@@ -191,7 +195,7 @@ func TestSNATPreparationRejectsInvalidInputsBeforeNSXCalls(t *testing.T) {
 func TestSNATCheckpointFailurePreventsWrite(t *testing.T) {
 	blocks := &snatBlocks{}
 	profile := "/orgs/o/projects/p/vpc-connectivity-profiles/profile"
-	service, err := NewSNATPreparationService(SNATPreparationDependencies{Cluster: "cluster", IPBlocks: blocks, Profiles: &snatProfiles{}, Allocations: &snatAllocations{}, LBServices: &snatLBs{}, Realizer: &snatReady{ready: true}})
+	service, err := NewSNATPreparationService(SNATPreparationDependencies{Cluster: "cluster", Shares: &testShares{}, SharedResources: &testSharedBlocks{}, IPBlocks: blocks, Profiles: &snatProfiles{}, Allocations: &snatAllocations{}, LBServices: &snatLBs{}, Realizer: &snatReady{ready: true}})
 	require.NoError(t, err)
 	key := CheckpointKey{TransitionUID: "t", ActionGeneration: 1, Identity: "snat"}
 	ctx := WithPreparationCheckpoint(context.Background(), rejectingCheckpointStore{checkpoint: PreparationCheckpoint{Key: key}}, key)

@@ -323,7 +323,7 @@ func profileBlockPaths(req FabricPreparationRequest, project string) ([]string, 
 		if id == previous {
 			continue
 		}
-		paths = append(paths, project+"/infra/ip-blocks/"+id)
+		paths = append(paths, "/infra/ip-blocks/"+id)
 		previous = id
 	}
 	return paths, nil

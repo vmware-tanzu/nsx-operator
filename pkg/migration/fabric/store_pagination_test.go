@@ -52,7 +52,7 @@ func TestInitializeResourceStoreRetriesRejectedPage(t *testing.T) {
 
 func TestRefreshStoreRepeatsDiscovery(t *testing.T) {
 	query := &searchClient{}
-	service, err := NewFabricService(FabricServiceClients{QueryClient: query, Cluster: "cluster", TransitGatewaysClient: &gatewayClient{}, IPBlocksClient: &ipBlocksClient{}, ProfilesClient: &profilesClient{}, VPCsClient: &vpcsClient{}, AttachmentsClient: &attachmentsClient{}, RealizedEntitiesClient: realizedClient{}})
+	service, err := NewFabricService(FabricServiceClients{Shares: &testShares{}, SharedResources: &testSharedBlocks{}, Projects: &fakeProjectZones{}, QueryClient: query, Cluster: "cluster", TransitGatewaysClient: &gatewayClient{}, IPBlocksClient: &ipBlocksClient{}, ProfilesClient: &profilesClient{}, VPCsClient: &vpcsClient{}, AttachmentsClient: &attachmentsClient{}, RealizedEntitiesClient: realizedClient{}})
 	require.NoError(t, err)
 	require.NoError(t, service.refreshStoreLocked(context.Background(), TGW))
 	require.NoError(t, service.refreshStoreLocked(context.Background(), TGW))

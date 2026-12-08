@@ -151,25 +151,34 @@ type FabricService struct {
 	cluster          string
 	mu               sync.Mutex
 	resourceLocks    [64]sync.Mutex
+	sharedLocks      *[64]sync.Mutex
 	profileMu        *sync.Mutex
 	initialized      bool
 	initializedKinds map[Kind]bool
 	query            search.QueryClient
+	shares           ipBlockShareAPI
+	sharedResources  sharedIPBlockAPI
+	projects         projectZonesClient
 }
 
 // NewFabricService wires the resource-specific NSX clients. It makes no NSX
 // requests; each resource service initializes its own store on demand.
 func NewFabricService(deps FabricServiceClients) (*FabricService, error) {
-	if deps.Cluster == "" || isNil(deps.QueryClient) || isNil(deps.TransitGatewaysClient) || isNil(deps.IPBlocksClient) || isNil(deps.ProfilesClient) || isNil(deps.VPCsClient) || isNil(deps.AttachmentsClient) || isNil(deps.RealizedEntitiesClient) {
+	if deps.Cluster == "" || isNil(deps.QueryClient) || isNil(deps.TransitGatewaysClient) || isNil(deps.IPBlocksClient) || isNil(deps.ProfilesClient) || isNil(deps.VPCsClient) || isNil(deps.AttachmentsClient) || isNil(deps.RealizedEntitiesClient) || isNil(deps.Projects) || isNil(deps.Shares) || isNil(deps.SharedResources) {
 		return nil, fmt.Errorf("cluster identity and all NSX resource, query and realization clients are required")
+	}
+	if root, ok := deps.IPBlocksClient.(rootIPBlocks); ok && isNil(root.root) {
+		return nil, fmt.Errorf("root IP block client is required")
 	}
 	return &FabricService{
 		TransitGateways: TransitGatewayService{Client: deps.TransitGatewaysClient, Realizer: NSXRealizer{Client: deps.RealizedEntitiesClient}, Store: NewResourceStore[model.TransitGateway]()},
 		IPBlocks:        IPBlockService{Client: deps.IPBlocksClient, Realizer: NSXRealizer{Client: deps.RealizedEntitiesClient}, Store: NewResourceStore[model.IpAddressBlock]()},
-		Profiles:        ConnectivityProfileService{Client: deps.ProfilesClient, Realizer: NSXRealizer{Client: deps.RealizedEntitiesClient}, Store: NewResourceStore[model.VpcConnectivityProfile]()},
-		VPCs:            VPCService{Client: deps.VPCsClient, Realizer: NSXRealizer{Client: deps.RealizedEntitiesClient}, Store: NewResourceStore[model.Vpc]()},
-		Attachments:     AttachmentService{Client: deps.AttachmentsClient, Realizer: NSXRealizer{Client: deps.RealizedEntitiesClient}, Store: NewResourceStore[model.VpcAttachment]()},
-		cluster:         deps.Cluster, query: deps.QueryClient,
+		shares:          deps.Shares, sharedResources: deps.SharedResources,
+		projects:    deps.Projects,
+		Profiles:    ConnectivityProfileService{Client: deps.ProfilesClient, Realizer: NSXRealizer{Client: deps.RealizedEntitiesClient}, Store: NewResourceStore[model.VpcConnectivityProfile]()},
+		VPCs:        VPCService{Client: deps.VPCsClient, Realizer: NSXRealizer{Client: deps.RealizedEntitiesClient}, Store: NewResourceStore[model.Vpc]()},
+		Attachments: AttachmentService{Client: deps.AttachmentsClient, Realizer: NSXRealizer{Client: deps.RealizedEntitiesClient}, Store: NewResourceStore[model.VpcAttachment]()},
+		cluster:     deps.Cluster, query: deps.QueryClient,
 	}, nil
 }
 
@@ -206,6 +215,12 @@ func (s *FabricService) Prepare(ctx context.Context, req FabricPreparationReques
 	if err != nil {
 		return result, err
 	}
+	unlockProject := s.lockResource(req.ProjectPath)
+	err = ensureProjectZones(ctx, s.projects, req.ProjectPath, req.Zones)
+	unlockProject()
+	if err != nil {
+		return result, err
+	}
 	result.Identities = ids
 	base := strings.TrimSuffix(req.ProjectPath, "/")
 	tgwID, profileID, vpcID := ids.TGWID, ids.ProfileID, ids.VPCID
@@ -230,6 +245,9 @@ func (s *FabricService) Prepare(ctx context.Context, req FabricPreparationReques
 			expected.Tags = append(expected.Tags, model.Tag{Scope: common.String(ipBlockScopeTag), Tag: common.String(req.IPBlockScope)})
 			expected.Tags = append(expected.Tags, model.Tag{Scope: common.String(ipBlockGatewayTag), Tag: common.String(req.IPBlockGateway)})
 		}
+		if expected.Kind == IPBlock {
+			expected.Tags = append(expected.Tags, model.Tag{Scope: common.String(ipBlockProjectTag), Tag: common.String(req.ProjectPath)})
+		}
 		ready, err := s.prepareRequestedResource(ctx, expected, snatBlock, req)
 		if err != nil {
 			return result, err
@@ -237,6 +255,14 @@ func (s *FabricService) Prepare(ctx context.Context, req FabricPreparationReques
 		if !ready {
 			result.Pending = &ResourceRef{Kind: expected.Kind, Path: expected.Path}
 			return result, nil
+		}
+		if expected.Kind == IPBlock {
+			unlockShare := s.lockResource(shareLockKey(req.ProjectPath, expected.Path))
+			err = ensureIPBlockShare(ctx, s.shares, s.sharedResources, s.cluster, req.ProjectPath, expected.Path)
+			unlockShare()
+			if err != nil {
+				return result, err
+			}
 		}
 	}
 	unlockAttachment := s.lockResource(result.VPC.Path + "/attachments")
@@ -285,13 +311,30 @@ func (s *FabricService) PrepareIPBlock(ctx context.Context, req FabricPreparatio
 	if err != nil {
 		return false, err
 	}
+	unlockProject := s.lockResource(req.ProjectPath)
+	err = ensureProjectZones(ctx, s.projects, req.ProjectPath, req.Zones)
+	unlockProject()
+	if err != nil {
+		return false, err
+	}
 	expected := s.IPBlocks.expected(req, req.ProjectPath)
 	expected.Tags = s.tags(IPBlock, req.NamespaceUID, vpcPurpose(req))
+	expected.Tags = append(expected.Tags, model.Tag{Scope: common.String(ipBlockProjectTag), Tag: common.String(req.ProjectPath)})
 	if req.IPBlockScope != "" {
 		expected.Tags = append(expected.Tags, model.Tag{Scope: common.String(ipBlockScopeTag), Tag: common.String(req.IPBlockScope)})
 		expected.Tags = append(expected.Tags, model.Tag{Scope: common.String(ipBlockGatewayTag), Tag: common.String(req.IPBlockGateway)})
 	}
-	return s.prepareRequestedResource(ctx, expected, snatBlock, req)
+	ready, err := s.prepareRequestedResource(ctx, expected, snatBlock, req)
+	if err != nil || !ready {
+		return ready, err
+	}
+	unlockShare := s.lockResource(shareLockKey(req.ProjectPath, expected.Path))
+	err = ensureIPBlockShare(ctx, s.shares, s.sharedResources, s.cluster, req.ProjectPath, expected.Path)
+	unlockShare()
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ResolveIdentities discovers identities without modifying NSX. Persist its
@@ -328,9 +371,19 @@ func (s *FabricService) resolveIdentities(ctx context.Context, req FabricPrepara
 }
 
 func (s *FabricService) lockResource(path string) func() {
+	locks := &s.resourceLocks
+	if s.sharedLocks != nil {
+		locks = s.sharedLocks
+	}
+	return lockFabricResource(locks, path)
+}
+
+func shareLockKey(project, block string) string { return "share\x00" + project + "\x00" + block }
+
+func lockFabricResource(locks *[64]sync.Mutex, path string) func() {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(path))
-	lock := &s.resourceLocks[h.Sum32()%uint32(len(s.resourceLocks))]
+	lock := &locks[h.Sum32()%uint32(len(locks))]
 	lock.Lock()
 	return lock.Unlock
 }

@@ -21,6 +21,7 @@ import (
 
 const ipBlockScopeTag = "migration.network.vmware.com/ipblock-scope"
 const ipBlockGatewayTag = "migration.network.vmware.com/ipblock-gateway"
+const ipBlockProjectTag = "migration.network.vmware.com/ipblock-project"
 
 // FindScopedIPBlock consults the live selected profile and its block paths.
 func (s *FabricService) FindScopedIPBlock(ctx context.Context, project string, identities FrozenIdentities, cidr, blockScope, gateway string) (string, error) {
@@ -34,17 +35,15 @@ func (s *FabricService) FindScopedIPBlock(ctx context.Context, project string, i
 	}
 	var match string
 	for _, path := range actual.Blocks {
-		// Provider-scoped blocks are preserved by the profile but cannot be
-		// queried through the project-scoped IP block client.
-		if strings.HasPrefix(path, "/infra/ip-blocks/") && validResourceID(strings.TrimPrefix(path, "/infra/ip-blocks/")) {
-			continue
-		}
-		prefix := project + "/infra/ip-blocks/"
+		prefix := "/infra/ip-blocks/"
 		id := strings.TrimPrefix(path, prefix)
 		if id == path || !validResourceID(id) {
+			if strings.HasPrefix(path, project+"/infra/ip-blocks/") && validResourceID(strings.TrimPrefix(path, project+"/infra/ip-blocks/")) {
+				continue
+			}
 			return "", &ConflictError{Kind: Profile, Path: profile.Path}
 		}
-		org, projectID, err := scope(Resource{Kind: IPBlock, ID: id, Path: path, Parent: project + "/infra"}, IPBlock)
+		org, projectID, err := scope(Resource{Kind: IPBlock, ID: id, Path: path, Parent: "/infra"}, IPBlock)
 		if err != nil {
 			return "", err
 		}
@@ -52,14 +51,14 @@ func (s *FabricService) FindScopedIPBlock(ctx context.Context, project string, i
 		if err != nil {
 			return "", fmt.Errorf("read profile block %s: %w", path, err)
 		}
-		if tagValue(raw.Tags, common.TagScopeCluster) != s.cluster || tagValue(raw.Tags, ipBlockScopeTag) != blockScope {
+		if tagValue(raw.Tags, common.TagScopeCluster) != s.cluster || tagValue(raw.Tags, ipBlockProjectTag) != project || tagValue(raw.Tags, ipBlockScopeTag) != blockScope {
 			continue
 		}
 		block, exists, err := ipBlockResource(raw)
 		if err != nil {
 			return "", err
 		}
-		if !exists || block.ID != id || block.Path != path || block.Parent != project+"/infra" {
+		if !exists || block.ID != id || block.Path != path || block.Parent != "/infra" {
 			return "", &ConflictError{Kind: IPBlock, Path: path}
 		}
 		if block.CIDR != cidr || tagValue(block.Tags, ipBlockGatewayTag) != gateway {
@@ -224,7 +223,7 @@ func (s IPBlockService) expected(req FabricPreparationRequest, project string) R
 		return Resource{}
 	}
 	exclusions, _ := requestIPBlockExclusions(req) // validate has already checked the request.
-	return Resource{Kind: IPBlock, ID: req.IPBlockID, Parent: project + "/infra", Path: project + "/infra/ip-blocks/" + req.IPBlockID, CIDR: req.IPBlockCIDR, ExcludedIPs: exclusions, SubnetExclusive: req.IPBlockSubnetExclusive}
+	return Resource{Kind: IPBlock, ID: req.IPBlockID, Parent: "/infra", Path: "/infra/ip-blocks/" + req.IPBlockID, CIDR: req.IPBlockCIDR, ExcludedIPs: exclusions, SubnetExclusive: req.IPBlockSubnetExclusive}
 }
 
 func requestIPBlockExclusions(req FabricPreparationRequest) ([]IPRange, error) {

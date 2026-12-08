@@ -10,6 +10,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/vmware/vsphere-automation-sdk-go/runtime/data"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra"
+	infrashares "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/shares"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"k8s.io/utils/ptr"
 
@@ -17,16 +19,44 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
 )
 
+type testSDKShare struct{ infra.SharesClient }
+type testSDKSharedResource struct{ infrashares.ResourcesClient }
+
+type testRootBlocks struct{ infra.IpBlocksClient }
+
+func TestFabricConstructorsRejectMissingDependencies(t *testing.T) {
+	base := FabricServiceClients{Cluster: "cluster", QueryClient: &searchClient{}, TransitGatewaysClient: &gatewayClient{}, IPBlocksClient: &ipBlocksClient{}, ProfilesClient: &profilesClient{}, VPCsClient: &vpcsClient{}, AttachmentsClient: &attachmentsClient{}, RealizedEntitiesClient: realizedClient{}, Shares: &testShares{}, SharedResources: &testSharedBlocks{}, Projects: &fakeProjectZones{}}
+	_, err := NewFabricService(base)
+	require.NoError(t, err)
+	for _, mutate := range []func(*FabricServiceClients){func(d *FabricServiceClients) { d.Projects = nil }, func(d *FabricServiceClients) { d.Shares = nil }, func(d *FabricServiceClients) { d.SharedResources = nil }, func(d *FabricServiceClients) { d.IPBlocksClient = rootIPBlocks{} }} {
+		candidate := base
+		mutate(&candidate)
+		_, err := NewFabricService(candidate)
+		require.Error(t, err)
+	}
+	snat := SNATPreparationDependencies{Cluster: "cluster", IPBlocks: &snatBlocks{}, Profiles: &snatProfiles{}, Allocations: &snatAllocations{}, LBServices: &snatLBs{}, Realizer: &snatReady{}, Shares: &testShares{}, SharedResources: &testSharedBlocks{}}
+	_, err = NewSNATPreparationService(snat)
+	require.NoError(t, err)
+	for _, mutate := range []func(*SNATPreparationDependencies){func(d *SNATPreparationDependencies) { d.Shares = nil }, func(d *SNATPreparationDependencies) { d.SharedResources = nil }, func(d *SNATPreparationDependencies) { d.IPBlocks = rootIPBlocks{} }} {
+		candidate := snat
+		mutate(&candidate)
+		_, err := NewSNATPreparationService(candidate)
+		require.Error(t, err)
+	}
+}
+
 func TestFabricServiceClientsFromNSXClient(t *testing.T) {
 	_, err := FabricServiceClientsFromNSXClient(nil)
 	require.ErrorContains(t, err, "shared NSX client is required")
 
 	_, err = FabricServiceClientsFromNSXClient(&nsx.Client{})
 	require.ErrorContains(t, err, "NSX cluster identity is required")
+	_, err = FabricServiceClientsFromNSXClient(&nsx.Client{NsxConfig: &config.NSXOperatorConfig{CoeConfig: &config.CoeConfig{Cluster: "cluster"}}})
+	require.ErrorContains(t, err, "root IP block client is required")
 
 	client := &nsx.Client{
 		NsxConfig:   &config.NSXOperatorConfig{CoeConfig: &config.CoeConfig{Cluster: "cluster"}},
-		QueryClient: &searchClient{}, TransitGatewayClient: &gatewayClient{}, IPBlockClient: &ipBlocksClient{},
+		QueryClient: &searchClient{}, TransitGatewayClient: &gatewayClient{}, InfraIPBlockClient: &testRootBlocks{},
 		VPCConnectivityProfilesClient: &profilesClient{}, VPCClient: &vpcsClient{},
 		VpcAttachmentClient: &attachmentsClient{}, RealizedEntitiesClient: realizedClient{},
 	}
@@ -35,7 +65,7 @@ func TestFabricServiceClientsFromNSXClient(t *testing.T) {
 	require.Equal(t, "cluster", clients.Cluster)
 	require.Same(t, client.QueryClient, clients.QueryClient)
 	require.Same(t, client.TransitGatewayClient, clients.TransitGatewaysClient)
-	require.Same(t, client.IPBlockClient, clients.IPBlocksClient)
+	require.Same(t, client.InfraIPBlockClient, clients.IPBlocksClient.(rootIPBlocks).root)
 	require.Same(t, client.VPCConnectivityProfilesClient, clients.ProfilesClient)
 	require.Same(t, client.VPCClient, clients.VPCsClient)
 	require.Same(t, client.VpcAttachmentClient, clients.AttachmentsClient)
@@ -48,17 +78,19 @@ func TestSNATPreparationServiceFromNSXClient(t *testing.T) {
 
 	_, err = SNATPreparationServiceFromNSXClient(&nsx.Client{})
 	require.ErrorContains(t, err, "NSX cluster identity is required")
+	_, err = SNATPreparationServiceFromNSXClient(&nsx.Client{NsxConfig: &config.NSXOperatorConfig{CoeConfig: &config.CoeConfig{Cluster: "cluster"}}})
+	require.ErrorContains(t, err, "root IP block client is required")
 
 	client := &nsx.Client{
-		NsxConfig:     &config.NSXOperatorConfig{CoeConfig: &config.CoeConfig{Cluster: "cluster"}},
-		IPBlockClient: &ipBlocksClient{}, VPCConnectivityProfilesClient: &profilesClient{},
+		NsxConfig:          &config.NSXOperatorConfig{CoeConfig: &config.CoeConfig{Cluster: "cluster"}},
+		InfraIPBlockClient: &testRootBlocks{}, ShareClient: &testSDKShare{}, SharedResourceClient: &testSDKSharedResource{}, VPCConnectivityProfilesClient: &profilesClient{},
 		IPAddressAllocationClient: &snatAllocations{}, VPCLBSClient: &snatLBs{},
 		RealizedEntitiesClient: realizedClient{},
 	}
 	service, err := SNATPreparationServiceFromNSXClient(client)
 	require.NoError(t, err)
 	require.Equal(t, "cluster", service.cluster)
-	require.Same(t, client.IPBlockClient, service.ipBlocks)
+	require.Same(t, client.InfraIPBlockClient, service.ipBlocks.(rootIPBlocks).root)
 	require.Same(t, client.VPCConnectivityProfilesClient, service.profiles)
 	require.Same(t, client.IPAddressAllocationClient, service.allocations)
 	require.Same(t, client.VPCLBSClient, service.lbServices)

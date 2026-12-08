@@ -25,6 +25,7 @@ import (
 	infra_ip_blocks "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/ip_blocks"
 	infra_segments "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/segments"
 	segment_ports "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/segments/ports"
+	infra_shares "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/shares"
 
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/domains"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/domains/security_policies"
@@ -150,6 +151,7 @@ type Client struct {
 	TransitGatewayAttachmentClient     transit_gateways.AttachmentsClient
 	TransitGatewayStateClient          transit_gateways.StateClient
 	ShareClient                        infra.SharesClient
+	SharedResourceClient               infra_shares.ResourcesClient
 	LbAppProfileClient                 infra.LbAppProfilesClient
 	LbPersistenceProfilesClient        infra.LbPersistenceProfilesClient
 	LbMonitorProfilesClient            infra.LbMonitorProfilesClient
@@ -384,6 +386,8 @@ func NewClient(cf *config.NSXOperatorConfig) (*Client, error) {
 		ProjectIpv6NdraProfileClient:       projectIpv6NdraProfileClient,
 		IPBlockClient:                      ipBlockClient,
 		InfraIPBlockClient:                 infraIPBlockClient,
+		ShareClient:                        infra.NewSharesClient(connector),
+		SharedResourceClient:               infra_shares.NewResourcesClient(connector),
 		StaticRouteClient:                  staticRouteClient,
 		NATRuleClient:                      natRulesClient,
 		VpcGroupClient:                     vpcGroupClient,

@@ -361,7 +361,7 @@ func (coordinator PreparationCoordinator) PrepareInspected(ctx context.Context, 
 				if loadErr != nil {
 					return result, fmt.Errorf("load fabric resource provenance: %w", loadErr)
 				}
-				result.Networks = append(result.Networks, NetworkPreparation{VDNName: block.consumers[0], Request: request, Result: Result{State: PreparationPending, Resources: append([]ResourceCheckpoint(nil), cp.Resources...), Pending: &ResourceRef{Kind: IPBlock, Path: options.ProjectPath + "/infra/ip-blocks/" + block.id}}})
+				result.Networks = append(result.Networks, NetworkPreparation{VDNName: block.consumers[0], Request: request, Result: Result{State: PreparationPending, Resources: append([]ResourceCheckpoint(nil), cp.Resources...), Pending: &ResourceRef{Kind: IPBlock, Path: "/infra/ip-blocks/" + block.id}}})
 				return result, nil
 			}
 		}

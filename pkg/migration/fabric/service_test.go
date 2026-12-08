@@ -58,7 +58,7 @@ func (c *gatewayClient) Patch(_, _, _ string, obj model.TransitGateway) error {
 }
 func TestPrepareUsesGatewayClient(t *testing.T) {
 	gateway := &gatewayClient{}
-	service := FabricService{TransitGateways: TransitGatewayService{Client: gateway, Store: NewResourceStore[model.TransitGateway]()}, IPBlocks: IPBlockService{Store: NewResourceStore[model.IpAddressBlock]()}, Profiles: ConnectivityProfileService{Store: NewResourceStore[model.VpcConnectivityProfile]()}, VPCs: VPCService{Store: NewResourceStore[model.Vpc]()}, Attachments: AttachmentService{Store: NewResourceStore[model.VpcAttachment]()}, cluster: "cluster", initialized: true}
+	service := FabricService{TransitGateways: TransitGatewayService{Client: gateway, Store: NewResourceStore[model.TransitGateway]()}, IPBlocks: IPBlockService{Store: NewResourceStore[model.IpAddressBlock]()}, Profiles: ConnectivityProfileService{Store: NewResourceStore[model.VpcConnectivityProfile]()}, VPCs: VPCService{Store: NewResourceStore[model.Vpc]()}, Attachments: AttachmentService{Store: NewResourceStore[model.VpcAttachment]()}, cluster: "cluster", initialized: true, projects: &fakeProjectZones{}}
 	req := FabricPreparationRequest{ProjectPath: "/orgs/o/projects/p", Identity: "span", Zones: []string{"zone"}, VDS: []string{"vds"}, TGWID: "gateway"}
 	result, err := service.Prepare(context.Background(), req)
 	require.NoError(t, err)
@@ -101,7 +101,7 @@ func (s *searchClient) List(query string, cursor *string, _ *string, _ *int64, _
 func TestInitializeSearchAndTags(t *testing.T) {
 	query := &searchClient{}
 	gateway := &gatewayClient{}
-	service, err := NewFabricService(FabricServiceClients{QueryClient: query, Cluster: "cluster:one", TransitGatewaysClient: gateway, IPBlocksClient: &ipBlocksClient{}, ProfilesClient: &profilesClient{}, VPCsClient: &vpcsClient{}, AttachmentsClient: &attachmentsClient{}, RealizedEntitiesClient: realizedClient{}})
+	service, err := NewFabricService(FabricServiceClients{Shares: &testShares{}, SharedResources: &testSharedBlocks{}, Projects: &fakeProjectZones{}, QueryClient: query, Cluster: "cluster:one", TransitGatewaysClient: gateway, IPBlocksClient: &ipBlocksClient{}, ProfilesClient: &profilesClient{}, VPCsClient: &vpcsClient{}, AttachmentsClient: &attachmentsClient{}, RealizedEntitiesClient: realizedClient{}})
 	require.NoError(t, err)
 	err = service.InitializeStore(context.Background())
 	require.NoError(t, err)
@@ -117,7 +117,7 @@ func TestInitializeSearchAndTags(t *testing.T) {
 
 func TestUncertainCreateRetriesSameIdentity(t *testing.T) {
 	gateway := &gatewayClient{failWrite: true}
-	service := FabricService{TransitGateways: TransitGatewayService{Client: gateway, Store: NewResourceStore[model.TransitGateway]()}, IPBlocks: IPBlockService{Store: NewResourceStore[model.IpAddressBlock]()}, Profiles: ConnectivityProfileService{Store: NewResourceStore[model.VpcConnectivityProfile]()}, VPCs: VPCService{Store: NewResourceStore[model.Vpc]()}, Attachments: AttachmentService{Store: NewResourceStore[model.VpcAttachment]()}, cluster: "cluster", initialized: true}
+	service := FabricService{TransitGateways: TransitGatewayService{Client: gateway, Store: NewResourceStore[model.TransitGateway]()}, IPBlocks: IPBlockService{Store: NewResourceStore[model.IpAddressBlock]()}, Profiles: ConnectivityProfileService{Store: NewResourceStore[model.VpcConnectivityProfile]()}, VPCs: VPCService{Store: NewResourceStore[model.Vpc]()}, Attachments: AttachmentService{Store: NewResourceStore[model.VpcAttachment]()}, cluster: "cluster", initialized: true, projects: &fakeProjectZones{}}
 	req := FabricPreparationRequest{ProjectPath: "/orgs/o/projects/p", Identity: "span", Zones: []string{"zone"}}
 	_, err := service.Prepare(context.Background(), req)
 	require.ErrorContains(t, err, "timeout")

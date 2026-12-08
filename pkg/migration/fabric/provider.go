@@ -15,11 +15,12 @@ import (
 // migration NSX client. Store initialization is performed separately for
 // selected kinds.
 type FabricServiceProvider struct {
-	NSX       *nsxmigration.Service
-	mu        sync.Mutex
-	service   *FabricService
-	snat      *SNATPreparationService
-	profileMu sync.Mutex // Serializes profile read-modify-write steps across both services.
+	NSX           *nsxmigration.Service
+	mu            sync.Mutex
+	service       *FabricService
+	snat          *SNATPreparationService
+	profileMu     sync.Mutex // Serializes profile read-modify-write steps across both services.
+	resourceLocks [64]sync.Mutex
 }
 
 // GetSNATPreparation builds the dedicated SNAT service from the same shared
@@ -46,6 +47,7 @@ func (p *FabricServiceProvider) GetSNATPreparation(ctx context.Context) (*SNATPr
 		return nil, err
 	}
 	service.profileMu = &p.profileMu
+	service.sharedLocks = &p.resourceLocks
 	p.snat = service
 	return service, nil
 }
@@ -76,6 +78,7 @@ func (p *FabricServiceProvider) GetFabricService(ctx context.Context) (*FabricSe
 		return nil, err
 	}
 	service.profileMu = &p.profileMu
+	service.sharedLocks = &p.resourceLocks
 	p.service = service
 	return service, nil
 }

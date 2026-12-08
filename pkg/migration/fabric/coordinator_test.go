@@ -283,8 +283,8 @@ func TestCoordinatorUsesCompleteProfileBlocksForIdentityAndIncrementalPrepare(t 
 	require.Greater(t, checkpoints.saves, 1)
 	require.Len(t, service.Profiles.Client.(*chainProfile).obj.ExternalIpBlocks, 2)
 	require.ElementsMatch(t, []string{
-		"/orgs/o/projects/p/infra/ip-blocks/" + result.Networks[0].Request.IPBlockID,
-		"/orgs/o/projects/p/infra/ip-blocks/" + result.Networks[1].Request.IPBlockID,
+		"/infra/ip-blocks/" + result.Networks[0].Request.IPBlockID,
+		"/infra/ip-blocks/" + result.Networks[1].Request.IPBlockID,
 	}, service.Profiles.Client.(*chainProfile).obj.ExternalIpBlocks)
 	require.NotEqual(t, "empty-profile", result.Networks[0].Request.Frozen.ProfileID)
 	require.Equal(t, result.Networks[0].Request.Frozen, result.Networks[1].Request.Frozen)
@@ -364,7 +364,7 @@ func TestCoordinatorExpandsSharedBlockAcrossTransitions(t *testing.T) {
 	result := prepare(second)
 	require.Equal(t, id, result.Networks[0].Request.IPBlockID)
 	require.Len(t, blocks.objs, 1)
-	block, _, err := service.IPBlocks.Get(ctx, Resource{Kind: IPBlock, ID: id, Parent: options.ProjectPath + "/infra", Path: options.ProjectPath + "/infra/ip-blocks/" + id})
+	block, _, err := service.IPBlocks.Get(ctx, Resource{Kind: IPBlock, ID: id, Parent: "/infra", Path: "/infra/ip-blocks/" + id})
 	require.NoError(t, err)
 	require.Equal(t, []IPRange{{"192.0.2.0", "192.0.2.9"}, {"192.0.2.21", "192.0.2.29"}, {"192.0.2.35", "192.0.2.36"}, {"192.0.2.41", "192.0.2.255"}}, block.ExcludedIPs)
 	writes := blocks.writes

@@ -17,9 +17,9 @@ import (
 func TestFindScopedIPBlockSkipsUnrelatedInvalidBlocks(t *testing.T) {
 	project := "/orgs/o/projects/p"
 	profilePath := project + "/vpc-connectivity-profiles/profile"
-	path := project + "/infra/ip-blocks/other"
+	path := "/infra/ip-blocks/other"
 	cluster := model.Tag{Scope: ptr.To(common.TagScopeCluster), Tag: ptr.To("cluster")}
-	blocks := &chainBlock{objs: map[string]model.IpAddressBlock{"other": {Id: ptr.To("other"), Path: &path, ParentPath: ptr.To(project + "/infra"), Visibility: ptr.To("PRIVATE"), MarkedForDelete: ptr.To(true)}}}
+	blocks := &chainBlock{objs: map[string]model.IpAddressBlock{"other": {Id: ptr.To("other"), Path: &path, ParentPath: ptr.To("/infra"), Visibility: ptr.To("PRIVATE"), MarkedForDelete: ptr.To(true)}}}
 	profiles := &chainProfile{obj: &model.VpcConnectivityProfile{Id: ptr.To("profile"), Path: &profilePath, ParentPath: &project, TransitGatewayPath: ptr.To(project + "/transit-gateways/tgw"), ExternalIpBlocks: []string{path}, Tags: []model.Tag{cluster}}}
 	s := chainService(&chainTGW{}, blocks, profiles, &chainVPC{}, &chainAttachment{})
 	ids := FrozenIdentities{TGWID: "tgw", ProfileID: "profile", VPCID: "vpc"}
@@ -27,7 +27,7 @@ func TestFindScopedIPBlockSkipsUnrelatedInvalidBlocks(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, id)
 	block := blocks.objs["other"]
-	block.Tags = []model.Tag{cluster, {Scope: ptr.To(ipBlockScopeTag), Tag: ptr.To("scope")}}
+	block.Tags = []model.Tag{cluster, {Scope: ptr.To(ipBlockProjectTag), Tag: &project}, {Scope: ptr.To(ipBlockScopeTag), Tag: ptr.To("scope")}}
 	blocks.objs["other"] = block
 	_, err = s.FindScopedIPBlock(context.Background(), project, ids, "192.0.2.0/24", "scope", "192.0.2.1")
 	var conflict *ConflictError
@@ -39,7 +39,7 @@ func TestScopedIPBlockPreservesProviderBlocks(t *testing.T) {
 	profilePath := project + "/vpc-connectivity-profiles/profile"
 	cluster := model.Tag{Scope: ptr.To(common.TagScopeCluster), Tag: ptr.To("cluster")}
 	profiles := &chainProfile{obj: &model.VpcConnectivityProfile{Id: ptr.To("profile"), Path: &profilePath, ParentPath: &project, TransitGatewayPath: ptr.To(project + "/transit-gateways/tgw"), ExternalIpBlocks: []string{"/infra/ip-blocks/provider"}, Tags: []model.Tag{cluster}}}
-	s := chainService(&chainTGW{}, &chainBlock{objs: map[string]model.IpAddressBlock{}}, profiles, &chainVPC{}, &chainAttachment{})
+	s := chainService(&chainTGW{}, &chainBlock{objs: map[string]model.IpAddressBlock{"provider": {Id: ptr.To("provider"), Path: ptr.To("/infra/ip-blocks/provider")}}}, profiles, &chainVPC{}, &chainAttachment{})
 	id, err := s.FindScopedIPBlock(context.Background(), project, FrozenIdentities{TGWID: "tgw", ProfileID: "profile", VPCID: "vpc"}, "192.0.2.0/24", "scope", "192.0.2.1")
 	require.NoError(t, err)
 	require.Empty(t, id)
@@ -191,7 +191,7 @@ func TestSubtractRanges(t *testing.T) {
 }
 
 func TestExistingIPBlockReuseIgnoresAdjacentExclusionSegmentation(t *testing.T) {
-	requested := Resource{Kind: IPBlock, ID: "block", Path: "/orgs/o/projects/p/infra/ip-blocks/block", Parent: "/orgs/o/projects/p/infra", CIDR: "192.0.2.0/24", ExcludedIPs: []IPRange{{"192.0.2.10", "192.0.2.20"}}}
+	requested := Resource{Kind: IPBlock, ID: "block", Path: "/infra/ip-blocks/block", Parent: "/infra", CIDR: "192.0.2.0/24", ExcludedIPs: []IPRange{{"192.0.2.10", "192.0.2.20"}}}
 	existing := requested
 	existing.ExcludedIPs = []IPRange{{"192.0.2.10", "192.0.2.14"}, {"192.0.2.15", "192.0.2.20"}}
 	normalized, err := normalizeExclusions(existing.CIDR, existing.ExcludedIPs)
@@ -230,15 +230,20 @@ func TestResourceScopeRejectsMalformedPaths(t *testing.T) {
 		path string
 	}{
 		{TGW, "/orgs/o/projects/p/transit-gateways/id"},
-		{IPBlock, "/orgs/o/projects/p/infra/ip-blocks/id"},
+		{IPBlock, "/infra/ip-blocks/id"},
 		{Profile, "/orgs/o/projects/p/vpc-connectivity-profiles/id"},
 		{VPC, "/orgs/o/projects/p/vpcs/id"},
 	} {
 		t.Run(string(tc.kind), func(t *testing.T) {
 			o, p, err := scope(Resource{Kind: tc.kind, ID: "id", Path: tc.path}, tc.kind)
 			require.NoError(t, err)
-			require.Equal(t, "o", o)
-			require.Equal(t, "p", p)
+			if tc.kind == IPBlock {
+				require.Empty(t, o)
+				require.Empty(t, p)
+			} else {
+				require.Equal(t, "o", o)
+				require.Equal(t, "p", p)
+			}
 			for _, path := range []string{tc.path + "/extra", tc.path + "/", "/wrong/o/projects/p/vpcs/id", "/orgs/../projects/p/vpcs/id", "/orgs/o/projects/p/vpcs/other"} {
 				_, _, err = scope(Resource{Kind: tc.kind, ID: "id", Path: path}, tc.kind)
 				require.Error(t, err, path)

@@ -30,22 +30,28 @@ const (
 // target LB SNAT flow. It can be constructed independently of the generic
 // fabric resource services.
 type SNATPreparationDependencies struct {
-	Cluster     string
-	IPBlocks    infra.IpBlocksClient
-	Profiles    projects.VpcConnectivityProfilesClient
-	Allocations vpcs.IpAddressAllocationsClient
-	LBServices  vpcs.VpcLbsClient
-	Realizer    Realizer
+	Cluster         string
+	IPBlocks        infra.IpBlocksClient
+	Profiles        projects.VpcConnectivityProfilesClient
+	Allocations     vpcs.IpAddressAllocationsClient
+	LBServices      vpcs.VpcLbsClient
+	Realizer        Realizer
+	Shares          ipBlockShareAPI
+	SharedResources sharedIPBlockAPI
 }
 
 type SNATPreparationService struct {
-	cluster     string
-	ipBlocks    infra.IpBlocksClient
-	profiles    projects.VpcConnectivityProfilesClient
-	allocations vpcs.IpAddressAllocationsClient
-	lbServices  vpcs.VpcLbsClient
-	realizer    Realizer
-	profileMu   *sync.Mutex
+	cluster         string
+	ipBlocks        infra.IpBlocksClient
+	profiles        projects.VpcConnectivityProfilesClient
+	allocations     vpcs.IpAddressAllocationsClient
+	lbServices      vpcs.VpcLbsClient
+	realizer        Realizer
+	profileMu       *sync.Mutex
+	resourceLocks   [64]sync.Mutex
+	sharedLocks     *[64]sync.Mutex
+	shares          ipBlockShareAPI
+	sharedResources sharedIPBlockAPI
 }
 
 type SNATPreparationRequest struct {
@@ -70,11 +76,14 @@ type SNATPreparationResult struct {
 }
 
 func NewSNATPreparationService(deps SNATPreparationDependencies) (*SNATPreparationService, error) {
-	if deps.Cluster == "" || isNil(deps.IPBlocks) || isNil(deps.Profiles) || isNil(deps.Allocations) || isNil(deps.LBServices) || isNil(deps.Realizer) {
+	if deps.Cluster == "" || isNil(deps.IPBlocks) || isNil(deps.Profiles) || isNil(deps.Allocations) || isNil(deps.LBServices) || isNil(deps.Realizer) || isNil(deps.Shares) || isNil(deps.SharedResources) {
 		return nil, fmt.Errorf("cluster identity and SNAT NSX clients are required")
 	}
+	if root, ok := deps.IPBlocks.(rootIPBlocks); ok && isNil(root.root) {
+		return nil, fmt.Errorf("root IP block client is required")
+	}
 	return &SNATPreparationService{cluster: deps.Cluster, ipBlocks: deps.IPBlocks, profiles: deps.Profiles,
-		allocations: deps.Allocations, lbServices: deps.LBServices, realizer: deps.Realizer}, nil
+		allocations: deps.Allocations, lbServices: deps.LBServices, realizer: deps.Realizer, shares: deps.Shares, sharedResources: deps.SharedResources}, nil
 }
 
 // Prepare configures the accepted Evaluate address in the target LB VPC. Each
@@ -161,7 +170,7 @@ func buildSNATPlan(req SNATPreparationRequest, cluster string, result SNATPrepar
 	identityHash := sha256.Sum256([]byte(req.Identity + "\x00" + req.VPCPath))
 	identitySuffix := hex.EncodeToString(identityHash[:8])
 	blockID := "migration-lb-snat-" + identitySuffix
-	blockPath := fmt.Sprintf("/orgs/%s/projects/%s/infra/ip-blocks/%s", vpc.OrgID, vpc.ProjectID, blockID)
+	blockPath := "/infra/ip-blocks/" + blockID
 	allocationID := common.LBServiceIPAllocationID
 	allocationPath := fmt.Sprintf("%s/ip-address-allocations/%s", req.VPCPath, allocationID)
 	lbPath := fmt.Sprintf("%s/vpc-lbs/%s", req.VPCPath, lbServiceID)
@@ -214,6 +223,17 @@ func (s *SNATPreparationService) prepareIPBlock(ctx context.Context, plan snatPl
 }
 
 func (s *SNATPreparationService) prepareProfile(ctx context.Context, plan snatPlan) (bool, error) {
+	project := "/orgs/" + plan.vpc.OrgID + "/projects/" + plan.vpc.ProjectID
+	locks := &s.resourceLocks
+	if s.sharedLocks != nil {
+		locks = s.sharedLocks
+	}
+	unlockShare := lockFabricResource(locks, shareLockKey(project, plan.blockPath))
+	err := ensureIPBlockShare(ctx, s.shares, s.sharedResources, s.cluster, project, plan.blockPath)
+	unlockShare()
+	if err != nil {
+		return false, err
+	}
 	if s.profileMu != nil {
 		s.profileMu.Lock()
 		defer s.profileMu.Unlock()

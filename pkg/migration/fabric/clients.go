@@ -19,15 +19,21 @@ func FabricServiceClientsFromNSXClient(client *nsx.Client) (FabricServiceClients
 	if client.NsxConfig == nil || client.NsxConfig.CoeConfig == nil || client.NsxConfig.Cluster == "" {
 		return FabricServiceClients{}, fmt.Errorf("NSX cluster identity is required")
 	}
+	if isNil(client.InfraIPBlockClient) {
+		return FabricServiceClients{}, fmt.Errorf("root IP block client is required")
+	}
 	return FabricServiceClients{
 		Cluster:                client.NsxConfig.Cluster,
 		QueryClient:            client.QueryClient,
 		TransitGatewaysClient:  client.TransitGatewayClient,
-		IPBlocksClient:         client.IPBlockClient,
+		IPBlocksClient:         rootIPBlocks{root: client.InfraIPBlockClient},
 		ProfilesClient:         client.VPCConnectivityProfilesClient,
 		VPCsClient:             client.VPCClient,
 		AttachmentsClient:      client.VpcAttachmentClient,
 		RealizedEntitiesClient: client.RealizedEntitiesClient,
+		Shares:                 client.ShareClient,
+		SharedResources:        client.SharedResourceClient,
+		Projects:               client.ProjectClient,
 	}, nil
 }
 
@@ -41,9 +47,13 @@ func SNATPreparationServiceFromNSXClient(client *nsx.Client) (*SNATPreparationSe
 	if client.NsxConfig == nil || client.NsxConfig.CoeConfig == nil || client.NsxConfig.Cluster == "" {
 		return nil, fmt.Errorf("NSX cluster identity is required")
 	}
+	if isNil(client.InfraIPBlockClient) {
+		return nil, fmt.Errorf("root IP block client is required")
+	}
 	return NewSNATPreparationService(SNATPreparationDependencies{
-		Cluster: client.NsxConfig.Cluster, IPBlocks: client.IPBlockClient, Profiles: client.VPCConnectivityProfilesClient,
+		Cluster: client.NsxConfig.Cluster, IPBlocks: rootIPBlocks{root: client.InfraIPBlockClient}, Profiles: client.VPCConnectivityProfilesClient,
 		Allocations: client.IPAddressAllocationClient, LBServices: client.VPCLBSClient,
 		Realizer: NSXRealizer{Client: client.RealizedEntitiesClient},
+		Shares:   client.ShareClient, SharedResources: client.SharedResourceClient,
 	})
 }
