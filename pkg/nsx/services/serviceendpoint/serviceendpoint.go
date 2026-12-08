@@ -4,9 +4,11 @@
 package serviceendpoint
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 
+	stderrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -67,12 +69,49 @@ func (service *ServiceEndpointService) CreateOrUpdateServiceEndpoint(obj *v1alph
 		return err
 	}
 	if existingServiceEndpoint != nil {
-		log.Info("ServiceEndpoint already exists, update is not supported, skip", "UID", obj.UID)
-		return nil
+		exists, err := service.existsInNSX(existingServiceEndpoint)
+		if err != nil {
+			return err
+		}
+		if exists {
+			log.Info("ServiceEndpoint already exists, update is not supported, skip", "UID", obj.UID)
+			return nil
+		}
+		log.Info("ServiceEndpoint is missing in NSX, recreating", "UID", obj.UID, "ID", existingServiceEndpoint.Id)
+		stale := *existingServiceEndpoint
+		stale.MarkedForDelete = &MarkedForDelete
+		if err := service.ServiceEndpointStore.Apply(&stale); err != nil {
+			return err
+		}
 	}
 
 	nsxServiceEndpoint := service.BuildServiceEndpoint(obj)
 	return service.Apply(obj.Namespace, nsxServiceEndpoint)
+}
+
+// existsInNSX reports whether the NSX object of a store entry still exists.
+func (service *ServiceEndpointService) existsInNSX(sep *model.VpcServiceEndpoint) (bool, error) {
+	if sep.Path == nil || sep.Id == nil {
+		return false, fmt.Errorf("VpcServiceEndpoint in store has no path or id")
+	}
+	info, err := common.ParseVPCResourcePath(*sep.Path)
+	if err != nil {
+		return false, err
+	}
+	_, err = service.NSXClient.VpcServiceEndpointClient.Get(info.OrgID, info.ProjectID, info.VPCID, *sep.Id)
+	err = nsxutil.TransNSXApiError(err)
+	if err == nil {
+		return true, nil
+	}
+	var nsxErr *nsxutil.NSXApiError
+	var notFound stderrors.NotFound
+	var notFoundPtr *stderrors.NotFound
+	if errors.Is(err, nsxutil.HttpNotFoundError) ||
+		(errors.As(err, &nsxErr) && nsxErr.Type() == stderrors.ErrorType_NOT_FOUND) ||
+		errors.As(err, &notFound) || errors.As(err, &notFoundPtr) {
+		return false, nil
+	}
+	return false, err
 }
 
 // Apply patches NSX and waits for realization.

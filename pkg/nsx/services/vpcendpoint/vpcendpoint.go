@@ -5,9 +5,11 @@ package vpcendpoint
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
+	stderrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
@@ -104,8 +106,20 @@ func (service *VPCEndpointService) CreateOrUpdateVPCEndpoint(ctx context.Context
 		return err
 	}
 	if existingVPCEndpoint != nil {
-		log.Info("VPCEndpoint already exists, update is not supported, skip", "UID", obj.UID)
-		return nil
+		exists, err := service.existsInNSX(existingVPCEndpoint)
+		if err != nil {
+			return err
+		}
+		if exists {
+			log.Info("VPCEndpoint already exists, update is not supported, skip", "UID", obj.UID)
+			return nil
+		}
+		log.Info("VPCEndpoint is missing in NSX, recreating", "UID", obj.UID, "ID", existingVPCEndpoint.Id)
+		stale := *existingVPCEndpoint
+		stale.MarkedForDelete = &MarkedForDelete
+		if err := service.VPCEndpointStore.Apply(&stale); err != nil {
+			return err
+		}
 	}
 
 	ipAllocationPath, err := service.resolveIPAllocationPath(ctx, obj.Namespace, obj.Spec.IPAllocationName)
@@ -123,6 +137,31 @@ func (service *VPCEndpointService) CreateOrUpdateVPCEndpoint(ctx context.Context
 	}
 
 	return service.Apply(obj.Namespace, nsxVPCEndpoint)
+}
+
+// existsInNSX reports whether the NSX object of a store entry still exists.
+func (service *VPCEndpointService) existsInNSX(ep *model.VpcEndpoint) (bool, error) {
+	if ep.Path == nil || ep.Id == nil {
+		return false, fmt.Errorf("VpcEndpoint in store has no path or id")
+	}
+	info, err := common.ParseVPCResourcePath(*ep.Path)
+	if err != nil {
+		return false, err
+	}
+	_, err = service.NSXClient.VpcEndpointClient.Get(info.OrgID, info.ProjectID, info.VPCID, *ep.Id)
+	err = nsxutil.TransNSXApiError(err)
+	if err == nil {
+		return true, nil
+	}
+	var nsxErr *nsxutil.NSXApiError
+	var notFound stderrors.NotFound
+	var notFoundPtr *stderrors.NotFound
+	if errors.Is(err, nsxutil.HttpNotFoundError) ||
+		(errors.As(err, &nsxErr) && nsxErr.Type() == stderrors.ErrorType_NOT_FOUND) ||
+		errors.As(err, &notFound) || errors.As(err, &notFoundPtr) {
+		return false, nil
+	}
+	return false, err
 }
 
 // Apply patches NSX and waits for realization.
