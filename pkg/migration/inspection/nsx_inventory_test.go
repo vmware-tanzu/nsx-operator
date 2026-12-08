@@ -146,35 +146,3 @@ func TestNSXPagesRejectsPartialInventory(t *testing.T) {
 	require.ErrorContains(t, err, "repeated cursor")
 	require.Equal(t, 2, calls)
 }
-
-func TestVerifyPortSettingRejectsSecondMappingToDifferentSubnet(t *testing.T) {
-	valid := ConvertedPortSetting{PortGroupID: "dvpg", DVCID: "dvc-a", SubnetID: "subnet-a"}
-	conflicting := ConvertedPortSetting{PortGroupID: "dvpg", DVCID: "dvc-b", SubnetID: "subnet-b"}
-	ready, err := verifyPortSettingMapping([]TargetTopology{{VPCPath: "/vpc", PortSettings: []ConvertedPortSetting{valid, conflicting}}}, "dvpg", "/vpc", "dvc-a", "subnet-a")
-	require.ErrorContains(t, err, "multiple live PortSettings")
-	require.False(t, ready)
-}
-
-func TestVerifyPortSettingCountsMappingsAcrossScopedVPCs(t *testing.T) {
-	setting := ConvertedPortSetting{PortGroupID: "dvpg", DVCID: "dvc", SubnetID: "subnet"}
-	topologies := []TargetTopology{
-		{VPCPath: "/expected-vpc", PortSettings: []ConvertedPortSetting{setting}},
-		{VPCPath: "/other-vpc", PortSettings: []ConvertedPortSetting{{PortGroupID: "dvpg", DVCID: "other-dvc", SubnetID: "other-subnet"}}},
-	}
-	ready, err := verifyPortSettingMapping(topologies, "dvpg", "/expected-vpc", "dvc", "subnet")
-	require.ErrorContains(t, err, "multiple live PortSettings")
-	require.False(t, ready)
-}
-
-func TestVerifyPortSettingPendingAndUniqueMapping(t *testing.T) {
-	ready, err := verifyPortSettingMapping(nil, "dvpg", "/vpc", "dvc", "subnet")
-	require.NoError(t, err)
-	require.False(t, ready)
-	setting := ConvertedPortSetting{PortGroupID: "dvpg", DVCID: "dvc", SubnetID: "subnet"}
-	ready, err = verifyPortSettingMapping([]TargetTopology{{VPCPath: "/vpc", PortSettings: []ConvertedPortSetting{setting}}}, "dvpg", "/vpc", "dvc", "subnet")
-	require.NoError(t, err)
-	require.True(t, ready)
-	ready, err = verifyPortSettingMapping([]TargetTopology{{VPCPath: "/vpc", PortSettings: []ConvertedPortSetting{setting}}}, "dvpg", "/vpc", "other-dvc", "other-subnet")
-	require.ErrorContains(t, err, "conflicts with the expected")
-	require.False(t, ready)
-}

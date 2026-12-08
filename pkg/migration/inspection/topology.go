@@ -28,7 +28,6 @@ type TargetTopology struct {
 	TGWID, TGWName     string
 	ZoneIDs, VDSUUIDs  []string
 	VPCID, VPCName     string
-	VPCPath            string
 	VPCReady, Attached bool
 	PortSettings       []ConvertedPortSetting
 }

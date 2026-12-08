@@ -244,6 +244,32 @@ func TestTrackWorkflowValidatesPathsAndProgress(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestTrackWorkflowAcceptsMultipleConversionResources(t *testing.T) {
+	vpc := "/orgs/o/projects/p/vpcs/v"
+	objects := []model.DvpgToSubnetNsxObjectMigrationStatus{
+		{ResourceType: ptr.To("VpcSubnet"), PolicyPath: ptr.To(vpc + "/subnets/a"), State: ptr.To("COMPLETED")},
+		{ResourceType: ptr.To("VpcSubnet"), PolicyPath: ptr.To(vpc + "/subnets/b"), State: ptr.To("COMPLETED")},
+		{ResourceType: ptr.To("DistributedVlanConnection"), PolicyPath: ptr.To("/infra/distributed-vlan-connections/a"), State: ptr.To("COMPLETED")},
+		{ResourceType: ptr.To("DistributedVlanConnection"), PolicyPath: ptr.To("/infra/distributed-vlan-connections/b"), State: ptr.To("COMPLETED")},
+	}
+	w := model.DvpgToSubnetWorkflow{VpcPath: &vpc, DesiredState: ptr.To(nsxworkflow.DesiredStateConversion), WorkflowState: &model.DvpgToSubnetWorkflowState{Status: ptr.To("SUCCESS"), MigrationStatus: &model.DvpgToSubnetMigrationStatus{NsxObject: objects}}}
+	realizer := &workflowRealizer{states: map[string]bool{}}
+	for _, object := range objects {
+		realizer.states[*object.PolicyPath] = true
+	}
+	tracked, err := TrackWorkflow(context.Background(), workflowReaderStub{w}, realizer, "workflow", vpc)
+	require.NoError(t, err)
+	require.True(t, tracked.Ready)
+	require.Len(t, tracked.DVCPaths, 2)
+	require.Len(t, tracked.SubnetPaths, 2)
+	require.Len(t, realizer.calls, 4)
+
+	realizer.states[vpc+"/subnets/b"] = false
+	tracked, err = TrackWorkflow(context.Background(), workflowReaderStub{w}, realizer, "workflow", vpc)
+	require.NoError(t, err)
+	require.False(t, tracked.Ready)
+}
+
 func TestTrackWorkflowSuccessWithoutOutputResourcesFails(t *testing.T) {
 	vpc := "/orgs/o/projects/p/vpcs/v"
 	w := model.DvpgToSubnetWorkflow{

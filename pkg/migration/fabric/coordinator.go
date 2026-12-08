@@ -49,9 +49,6 @@ type CoordinatorCheckpointStore interface {
 
 // PreparationCoordinator builds fabric requests from validated inspection
 // output. It does not perform namespace inspection or DVPG conversion itself.
-// TODO(WBS 1.4.3 integration): submit one checkpointed conversion per DVPG,
-// reuse inspected PortSettings, and verify the resulting DVC, VLAN extension
-// Subnet and PortSetting before the owning Execute handler reports success.
 // TODO(WBS 1.4.3 integration): prepare target LB SNAT resources after the
 // target VPC/profile paths are known, using the accepted reservation.
 type PreparationCoordinator struct {
