@@ -142,12 +142,14 @@ func ObserveVDNSubnetLink(link *unstructured.Unstructured, source *netapi.VSpher
 			return out, fmt.Errorf("invalid Ready condition status")
 		}
 		generation, present := condition["observedGeneration"]
-		if present {
+		if present && generation != nil {
 			n, valid := conditionGeneration(generation)
 			if !valid || n < 0 {
 				return out, fmt.Errorf("invalid Ready observedGeneration")
 			}
-			out.Ready = conditionStatus == "True" && link.GetGeneration() > 0 && n == link.GetGeneration()
+			metadata, _ := link.Object["metadata"].(map[string]interface{})
+			current, valid := conditionGeneration(metadata["generation"])
+			out.Ready = conditionStatus == "True" && valid && current > 0 && n == current
 		}
 	}
 	if !out.Ready {

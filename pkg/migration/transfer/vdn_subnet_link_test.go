@@ -34,10 +34,25 @@ func TestObserveVDNSubnetLink(t *testing.T) {
 	require.True(t, got.Ready)
 	for _, generation := range []interface{}{int64(2), float64(2), json.Number("2")} {
 		link := newLink()
+		link.Object["metadata"].(map[string]interface{})["generation"] = generation
 		link.Object["status"].(map[string]interface{})["conditions"].([]interface{})[0].(map[string]interface{})["observedGeneration"] = generation
 		got, err = observe(link, source)
 		require.NoError(t, err)
 		require.True(t, got.Ready)
+	}
+	linkWithNullGeneration := newLink()
+	linkWithNullGeneration.Object["status"].(map[string]interface{})["conditions"].([]interface{})[0].(map[string]interface{})["observedGeneration"] = nil
+	got, err = observe(linkWithNullGeneration, source)
+	require.NoError(t, err)
+	require.False(t, got.Ready)
+	require.NotEmpty(t, got.Pending)
+	for _, generation := range []interface{}{nil, float64(2.5), json.Number("not-a-number"), int64(0)} {
+		link := newLink()
+		link.Object["metadata"].(map[string]interface{})["generation"] = generation
+		got, err = observe(link, source)
+		require.NoError(t, err)
+		require.False(t, got.Ready)
+		require.NotEmpty(t, got.Pending)
 	}
 	for _, generation := range []interface{}{nil, int64(1), int64(0)} {
 		link := newLink()

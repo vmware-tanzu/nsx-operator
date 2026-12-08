@@ -199,10 +199,21 @@ func TestVerifiedMoveIPs(t *testing.T) {
 func TestObserveReservationReady(t *testing.T) {
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "staging", UID: "namespace"}}
 	binding := IdentityBinding{Ref: api.NamespacedName{Namespace: "staging", Name: "reservation"}, NamespaceUID: ns.UID, ObjectUID: "reservation-uid"}
-	reservation := &vpc.SubnetIPReservation{ObjectMeta: metav1.ObjectMeta{Namespace: "staging", Name: "reservation", UID: binding.ObjectUID}, Spec: vpc.SubnetIPReservationSpec{Subnet: "subnet"}, Status: vpc.SubnetIPReservationStatus{Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}}, IPs: []string{"10.0.0.2"}}}
+	reservation := &vpc.SubnetIPReservation{ObjectMeta: metav1.ObjectMeta{Namespace: "staging", Name: "reservation", UID: binding.ObjectUID}, Spec: vpc.SubnetIPReservationSpec{Subnet: "subnet", ReservedIPs: []string{"10.0.0.2"}}, Status: vpc.SubnetIPReservationStatus{Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}}, IPs: []string{"10.0.0.2"}}}
 	ready, err := ObserveReservationReady(binding, ns, reservation, "subnet", []string{"10.0.0.2"})
 	require.NoError(t, err)
 	require.True(t, ready)
+	reservation.Spec.ReservedIPs = []string{"10.0.0.3"}
+	ready, err = ObserveReservationReady(binding, ns, reservation, "subnet", []string{"10.0.0.2"})
+	require.ErrorContains(t, err, "requested address mismatch")
+	require.False(t, ready)
+	for _, addresses := range [][]string{{"10.0.0.0/24"}, {"10.0.0.1-10.0.0.3"}, {"10.0.0.2", "10.0.0.2"}, {"invalid"}} {
+		reservation.Spec.ReservedIPs = addresses
+		ready, err = ObserveReservationReady(binding, ns, reservation, "subnet", []string{"10.0.0.2"})
+		require.ErrorContains(t, err, "requested addresses cannot be verified as exact IPs")
+		require.False(t, ready)
+	}
+	reservation.Spec.ReservedIPs = []string{"10.0.0.2"}
 	reservation.Status.IPs = []string{"10.0.0.3"}
 	_, err = ObserveReservationReady(binding, ns, reservation, "subnet", []string{"10.0.0.2"})
 	require.ErrorContains(t, err, "address mismatch")

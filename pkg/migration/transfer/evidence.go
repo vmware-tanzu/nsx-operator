@@ -158,6 +158,15 @@ func ObserveReservationReady(binding IdentityBinding, namespace *corev1.Namespac
 	if reservation.Spec.Subnet != subnetName {
 		return false, fmt.Errorf("reservation %s/%s subnet mismatch", reservation.Namespace, reservation.Name)
 	}
+	if len(reservation.Spec.ReservedIPs) > 0 {
+		requested, err := normalizeIPs(reservation.Spec.ReservedIPs)
+		if err != nil {
+			return false, fmt.Errorf("reservation %s/%s requested addresses cannot be verified as exact IPs: %w", reservation.Namespace, reservation.Name, err)
+		}
+		if !equal(requested, expected) {
+			return false, fmt.Errorf("reservation %s/%s requested address mismatch", reservation.Namespace, reservation.Name)
+		}
+	}
 	ready, err := readyCondition(reservation.Status.Conditions)
 	if err != nil || !ready {
 		return false, err
