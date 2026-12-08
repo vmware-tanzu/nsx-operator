@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"reflect"
 	"slices"
 
@@ -286,6 +287,15 @@ func managedVPCStatusPaths(obj client.Object) []string {
 		}
 	}
 	return paths
+}
+
+// An informer can first report a path after DELETE has evicted the VPC and
+// checked the index. The worker verifies the full path with NSX before pruning.
+func (r *NetworkInfoReconciler) enqueueMissingVPCPath(vpcPath string) {
+	stored := r.Service.VpcStore.GetByKey(path.Base(vpcPath))
+	if stored == nil || stored.Path == nil || *stored.Path != vpcPath {
+		r.vpcStatusQueue.Add(vpcPath)
+	}
 }
 
 // Recover status left by an earlier process. A store miss schedules an NSX

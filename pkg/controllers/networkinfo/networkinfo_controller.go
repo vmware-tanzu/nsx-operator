@@ -687,6 +687,8 @@ func (r *NetworkInfoReconciler) setupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.VPCNetworkConfiguration{}, managedVPCPathIndex, managedVPCStatusPaths); err != nil {
 		return err
 	}
+	configHandler := NewVPCNetworkConfigurationHandler(mgr.GetClient(), r.Service, r.IPBlocksInfoService)
+	configHandler.onNewVPCPath = r.enqueueMissingVPCPath
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.NetworkInfo{}).
 		WithEventFilter(common.VPCNamespacePredicate(r.Client)).
@@ -700,11 +702,7 @@ func (r *NetworkInfoReconciler) setupWithManager(mgr ctrl.Manager) error {
 			// For modified network config, currently only support appending ips to private ip blocks,
 			// and modifying the pre-created subnets.
 			&v1alpha1.VPCNetworkConfiguration{},
-			NewVPCNetworkConfigurationHandler(
-				mgr.GetClient(),
-				r.Service,
-				r.IPBlocksInfoService,
-			),
+			configHandler,
 			builder.WithPredicates(VPCNetworkConfigurationPredicate)).
 		Watches(
 			&v1alpha1.SubnetSet{},

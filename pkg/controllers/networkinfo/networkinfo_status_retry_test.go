@@ -28,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/controllers/common"
@@ -171,6 +172,51 @@ func newVPCStatusTestReconciler(t *testing.T, objects ...client.Object) *Network
 	r.vpcStatusQueue = workqueue.NewTypedRateLimitingQueue(workqueue.NewTypedItemExponentialFailureRateLimiter[string](time.Millisecond, time.Millisecond))
 	t.Cleanup(r.vpcStatusQueue.ShutDown)
 	return r
+}
+
+func TestVPCStatusObservedAfterDeletion(t *testing.T) {
+	ctx := context.Background()
+	const deleted = "/orgs/default/projects/p/vpcs/shared"
+	const live = "/orgs/default/projects/other/vpcs/shared"
+	for _, notification := range []string{"create", "status update"} {
+		t.Run(notification, func(t *testing.T) {
+			cfg := &v1alpha1.VPCNetworkConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "managed"}}
+			r := newVPCStatusTestReconciler(t, cfg)
+			nsx := mockvpc.NewMockVpcsClient(gomock.NewController(t))
+			r.Service.NSXClient.VPCClient = nsx
+			nsx.EXPECT().Delete("default", "p", "shared").Return(nil)
+			require.NoError(t, r.deleteVPC(ctx, deleted))
+			require.Zero(t, r.vpcStatusQueue.Len())
+
+			// A different project can have a VPC with the same ID.
+			require.NoError(t, r.Service.VpcStore.Apply(&model.Vpc{Id: servicecommon.String("shared"), Path: servicecommon.String(live)}))
+			var current v1alpha1.VPCNetworkConfiguration
+			key := client.ObjectKeyFromObject(cfg)
+			require.NoError(t, r.Client.Get(ctx, key, &current))
+			before := current.DeepCopy()
+			kept := v1alpha1.VPCInfo{Name: "live", VPCPath: live}
+			current.Status.VPCs = []v1alpha1.VPCInfo{{Name: "stale", VPCPath: deleted}, kept}
+			require.NoError(t, r.Client.Status().Update(ctx, &current))
+			h := &VPCNetworkConfigurationHandler{
+				onNewVPCPath: r.enqueueMissingVPCPath,
+				queue:        workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[types.NamespacedName]()),
+			}
+			t.Cleanup(h.queue.ShutDown)
+			if notification == "create" {
+				h.Create(ctx, event.CreateEvent{Object: &current}, nil)
+			} else {
+				h.Update(ctx, event.UpdateEvent{ObjectOld: before, ObjectNew: &current}, nil)
+			}
+			require.Equal(t, 1, r.vpcStatusQueue.Len())
+			nsx.EXPECT().Get("default", "p", "shared").Return(model.Vpc{}, nsxutil.NewNSXApiError(nil, stderrors.ErrorType_NOT_FOUND))
+			require.True(t, r.processNextVPCStatus(ctx))
+			var after v1alpha1.VPCNetworkConfiguration
+			require.NoError(t, r.Client.Get(ctx, key, &after))
+			require.Equal(t, []v1alpha1.VPCInfo{kept}, after.Status.VPCs)
+			h.Update(ctx, event.UpdateEvent{ObjectOld: &current, ObjectNew: &after}, nil)
+			require.Zero(t, r.vpcStatusQueue.Len())
+		})
+	}
 }
 
 func TestVPCStatusAfterGarbageCollection(t *testing.T) {
