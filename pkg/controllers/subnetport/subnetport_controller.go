@@ -1929,6 +1929,10 @@ func setSubnetPortReadyStatusFalse(client client.Client, ctx context.Context, ob
 
 func updateSubnetPortStatusConditions(client client.Client, ctx context.Context, subnetPort *v1alpha1.SubnetPort, newConditions []v1alpha1.Condition) {
 	retry.OnError(util.K8sClientRetry, func(err error) bool {
+		if apierrors.IsNotFound(err) {
+			log.Debug("SubnetPort no longer exists, skip status update", "Namespace", subnetPort.Namespace, "SubnetPort", subnetPort.Name)
+			return false
+		}
 		log.Error(err, "Failed to update SubnetPort Status, will retry", "Namespace", subnetPort.Namespace, "SubnetPort", subnetPort.Name)
 		return err != nil
 	}, func() error {
