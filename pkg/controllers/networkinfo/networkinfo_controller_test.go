@@ -118,7 +118,10 @@ func createNetworkInfoReconciler(objs []client.Object) *NetworkInfoReconciler {
 	newScheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(newScheme))
 	utilruntime.Must(v1alpha1.AddToScheme(newScheme))
-	fakeClient := fake.NewClientBuilder().WithScheme(newScheme).WithStatusSubresource(&v1alpha1.VPCNetworkConfiguration{}).WithObjects(objs...).Build()
+	fakeClient := fake.NewClientBuilder().WithScheme(newScheme).
+		WithStatusSubresource(&v1alpha1.VPCNetworkConfiguration{}).
+		WithIndex(&v1alpha1.VPCNetworkConfiguration{}, managedVPCPathIndex, managedVPCStatusPaths).
+		WithObjects(objs...).Build()
 
 	vpcStore := &vpc.VPCStore{ResourceStore: servicecommon.ResourceStore{
 		Indexer: cache.NewIndexer(func(obj interface{}) (string, error) {
