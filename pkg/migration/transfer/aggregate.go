@@ -80,10 +80,10 @@ type OperationResult struct {
 // Aggregate never creates requests or establishes identity. An empty inventory
 // requires the caller to establish explicitly that discovery is complete.
 func Aggregate(inventoryComplete bool, expected []Operation, children []Observation) Result {
-	return aggregate(inventoryComplete, expected, children, nil)
+	return aggregate(inventoryComplete, expected, children, nil, nil)
 }
 
-func aggregate(inventoryComplete bool, expected []Operation, children []Observation, evidenceErrors map[key]string) Result {
+func aggregate(inventoryComplete bool, expected []Operation, children []Observation, evidenceErrors, evidencePending map[key]string) Result {
 	var result Result
 	if !inventoryComplete {
 		result.Pending = append(result.Pending, "protected inventory is not complete")
@@ -140,7 +140,7 @@ func aggregate(inventoryComplete bool, expected []Operation, children []Observat
 			for _, s := range c.Status.SubnetPortCutovers {
 				if s.SubnetIPReservation == op.SubnetIPReservation && s.SubnetPort == op.SubnetPort {
 					ref := PortTransferRef{op.SubnetIPReservation, op.SubnetPort}
-					phases = append(phases, item{phase: s.Phase, message: s.Message, ips: s.IPAddresses, verifiedIPs: obs.VerifiedCutoverIPs[ref], attachmentID: s.AttachmentID, verifiedAttachmentID: obs.VerifiedCutoverAttachmentIDs[ref]})
+					phases = append(phases, item{phase: s.Phase, message: s.Message, ips: s.IPAddresses, verifiedIPs: obs.VerifiedCutoverIPs[ref], attachmentID: s.AttachmentID, verifiedAttachmentID: obs.VerifiedCutoverAttachmentIDs[ref], pendingEvidence: evidencePending[k]})
 					operationFailed = operationFailed || s.Phase == api.TransitionPhaseFailed
 				}
 			}
@@ -294,6 +294,7 @@ func checkStatusReferences(r *Result, c *api.NetworkResourceTransition) {
 }
 
 type item struct {
+	pendingEvidence                    string
 	phase                              api.TransitionPhase
 	message                            string
 	ips                                []string
@@ -350,18 +351,21 @@ func compareOperation(expected Operation, fresh bool, statuses []item, requested
 	default:
 		return OperationResult{Phase: api.TransitionPhaseFailed, Message: "has invalid phase " + string(s.phase)}
 	}
+	if len(s.ips) > 0 {
+		reported, err := normalizeIPs(s.ips)
+		if err != nil || !equal(reported, expected.IPs) {
+			return OperationResult{Phase: api.TransitionPhaseFailed, Message: fmt.Sprintf("has incorrect addresses: expected %v, got %v", expected.IPs, s.ips), ActualIPs: append([]string(nil), s.ips...)}
+		}
+	}
+	if s.pendingEvidence != "" {
+		return OperationResult{Phase: api.TransitionPhaseInProgress, Message: s.pendingEvidence}
+	}
 	if s.attachmentID != "" {
 		if s.verifiedAttachmentID == "" {
 			return OperationResult{Phase: api.TransitionPhaseInProgress, Message: "awaits verified attachment ID"}
 		}
 		if s.attachmentID != s.verifiedAttachmentID {
 			return OperationResult{Phase: api.TransitionPhaseFailed, Message: fmt.Sprintf("attachment ID mismatch: child reports %q, target reports %q", s.attachmentID, s.verifiedAttachmentID)}
-		}
-	}
-	if len(s.ips) > 0 {
-		reported, err := normalizeIPs(s.ips)
-		if err != nil || !equal(reported, expected.IPs) {
-			return OperationResult{Phase: api.TransitionPhaseFailed, Message: fmt.Sprintf("has incorrect addresses: expected %v, got %v", expected.IPs, s.ips), ActualIPs: append([]string(nil), s.ips...)}
 		}
 	}
 	if len(s.verifiedIPs) == 0 {

@@ -50,7 +50,7 @@ func ObserveVDNSubnetLink(link *unstructured.Unstructured, source *netapi.VSpher
 	if source.Name == "" || source.UID == "" || source.Namespace != "" {
 		return out, fmt.Errorf("invalid source VDN identity")
 	}
-	if link.GetAPIVersion() != vdnSubnetLinkAPIVersion || link.GetKind() != vdnSubnetLinkKind || link.GetNamespace() != "" || link.GetName() == "" {
+	if link.GetAPIVersion() != vdnSubnetLinkAPIVersion || link.GetKind() != vdnSubnetLinkKind || link.GetNamespace() != "" || link.GetName() == "" || link.GetUID() == "" {
 		return out, fmt.Errorf("invalid VDNSubnetLink identity or API version")
 	}
 	if !source.DeletionTimestamp.IsZero() {
@@ -108,7 +108,7 @@ func ObserveVDNSubnetLink(link *unstructured.Unstructured, source *netapi.VSpher
 		if !ok {
 			return out, fmt.Errorf("invalid DVPG mapping")
 		}
-		id, idOK := m["dvpgID"].(string)
+		id, idOK := m["portGroupID"].(string)
 		path, pathOK := m["portSettingPath"].(string)
 		want, expectedID := expected.DVPGMappings[id]
 		suffix := strings.TrimPrefix(path, expected.SubnetPath+"/port-settings/")
@@ -141,6 +141,8 @@ func ObserveVDNSubnetLink(link *unstructured.Unstructured, source *netapi.VSpher
 		if !ok || (conditionStatus != "True" && conditionStatus != "False" && conditionStatus != "Unknown") {
 			return out, fmt.Errorf("invalid Ready condition status")
 		}
+		// The Supervisor migration detailed design (§3.5.3.3) defines freshness
+		// on the Ready condition itself.
 		generation, present := condition["observedGeneration"]
 		if present && generation != nil {
 			n, valid := conditionGeneration(generation)

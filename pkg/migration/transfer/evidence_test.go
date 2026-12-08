@@ -20,7 +20,7 @@ func TestSubnetPortReadinessAndDetach(t *testing.T) {
 	// The SubnetPort controller publishes the NSX Subnet's realization UUID.
 	port := &vpc.SubnetPort{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "port", UID: "port-uid"},
-		Spec:       vpc.SubnetPortSpec{PortSettingName: "network"},
+		Spec:       vpc.SubnetPortSpec{Subnet: "subnet", PortSettingName: "network"},
 		Status: vpc.SubnetPortStatus{
 			Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}},
 			Attachment: vpc.PortAttachment{ID: "vif-id"},
@@ -30,33 +30,50 @@ func TestSubnetPortReadinessAndDetach(t *testing.T) {
 			},
 		},
 	}
-	ready, err := ObserveSubnetPortReady(binding, ns, port, "switch-uuid", "network", "/subnets/subnet/port-settings/setting", "/subnets/subnet/port-settings/setting", []string{"10.0.0.2"})
+	const setting = "/subnets/subnet/port-settings/setting"
+	expected := []string{"10.0.0.2"}
+	backend := PortRealization{Realized: true, PortSettingPath: setting, LogicalSwitchUUID: "switch-uuid", AttachmentID: "vif-id", IPs: expected}
+	observe := func(port *vpc.SubnetPort, backend PortRealization, expected []string) (bool, error) {
+		return ObserveSubnetPortReady(binding, ns, port, "subnet", "switch-uuid", "network", setting, backend, expected)
+	}
+	ready, err := observe(port, backend, expected)
 	require.NoError(t, err)
 	require.True(t, ready)
-	wrongSetting := port.DeepCopy()
-	_, err = ObserveSubnetPortReady(binding, ns, wrongSetting, "switch-uuid", "network", "/subnets/subnet/port-settings/setting", "/subnets/subnet/port-settings/other", []string{"10.0.0.2"})
+
+	stale := port.DeepCopy()
+	stale.Status.NetworkInterfaceConfig.LogicalSwitchUUID = "old-switch"
+	stale.Status.NetworkInterfaceConfig.IPAddresses[0].IPAddress = "10.0.0.3"
+	stale.Status.Attachment.ID = "old-vif"
+	for _, port := range []*vpc.SubnetPort{port, stale} {
+		ready, err := observe(port, PortRealization{}, expected)
+		require.NoError(t, err)
+		require.False(t, ready)
+	}
+	ready, err = observe(stale, backend, expected)
+	require.NoError(t, err)
+	require.False(t, ready)
+	stale.Spec.Subnet = "other"
+	_, err = observe(stale, backend, expected)
+	require.ErrorContains(t, err, "requested subnet mismatch")
+
+	conflict := backend
+	conflict.PortSettingPath = "/subnets/subnet/port-settings/other"
+	_, err = observe(port, conflict, expected)
 	require.ErrorContains(t, err, "PortSetting path mismatch")
-	ready, err = ObserveSubnetPortReady(binding, ns, wrongSetting, "switch-uuid", "network", "/subnets/subnet/port-settings/setting", "", []string{"10.0.0.2"})
-	require.NoError(t, err)
-	require.False(t, ready)
-	pending := port.DeepCopy()
-	pending.Status.NetworkInterfaceConfig.LogicalSwitchUUID = ""
-	ready, err = ObserveSubnetPortReady(binding, ns, pending, "switch-uuid", "network", "/subnets/subnet/port-settings/setting", "/subnets/subnet/port-settings/setting", []string{"10.0.0.2"})
-	require.NoError(t, err)
-	require.False(t, ready)
+	conflict = backend
+	conflict.LogicalSwitchUUID = "wrong-switch"
+	_, err = observe(port, conflict, expected)
+	require.ErrorContains(t, err, "subnet mismatch")
+	_, err = observe(port, backend, []string{"10.0.0.3"})
+	require.ErrorContains(t, err, "address mismatch")
+
 	port.Status.NetworkInterfaceConfig.IPAddresses = []vpc.NetworkInterfaceIPAddress{{IPAddress: "10.0.0.2"}, {IPAddress: "2001:db8::1"}}
-	ready, err = ObserveSubnetPortReady(binding, ns, port, "switch-uuid", "network", "/subnets/subnet/port-settings/setting", "/subnets/subnet/port-settings/setting", []string{"10.0.0.2", "2001:db8::1"})
+	backend.IPs = []string{"10.0.0.2", "2001:db8::1"}
+	ready, err = observe(port, backend, backend.IPs)
 	require.NoError(t, err)
 	require.True(t, ready)
-	port.Status.NetworkInterfaceConfig.IPAddresses = []vpc.NetworkInterfaceIPAddress{{IPAddress: "10.0.0.2/24"}}
-	ready, err = ObserveSubnetPortReady(binding, ns, port, "switch-uuid", "network", "/subnets/subnet/port-settings/setting", "/subnets/subnet/port-settings/setting", []string{"10.0.0.3"})
-	require.ErrorContains(t, err, "address mismatch")
-	require.False(t, ready)
-	ready, err = ObserveSubnetPortReady(binding, ns, port, "wrong-switch-uuid", "network", "/subnets/subnet/port-settings/setting", "/subnets/subnet/port-settings/setting", []string{"10.0.0.2"})
-	require.ErrorContains(t, err, "subnet mismatch")
-	require.False(t, ready)
 	port.Status.Conditions[0].Status = corev1.ConditionFalse
-	ready, err = ObserveSubnetPortReady(binding, ns, port, "switch-uuid", "network", "/subnets/subnet/port-settings/setting", "/subnets/subnet/port-settings/setting", []string{"10.0.0.2"})
+	ready, err = observe(port, backend, backend.IPs)
 	require.NoError(t, err)
 	require.False(t, ready)
 	detached, err := ObserveSubnetPortDetached(binding, ns, port, DetachmentEvidence{})
@@ -73,15 +90,15 @@ func TestSubnetPortReadinessAndDetach(t *testing.T) {
 	require.ErrorContains(t, err, "identity mismatch")
 	replacementNS := ns.DeepCopy()
 	replacementNS.UID = "new-namespace"
-	_, err = ObserveSubnetPortReady(binding, replacementNS, port, "switch-uuid", "network", "/subnets/subnet/port-settings/setting", "/subnets/subnet/port-settings/setting", []string{"10.0.0.2"})
+	_, err = ObserveSubnetPortReady(binding, replacementNS, port, "subnet", "switch-uuid", "network", setting, backend, expected)
 	require.ErrorContains(t, err, "namespace identity mismatch")
 }
 
 func TestVerifiedMoveIPs(t *testing.T) {
 	srcNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "staging", UID: "source-ns"}}
 	dstNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "target-ns"}}
-	source := AllocationEvidence{Binding: IdentityBinding{Ref: api.NamespacedName{Namespace: "staging", Name: "vip"}, NamespaceUID: srcNS.UID, ObjectUID: "source"}, Namespace: srcNS, BackendID: "/allocation/id", Allocation: &vpc.IPAddressAllocation{ObjectMeta: metav1.ObjectMeta{Namespace: "staging", Name: "vip", UID: "source"}, Status: vpc.IPAddressAllocationStatus{AllocationIPs: "10.0.0.4", Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}}}}}
-	target := AllocationEvidence{Binding: IdentityBinding{Ref: api.NamespacedName{Namespace: "tenant", Name: "vip"}, NamespaceUID: dstNS.UID, ObjectUID: "target"}, Namespace: dstNS, BackendID: "/allocation/id", Allocation: &vpc.IPAddressAllocation{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "vip", UID: "target"}, Status: vpc.IPAddressAllocationStatus{AllocationIPs: "10.0.0.4", Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}}}}}
+	source := AllocationEvidence{Binding: IdentityBinding{Ref: api.NamespacedName{Namespace: "staging", Name: "vip"}, NamespaceUID: srcNS.UID, ObjectUID: "source"}, Namespace: srcNS, BackendID: "/allocation/id", BackendIP: "10.0.0.4", BackendRealized: true, Allocation: &vpc.IPAddressAllocation{ObjectMeta: metav1.ObjectMeta{Namespace: "staging", Name: "vip", UID: "source"}, Status: vpc.IPAddressAllocationStatus{AllocationIPs: "10.0.0.4", Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}}}}}
+	target := AllocationEvidence{Binding: IdentityBinding{Ref: api.NamespacedName{Namespace: "tenant", Name: "vip"}, NamespaceUID: dstNS.UID, ObjectUID: "target"}, Namespace: dstNS, BackendID: "/allocation/id", BackendIP: "10.0.0.4", BackendRealized: true, Allocation: &vpc.IPAddressAllocation{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "vip", UID: "target"}, Status: vpc.IPAddressAllocationStatus{AllocationIPs: "10.0.0.4", Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}}}}}
 	ips, ready, err := VerifiedMoveIPs(source, nil, target)
 	require.NoError(t, err)
 	require.True(t, ready)
@@ -125,8 +142,17 @@ func TestVerifiedMoveIPs(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ready)
 	pending.BackendID = ""
-	_, err = ObserveAllocationReady(pending, "10.0.0.4")
-	require.ErrorContains(t, err, "backend identity")
+	for _, ip := range []string{"", "10.0.0.4"} {
+		pending.Allocation.Status.AllocationIPs = ip
+		ready, err = ObserveAllocationReady(pending, "10.0.0.4")
+		require.NoError(t, err)
+		require.False(t, ready)
+	}
+	pending.BackendID = source.BackendID
+	pending.BackendRealized = false
+	ready, err = ObserveAllocationReady(pending, "10.0.0.4")
+	require.NoError(t, err)
+	require.False(t, ready)
 	pending.BackendID = source.BackendID
 	pending.Allocation.Status.Conditions = append(pending.Allocation.Status.Conditions, pending.Allocation.Status.Conditions[0])
 	_, err = ObserveAllocationReady(pending, "10.0.0.4")
@@ -138,11 +164,20 @@ func TestVerifiedMoveIPs(t *testing.T) {
 	require.ErrorContains(t, err, "backend identity")
 	target.BackendID = source.BackendID
 	target.Allocation.Status.AllocationIPs = "10.0.0.5"
+	_, ready, err = VerifiedMoveIPs(source, nil, target)
+	require.NoError(t, err)
+	require.False(t, ready)
+	target.BackendIP = "10.0.0.5"
 	_, _, err = VerifiedMoveIPs(source, nil, target)
 	require.ErrorContains(t, err, "addresses differ")
-	target.Allocation.Status.AllocationIPs = "10.0.0.4/24"
+	target.BackendIP = "10.0.0.4/24"
 	_, _, err = VerifiedMoveIPs(source, nil, target)
 	require.ErrorContains(t, err, "single exact IP")
+	target.BackendIP = "10.0.0.4"
+	target.Allocation.Spec.AllocationIPs = "10.0.0.5"
+	_, _, err = VerifiedMoveIPs(source, nil, target)
+	require.ErrorContains(t, err, "requested address mismatch")
+	target.Allocation.Spec.AllocationIPs = "10.0.0.4"
 	target.Allocation.Status.AllocationIPs = "10.0.0.4/32"
 	ips, ready, err = VerifiedMoveIPs(source, nil, target)
 	require.NoError(t, err)
@@ -200,29 +235,35 @@ func TestObserveReservationReady(t *testing.T) {
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "staging", UID: "namespace"}}
 	binding := IdentityBinding{Ref: api.NamespacedName{Namespace: "staging", Name: "reservation"}, NamespaceUID: ns.UID, ObjectUID: "reservation-uid"}
 	reservation := &vpc.SubnetIPReservation{ObjectMeta: metav1.ObjectMeta{Namespace: "staging", Name: "reservation", UID: binding.ObjectUID}, Spec: vpc.SubnetIPReservationSpec{Subnet: "subnet", ReservedIPs: []string{"10.0.0.2"}}, Status: vpc.SubnetIPReservationStatus{Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}}, IPs: []string{"10.0.0.2"}}}
-	ready, err := ObserveReservationReady(binding, ns, reservation, "subnet", []string{"10.0.0.2"})
+	backend := ReservationRealization{Realized: true, IPs: []string{"10.0.0.2"}}
+	ready, err := ObserveReservationReady(binding, ns, reservation, "subnet", []string{"10.0.0.2"}, backend)
 	require.NoError(t, err)
 	require.True(t, ready)
 	reservation.Spec.ReservedIPs = []string{"10.0.0.3"}
-	ready, err = ObserveReservationReady(binding, ns, reservation, "subnet", []string{"10.0.0.2"})
+	ready, err = ObserveReservationReady(binding, ns, reservation, "subnet", []string{"10.0.0.2"}, backend)
 	require.ErrorContains(t, err, "requested address mismatch")
 	require.False(t, ready)
 	for _, addresses := range [][]string{{"10.0.0.0/24"}, {"10.0.0.1-10.0.0.3"}, {"10.0.0.2", "10.0.0.2"}, {"invalid"}} {
 		reservation.Spec.ReservedIPs = addresses
-		ready, err = ObserveReservationReady(binding, ns, reservation, "subnet", []string{"10.0.0.2"})
+		ready, err = ObserveReservationReady(binding, ns, reservation, "subnet", []string{"10.0.0.2"}, backend)
 		require.ErrorContains(t, err, "requested addresses cannot be verified as exact IPs")
 		require.False(t, ready)
 	}
 	reservation.Spec.ReservedIPs = []string{"10.0.0.2"}
 	reservation.Status.IPs = []string{"10.0.0.3"}
-	_, err = ObserveReservationReady(binding, ns, reservation, "subnet", []string{"10.0.0.2"})
-	require.ErrorContains(t, err, "address mismatch")
+	ready, err = ObserveReservationReady(binding, ns, reservation, "subnet", []string{"10.0.0.2"}, backend)
+	require.NoError(t, err)
+	require.False(t, ready)
+	backend.IPs = []string{"10.0.0.3"}
+	_, err = ObserveReservationReady(binding, ns, reservation, "subnet", []string{"10.0.0.2"}, backend)
+	require.ErrorContains(t, err, "backend address mismatch")
+	backend.IPs = []string{"10.0.0.2"}
 	reservation.Status.IPs = nil
-	ready, err = ObserveReservationReady(binding, ns, reservation, "subnet", []string{"10.0.0.2"})
+	ready, err = ObserveReservationReady(binding, ns, reservation, "subnet", []string{"10.0.0.2"}, backend)
 	require.NoError(t, err)
 	require.False(t, ready)
 	reservation.UID = "replacement"
-	_, err = ObserveReservationReady(binding, ns, reservation, "subnet", []string{"10.0.0.2"})
+	_, err = ObserveReservationReady(binding, ns, reservation, "subnet", []string{"10.0.0.2"}, backend)
 	require.ErrorContains(t, err, "identity mismatch")
 }
 
@@ -231,7 +272,7 @@ func TestMoveDuringSourceDeletion(t *testing.T) {
 	sourceNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "staging", UID: "source-ns"}}
 	targetNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "target-ns"}}
 	source := AllocationEvidence{Binding: IdentityBinding{Ref: api.NamespacedName{Namespace: "staging", Name: "vip"}, NamespaceUID: sourceNS.UID, ObjectUID: "source"}, Namespace: sourceNS, Allocation: &vpc.IPAddressAllocation{ObjectMeta: metav1.ObjectMeta{Name: "vip", Namespace: "staging", UID: "source", DeletionTimestamp: &now}}}
-	target := AllocationEvidence{Binding: IdentityBinding{Ref: api.NamespacedName{Namespace: "tenant", Name: "vip"}, NamespaceUID: targetNS.UID, ObjectUID: "target"}, Namespace: targetNS, BackendID: "/allocation", Allocation: &vpc.IPAddressAllocation{ObjectMeta: metav1.ObjectMeta{Name: "vip", Namespace: "tenant", UID: "target"}, Status: vpc.IPAddressAllocationStatus{AllocationIPs: "192.0.2.1", Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}}}}}
+	target := AllocationEvidence{Binding: IdentityBinding{Ref: api.NamespacedName{Namespace: "tenant", Name: "vip"}, NamespaceUID: targetNS.UID, ObjectUID: "target"}, Namespace: targetNS, BackendID: "/allocation", BackendIP: "192.0.2.1", BackendRealized: true, Allocation: &vpc.IPAddressAllocation{ObjectMeta: metav1.ObjectMeta{Name: "vip", Namespace: "tenant", UID: "target"}, Status: vpc.IPAddressAllocationStatus{AllocationIPs: "192.0.2.1", Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}}}}}
 	checkpoint := &ConsumedAllocation{Binding: source.Binding, BackendID: "/allocation", IP: "192.0.2.1"}
 	_, ready, err := VerifiedMoveIPs(source, nil, target)
 	require.NoError(t, err)
@@ -269,13 +310,20 @@ func TestVerifiedRevertReservation(t *testing.T) {
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "staging", UID: "ns"}}
 	target := api.NamespacedName{Namespace: "staging", Name: "reservation"}
 	binding := IdentityBinding{Ref: target, NamespaceUID: ns.UID, ObjectUID: "reservation"}
-	reservation := &vpc.SubnetIPReservation{ObjectMeta: metav1.ObjectMeta{Namespace: "staging", Name: "reservation", UID: "reservation"}, Spec: vpc.SubnetIPReservationSpec{Subnet: "subnet"}, Status: vpc.SubnetIPReservationStatus{Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}}, IPs: []string{"192.0.2.1"}}}
-	op := Operation{Type: SubnetPortRevert, Source: api.NamespacedName{Namespace: "tenant", Name: "port"}, Target: target, IPs: []string{"192.0.2.1"}}
-	ips, ready, err := VerifiedRevertIPs(op, binding, ns, reservation, "subnet")
+	reservation := &vpc.SubnetIPReservation{ObjectMeta: metav1.ObjectMeta{Namespace: "staging", Name: "reservation", UID: "reservation"}, Spec: vpc.SubnetIPReservationSpec{Subnet: "subnet"}, Status: vpc.SubnetIPReservationStatus{Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}}, IPs: []string{"192.0.2.0/31", "2001:db8::1/128"}}}
+	op := Operation{Type: SubnetPortRevert, Source: api.NamespacedName{Namespace: "tenant", Name: "port"}, Target: target, IPs: []string{"192.0.2.0", "192.0.2.1", "2001:db8::1"}}
+	reservation.Spec.ReservedIPs = []string{"192.0.2.0-192.0.2.1", "2001:db8::1"}
+	ips, ready, err := VerifiedRevertIPs(op, binding, ns, reservation, "subnet", ReservationRealization{})
+	require.NoError(t, err)
+	require.False(t, ready)
+	require.Nil(t, ips)
+	backend := ReservationRealization{Realized: true, IPs: []string{"192.0.2.0/32", "192.0.2.1", "2001:db8::1"}}
+	ips, ready, err = VerifiedRevertIPs(op, binding, ns, reservation, "subnet", backend)
 	require.NoError(t, err)
 	require.True(t, ready)
 	require.Equal(t, op.IPs, ips)
 	reservation.Status.IPs = []string{"192.0.2.2"}
-	_, _, err = VerifiedRevertIPs(op, binding, ns, reservation, "subnet")
-	require.ErrorContains(t, err, "address mismatch")
+	_, ready, err = VerifiedRevertIPs(op, binding, ns, reservation, "subnet", backend)
+	require.NoError(t, err)
+	require.False(t, ready)
 }

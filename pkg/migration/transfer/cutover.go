@@ -6,6 +6,7 @@ package transfer
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	netapi "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
@@ -19,17 +20,18 @@ import (
 // establish the original Network name, source DVPG and live NSX port path;
 // this function does not discover or authenticate those facts.
 type CutoverEvidence struct {
-	Operation               Operation
-	SourceVDN               *netapi.VSphereDistributedNetwork
-	SourceDVPGID            string
-	OriginalNetworkName     string
-	Link                    *unstructured.Unstructured
-	Mapping                 LinkMapping
-	PortBinding             IdentityBinding
-	PortNamespace           *corev1.Namespace
-	Port                    *vpc.SubnetPort
-	LogicalSwitchUUID       string
-	RealizedPortSettingPath string
+	Operation           Operation
+	SourceVDN           *netapi.VSphereDistributedNetwork
+	SourceDVPGID        string
+	OriginalNetworkName string
+	Link                *unstructured.Unstructured
+	Mapping             LinkMapping
+	PortBinding         IdentityBinding
+	PortNamespace       *corev1.Namespace
+	Port                *vpc.SubnetPort
+	LogicalSwitchUUID   string
+	SubnetName          string
+	PortBackend         PortRealization
 }
 
 // AggregateWithCutoverEvidence verifies the VDN mapping and destination port
@@ -47,6 +49,7 @@ func AggregateWithCutoverEvidence(inventoryComplete bool, expected []Operation, 
 	seen := make(map[key]bool)
 	evidenceErrors := make(map[key]string)
 	var evidenceFailures []string
+	evidencePending := make(map[key]string)
 	for _, e := range cutovers {
 		k := e.Operation.key()
 		op, ok := want[k]
@@ -79,9 +82,10 @@ func AggregateWithCutoverEvidence(inventoryComplete bool, expected []Operation, 
 			continue
 		}
 		if !link.Ready {
+			evidencePending[k] = strings.Join(link.Pending, "; ")
 			continue
 		}
-		ready, err := ObserveSubnetPortReady(e.PortBinding, e.PortNamespace, e.Port, e.LogicalSwitchUUID, e.OriginalNetworkName, setting, e.RealizedPortSettingPath, op.IPs)
+		ready, err := ObserveSubnetPortReady(e.PortBinding, e.PortNamespace, e.Port, e.SubnetName, e.LogicalSwitchUUID, e.OriginalNetworkName, setting, e.PortBackend, op.IPs)
 		if err != nil {
 			evidenceErrors[k] = err.Error()
 			continue
@@ -104,7 +108,7 @@ func AggregateWithCutoverEvidence(inventoryComplete bool, expected []Operation, 
 		observations[i].VerifiedCutoverIPs = verified
 		observations[i].VerifiedCutoverAttachmentIDs = attachments
 	}
-	result := aggregate(inventoryComplete, expected, observations, evidenceErrors)
+	result := aggregate(inventoryComplete, expected, observations, evidenceErrors, evidencePending)
 	result.Failures = append(result.Failures, evidenceFailures...)
 	sort.Strings(result.Failures)
 	result.Ready = len(result.Pending) == 0 && len(result.Failures) == 0

@@ -21,8 +21,8 @@ func TestObserveVDNSubnetLink(t *testing.T) {
 	newLink := func() *unstructured.Unstructured {
 		return &unstructured.Unstructured{Object: map[string]interface{}{
 			"apiVersion": vdnSubnetLinkAPIVersion, "kind": vdnSubnetLinkKind,
-			"metadata": map[string]interface{}{"name": "link", "generation": int64(2), "ownerReferences": []interface{}{map[string]interface{}{"apiVersion": vdnSubnetLinkAPIVersion, "kind": "VSphereDistributedNetwork", "name": "vdn", "uid": "source-uid"}}},
-			"spec":     map[string]interface{}{"sourceVDN": map[string]interface{}{"name": "vdn"}, "subnetPath": subnet, "dvpgMappings": []interface{}{map[string]interface{}{"dvpgID": "dvpg-a", "portSettingPath": mapping.DVPGMappings["dvpg-a"]}, map[string]interface{}{"dvpgID": "dvpg-b", "portSettingPath": mapping.DVPGMappings["dvpg-b"]}}},
+			"metadata": map[string]interface{}{"name": "link", "uid": "link-uid", "generation": int64(2), "ownerReferences": []interface{}{map[string]interface{}{"apiVersion": vdnSubnetLinkAPIVersion, "kind": "VSphereDistributedNetwork", "name": "vdn", "uid": "source-uid"}}},
+			"spec":     map[string]interface{}{"sourceVDN": map[string]interface{}{"name": "vdn"}, "subnetPath": subnet, "dvpgMappings": []interface{}{map[string]interface{}{"portGroupID": "dvpg-a", "portSettingPath": mapping.DVPGMappings["dvpg-a"]}, map[string]interface{}{"portGroupID": "dvpg-b", "portSettingPath": mapping.DVPGMappings["dvpg-b"]}}},
 			"status":   map[string]interface{}{"conditions": []interface{}{map[string]interface{}{"type": "Ready", "status": "True", "observedGeneration": int64(2)}}},
 		}}
 	}
@@ -32,6 +32,10 @@ func TestObserveVDNSubnetLink(t *testing.T) {
 	got, err := observe(newLink(), source)
 	require.NoError(t, err)
 	require.True(t, got.Ready)
+	missingUID := newLink()
+	missingUID.SetUID("")
+	_, err = observe(missingUID, source)
+	require.ErrorContains(t, err, "invalid VDNSubnetLink identity")
 	for _, generation := range []interface{}{int64(2), float64(2), json.Number("2")} {
 		link := newLink()
 		link.Object["metadata"].(map[string]interface{})["generation"] = generation
