@@ -26,7 +26,7 @@ func newSubnetIPPoolsREST() *subnetIPPoolsStorage {
 
 func TestSubnetIPPoolsStorage_Metadata(t *testing.T) {
 	r := newSubnetIPPoolsREST()
-	assert.IsType(t, &easv1alpha1.SubnetIPPoolsList{}, r.New())
+	assert.IsType(t, &easv1alpha1.SubnetIPPoolList{}, r.New())
 	assert.True(t, r.NamespaceScoped())
 	assert.Equal(t, "subnetippools", r.GetSingularName())
 	r.Destroy()
@@ -43,10 +43,10 @@ func TestSubnetIPPoolsStorage_Get_NoSubnetCR(t *testing.T) {
 
 func TestSubnetIPPoolsStorage_ConvertToTable_Success(t *testing.T) {
 	r := newSubnetIPPoolsREST()
-	obj := &easv1alpha1.SubnetIPPools{
+	obj := &easv1alpha1.SubnetIPPool{
 		ObjectMeta:    metav1.ObjectMeta{Name: "sub1", Namespace: "ns1"},
 		IPAddressType: "IPv4",
-		PoolUsage:     &easv1alpha1.PoolUsage{AvailableIPs: 200},
+		PoolUsage:     &easv1alpha1.IPPoolUsage{AvailableIPs: 200},
 	}
 	table, err := r.ConvertToTable(context.Background(), obj, nil)
 	require.NoError(t, err)
@@ -54,8 +54,8 @@ func TestSubnetIPPoolsStorage_ConvertToTable_Success(t *testing.T) {
 	assert.Equal(t, "sub1", table.Rows[0].Cells[0])
 	assert.Equal(t, subnetIPPoolsColumns, table.ColumnDefinitions)
 
-	listObj := &easv1alpha1.SubnetIPPoolsList{
-		Items: []easv1alpha1.SubnetIPPools{*obj},
+	listObj := &easv1alpha1.SubnetIPPoolList{
+		Items: []easv1alpha1.SubnetIPPool{*obj},
 	}
 	tableList, err := r.ConvertToTable(context.Background(), listObj, nil)
 	require.NoError(t, err)
