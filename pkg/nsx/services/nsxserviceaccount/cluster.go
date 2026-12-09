@@ -278,7 +278,24 @@ func (s *NSXServiceAccountService) ensureServiceAccountSecret(ctx context.Contex
 	return desiredSecret, nil
 }
 
+func (s *NSXServiceAccountService) managerHosts() ([]string, error) {
+	var hosts []string
+	for _, manager := range s.NSXConfig.NsxApiManagers {
+		host, _, err := nsx.ParseEndpointURL(manager)
+		if err != nil {
+			return nil, err
+		}
+		hosts = append(hosts, host)
+	}
+	return hosts, nil
+}
+
 func (s *NSXServiceAccountService) CreateOrUpdateNSXServiceAccount(ctx context.Context, obj *v1alpha1.NSXServiceAccount) error {
+	managerHosts, err := s.managerHosts()
+	if err != nil {
+		return err
+	}
+
 	// TODO: Serialize credential changes per account with garbage-collection
 	// certificate rotation in ValidateAndUpdateRealizedNSXServiceAccount. Secret
 	// conflict retries alone cannot coordinate changes to the Secret, PI and CCP.
@@ -328,7 +345,7 @@ func (s *NSXServiceAccountService) CreateOrUpdateNSXServiceAccount(ctx context.C
 		latestObj.Status.Conditions = GenerateNSXServiceAccountConditions(
 			latestObj.Status.Conditions, latestObj.Generation, metav1.ConditionTrue,
 			v1alpha1.ConditionReasonRealizationSuccess, "Success.")
-		latestObj.Status.NSXManagers = s.NSXConfig.NsxApiManagers
+		latestObj.Status.NSXManagers = managerHosts
 		latestObj.Status.ClusterID = clusterId
 		latestObj.Status.ClusterName = normalizedClusterName
 		latestObj.Status.Secrets = []v1alpha1.NSXSecret{{Name: secret.Name, Namespace: secret.Namespace}}
@@ -1441,13 +1458,17 @@ func (s *NSXServiceAccountService) GetNSXRestoreStatus() (*v1alpha1.NSXRestoreSt
 }
 
 func (s *NSXServiceAccountService) UpdateConnectionInfoIfNeeded(ctx context.Context, obj *v1alpha1.NSXServiceAccount) error {
+	managerHosts, err := s.managerHosts()
+	if err != nil {
+		return err
+	}
 	proxyEndpoints, err := s.getProxyEndpoints(ctx, obj)
 	if err != nil {
 		return err
 	}
 	if !reflect.DeepEqual(proxyEndpoints, obj.Status.ProxyEndpoints) ||
-		!reflect.DeepEqual(s.NSXConfig.NsxApiManagers, obj.Status.NSXManagers) {
-		obj.Status.NSXManagers = s.NSXConfig.NsxApiManagers
+		!reflect.DeepEqual(managerHosts, obj.Status.NSXManagers) {
+		obj.Status.NSXManagers = managerHosts
 		obj.Status.ProxyEndpoints = proxyEndpoints
 		return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			latestObj := &v1alpha1.NSXServiceAccount{}

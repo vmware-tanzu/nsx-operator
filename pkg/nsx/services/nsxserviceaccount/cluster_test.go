@@ -4310,6 +4310,31 @@ func TestIsNSXServiceAccountRealized(t *testing.T) {
 	}
 }
 
+func TestInvalidManagerAddressPreservesServiceAccountStatus(t *testing.T) {
+	ctx := context.Background()
+	s := &NSXServiceAccountService{Service: newFakeCommonService()}
+	s.NSXConfig.NsxApiManagers = []string{"https://mgr1", "https://[invalid"}
+	account := &v1alpha1.NSXServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "account", Namespace: "ns1"},
+		Status:     v1alpha1.NSXServiceAccountStatus{NSXManagers: []string{"previous-manager"}},
+	}
+	require.NoError(t, s.Client.Create(ctx, account))
+	expectedStatus := account.DeepCopy().Status
+
+	for name, reconcile := range map[string]func(context.Context, *v1alpha1.NSXServiceAccount) error{
+		"create":  s.CreateOrUpdateNSXServiceAccount,
+		"refresh": s.UpdateConnectionInfoIfNeeded,
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.ErrorContains(t, reconcile(ctx, account), "missing ']' in host")
+			actual := &v1alpha1.NSXServiceAccount{}
+			require.NoError(t, s.Client.Get(ctx, client.ObjectKeyFromObject(account), actual))
+			assert.Equal(t, expectedStatus, actual.Status)
+			assert.Equal(t, expectedStatus, account.Status)
+		})
+	}
+}
+
 func TestUpdateConnectionInfoIfNeeded(t *testing.T) {
 	tests := []struct {
 		name                   string

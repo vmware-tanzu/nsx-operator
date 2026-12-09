@@ -66,10 +66,18 @@ func TestParseURL(t *testing.T) {
 
 	for _, v := range testcases {
 		src := v.sourceURL
-		host, scheme, _ := parseURL(src)
+		host, scheme, err := ParseEndpointURL(src)
+		assert.NoError(t, err)
 		assert.Equal(t, host, v.expectHost, "they should be equal")
 		assert.Equal(t, scheme+"://"+host, v.expectURL, "they should be equal")
 	}
+}
+
+func TestParseEndpointURLInvalid(t *testing.T) {
+	host, scheme, err := ParseEndpointURL("https://[invalid")
+	assert.Error(t, err)
+	assert.Empty(t, host)
+	assert.Empty(t, scheme)
 }
 
 type ncpCertProvider struct{}
