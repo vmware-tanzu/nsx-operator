@@ -236,26 +236,17 @@ func (service *NodeService) ResolveNodeByName(nodeName string) (*model.HostTrans
 	return cached[0], nil
 }
 
-func (service *NodeService) SyncNodeStore(nodeName string, deleted bool) error {
-	if deleted {
-		service.mu.Lock()
-		defer service.mu.Unlock()
-		// Deleting the Kubernetes representation invalidates this cache entry,
-		// not the underlying NSX host. Pod references may immediately rediscover
-		// it; restart and host migration use the same demand-driven lookup.
-		for _, node := range service.NodeStore.GetByIndex(servicecommon.IndexKeyNodeName, strings.ToLower(nodeName)) {
-			if err := service.NodeStore.Delete(node); err != nil {
-				return fmt.Errorf("failed to delete node %s from store: %w", nodeName, err)
-			}
+// InvalidateHost drops the cached identity when its Kubernetes Node is deleted.
+// A later Pod or SubnetPort reference can rediscover the host from NSX.
+func (service *NodeService) InvalidateHost(nodeName string) error {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	name := strings.ToLower(nodeName)
+	for _, node := range service.NodeStore.GetByIndex(servicecommon.IndexKeyNodeName, name) {
+		if err := service.NodeStore.Delete(node); err != nil {
+			return fmt.Errorf("failed to invalidate transport node %s: %w", nodeName, err)
 		}
-		return nil
 	}
-	node, err := service.ResolveNodeByName(nodeName)
-	if err != nil {
-		return err
-	}
-	if node == nil {
-		return fmt.Errorf("node %s not found in NSX", nodeName)
-	}
+	delete(service.invalidHosts, name)
 	return nil
 }

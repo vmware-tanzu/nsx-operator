@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -201,7 +202,7 @@ func (c *restorePodListClient) List(ctx context.Context, list client.ObjectList,
 
 func TestHostDiscoveryProcessRestorePreservesTimestampOnFailure(t *testing.T) {
 	for _, previous := range []string{"", "12345"} {
-		for _, fault := range []string{"host-lookup", "independent-resource", "physical-node"} {
+		for _, fault := range []string{"host-lookup", "independent-resource", "referenced-host-absent"} {
 			t.Run(fault+"/timestamp="+previous, func(t *testing.T) {
 				f := newHostDiscoveryFixture(t)
 				ctx := context.Background()
@@ -210,18 +211,17 @@ func TestHostDiscoveryProcessRestorePreservesTimestampOnFailure(t *testing.T) {
 					status.SetAnnotations(map[string]string{util.AnnotationRestoreEndTime: previous, "test": "preserve"})
 				}
 				require.NoError(t, f.api.Create(ctx, status))
-				// The Virtual Node identity contract is deliberately not invented here.
-				// Exercise the real Node reconciler with a known control-plane Node;
-				// the Pod's explicitly referenced ESX host has no Kubernetes Node.
-				controlPlane := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "supervisor", Labels: map[string]string{common.LabelK8sControlRole: ""}}}
-				require.NoError(t, f.api.Create(ctx, controlPlane))
+				// Neither the unmarked scheduling Node nor the idle Node has an NSX host.
+				for _, name := range []string{f.pod.Spec.NodeName, "unused-physical-host"} {
+					require.NoError(t, f.api.Create(ctx, &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}))
+				}
 				n := &nodecontroller.NodeReconciler{Client: f.api, Service: f.nodes}
 				podAPI := &restorePodListClient{Client: f.api, fail: fault == "independent-resource"}
 				p := &podcontroller.PodReconciler{Client: podAPI, APIReader: f.api, SubnetPortService: f.r.SubnetPortService, Recorder: fakeRecorder{}}
 				p.StatusUpdater = common.NewStatusUpdater(podAPI, f.r.SubnetPortService.NSXConfig, p.Recorder, "Pod", "SubnetPort", "Pod")
-				physical := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "missing-physical-host"}}
-				if fault == "physical-node" {
-					require.NoError(t, f.api.Create(ctx, physical))
+				hosts := f.inventory.hosts
+				if fault == "referenced-host-absent" {
+					f.inventory.hosts = nil
 				}
 				if fault == "host-lookup" {
 					f.inventory.err = fmt.Errorf("host inventory unavailable")
@@ -234,16 +234,14 @@ func TestHostDiscoveryProcessRestorePreservesTimestampOnFailure(t *testing.T) {
 				require.Equal(t, previous, status.GetAnnotations()[util.AnnotationRestoreEndTime])
 				_, hasTimestamp := status.GetAnnotations()[util.AnnotationRestoreEndTime]
 				require.Equal(t, previous != "", hasTimestamp)
-				if fault == "host-lookup" {
+				if fault != "independent-resource" {
 					require.Empty(t, f.ports.ports)
 				} else {
 					require.Equal(t, "first-id", *f.port(t).Attachment.ContextId, "port restoration must really occur despite the independent failure")
 				}
 				f.inventory.err = nil
 				podAPI.fail = false
-				if fault == "physical-node" {
-					f.inventory.hosts = append(f.inventory.hosts, discoveredHost(physical.Name, "physical-id"))
-				}
+				f.inventory.hosts = hosts
 				require.NoError(t, util.ProcessRestore(reconcilers, f.api))
 				port := f.port(t)
 				require.Equal(t, "first-id", *port.Attachment.ContextId)
@@ -259,4 +257,63 @@ func TestHostDiscoveryProcessRestorePreservesTimestampOnFailure(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestRestoreWithoutHostHintThenBind(t *testing.T) {
+	f := newHostDiscoveryFixture(t)
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.sp)}
+	require.NoError(t, f.api.Get(ctx, req.NamespacedName, f.sp))
+	delete(f.sp.Annotations, servicecommon.AnnotationESXHostName)
+	require.NoError(t, f.api.Update(ctx, f.sp))
+	require.NoError(t, f.api.Create(ctx, &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: f.pod.Spec.NodeName}}))
+	status := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "nsx.vmware.com/v1", "kind": "NCPConfig",
+		"metadata": map[string]interface{}{"name": util.NSXRestoreStatus},
+	}}
+	require.NoError(t, f.api.Create(ctx, status))
+	n := &nodecontroller.NodeReconciler{Client: f.api, Service: f.nodes}
+	require.NoError(t, util.ProcessRestore([]util.ReconcilerProvider{n, f.r}, f.api))
+	before := f.port(t)
+	require.Empty(t, ptr.Deref(before.Attachment.ContextId, ""))
+	require.Equal(t, "saved-attachment", *before.Attachment.Id)
+	require.Equal(t, "10.0.0.10", *before.AddressBindings[0].IpAddress)
+	require.Equal(t, "02:50:56:00:00:01", *before.AddressBindings[0].MacAddress)
+	require.NoError(t, f.api.Get(ctx, client.ObjectKeyFromObject(status), status))
+	require.NotEmpty(t, status.GetAnnotations()[util.AnnotationRestoreEndTime])
+
+	// After restore the operator restarts in normal mode. Drive its port
+	// reconcile with only the host hint changed on the existing CR.
+	f.r.restoreMode = false
+	require.NoError(t, f.api.Get(ctx, req.NamespacedName, f.sp))
+	if f.sp.Annotations == nil {
+		f.sp.Annotations = make(map[string]string)
+	}
+	f.sp.Annotations[servicecommon.AnnotationESXHostName] = "first-host"
+	require.NoError(t, f.api.Update(ctx, f.sp))
+	_, err := f.r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	after := f.port(t)
+	require.Equal(t, "first-id", *after.Attachment.ContextId)
+	require.Equal(t, before.Id, after.Id)
+	require.Equal(t, before.Attachment.Id, after.Attachment.Id)
+	require.Equal(t, before.AddressBindings, after.AddressBindings)
+}
+
+func TestNodeDeletionInvalidatesOnlyCachedHost(t *testing.T) {
+	f := newHostDiscoveryFixture(t)
+	host, err := f.nodes.ResolveNodeByName("first-host")
+	require.NoError(t, err)
+	require.Equal(t, "first-id", *host.UniqueId)
+	calls := f.inventory.calls
+	n := &nodecontroller.NodeReconciler{Client: f.api, Service: f.nodes}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "first-host"}}
+	_, err = n.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	require.Empty(t, f.nodes.GetNodeByName("first-host"))
+	require.Equal(t, calls, f.inventory.calls)
+	f.inventory.hosts = []model.HostTransportNode{discoveredHost("first-host", "new-id")}
+	host, err = f.nodes.ResolveNodeByName("first-host")
+	require.NoError(t, err)
+	require.Equal(t, "new-id", *host.UniqueId)
 }

@@ -59,7 +59,7 @@ func TestDiscoveryColdHostPaginationAndLifecycle(t *testing.T) {
 	require.Len(t, b.calls, 2, "case-insensitive cache hit should not query NSX")
 
 	// A physical Node deletion invalidates only its cached representation.
-	require.NoError(t, s.SyncNodeStore("esx.example", true))
+	require.NoError(t, s.InvalidateHost("esx.example"))
 	require.Empty(t, s.GetNodeByName("esx.example"))
 	require.Nil(t, n.MarkedForDelete, "do not mutate an object held by a port reconciler")
 	n, err = s.ResolveNodeByName("esx.example")
@@ -216,7 +216,7 @@ func TestDiscoveryConcurrentRefreshLookupAndDeletion(t *testing.T) {
 			errs <- err
 		}()
 		go func() { defer wg.Done(); errs <- s.syncAllNodes() }()
-		go func() { defer wg.Done(); errs <- s.SyncNodeStore("host", true) }()
+		go func() { defer wg.Done(); errs <- s.InvalidateHost("host") }()
 	}
 	wg.Wait()
 	close(errs)
