@@ -110,7 +110,7 @@ func (handler EvaluateHandler) Reconcile(ctx context.Context, request transition
 	var validation DVPGValidationResult
 	var validationErr error
 	hasSourceDVPGs := len(findings.SourceTopologies) > 0
-	if inspectionErr == nil && hasSourceDVPGs {
+	if inspectionErr == nil && hasSourceDVPGs && len(findings.RequiredInputs) == 0 {
 		validation, validationErr = handler.DVPGValidator.Validate(ctx, string(resource.UID), request.Generation, findings.SourceTopologies)
 		findings.Problems = append(findings.Problems, validation.Problems...)
 		findings.Warnings = append(findings.Warnings, validation.Warnings...)
@@ -122,6 +122,21 @@ func (handler EvaluateHandler) Reconcile(ctx context.Context, request transition
 		reportDVPGValidation(DVPGValidationResult{}, inspectionErr, false, &request.Status.Conditions, request.Generation)
 		reportEvaluationPreview(inspection.Result{}, request.Status, request.Generation)
 		return transition.Result{}, logEvaluationFailure(ctx, "source network inspection failed; inspect NetworkInputsValidated", inspectionErr)
+	}
+	if len(findings.RequiredInputs) > 0 {
+		meta.SetStatusCondition(&request.Status.Conditions, metav1.Condition{
+			Type: ConditionDVPGConversionValidated, Status: metav1.ConditionUnknown,
+			Reason: "InputsRequired", Message: "Supply the required network inputs before DVPG validation",
+			ObservedGeneration: request.Generation,
+		})
+		reportEvaluationPreview(findings, request.Status, request.Generation)
+		if findings.LBSNAT != nil {
+			resource.Status.SourceLBProvider = api.LoadBalancerProvider("VSPHERE_FOUNDATION")
+		}
+		if len(findings.Problems) > 0 {
+			return transition.Result{}, fmt.Errorf("source network configuration is incompatible; inspect NetworkInputsValidated")
+		}
+		return transition.Result{Outcome: transition.OutcomeNeedsInput}, nil
 	}
 	reportDVPGValidation(validation, validationErr, hasSourceDVPGs, &request.Status.Conditions, request.Generation)
 	reportEvaluationPreview(findings, request.Status, request.Generation)
@@ -139,9 +154,6 @@ func (handler EvaluateHandler) Reconcile(ctx context.Context, request transition
 	}
 	if len(findings.Problems) > 0 {
 		return transition.Result{}, fmt.Errorf("source network configuration is incompatible; inspect NetworkInputsValidated")
-	}
-	if len(findings.RequiredInputs) > 0 {
-		return transition.Result{Outcome: transition.OutcomeNeedsInput}, nil
 	}
 	if len(findings.MissingZones) > 0 {
 		return transition.Result{Outcome: transition.OutcomeInProgress, RequeueAfter: 30 * time.Second}, nil

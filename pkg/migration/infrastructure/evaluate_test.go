@@ -73,11 +73,32 @@ func TestEvaluateHandlerWaitsForDHCPInputBeforeReservingSNAT(t *testing.T) {
 	result, err := handler.Reconcile(context.Background(), evaluationRequest(resource))
 	require.NoError(t, err)
 	require.Equal(t, transition.OutcomeNeedsInput, result.Outcome)
-	require.Equal(t, []inspection.Topology{topology}, validator.topologies)
-	require.True(t, meta.IsStatusConditionTrue(resource.Status.Conditions, ConditionDVPGConversionValidated))
+	require.Zero(t, validator.calls)
+	require.Equal(t, "InputsRequired", meta.FindStatusCondition(resource.Status.Conditions, ConditionDVPGConversionValidated).Reason)
 	require.Equal(t, 0, snat.calls)
 	require.Len(t, resource.Status.RequiredInputs, 1)
 	require.Empty(t, resource.Status.LBSNATIPAllocations)
+}
+
+func TestEvaluateMissingDHCPInputSkipsValidationForMixedTopology(t *testing.T) {
+	for _, validation := range []evaluationDVPGValidator{
+		{result: DVPGValidationResult{InProgress: true}},
+		{err: fmt.Errorf("validation unavailable")},
+	} {
+		resource := evaluationTransition()
+		handler := EvaluateHandler{Scope: evaluationScope{}, Inspector: evaluationInspector{result: inspection.Result{
+			SourceTopologies: []inspection.Topology{{PortGroupID: "resolved"}, {PortGroupID: "missing-dhcp"}},
+			RequiredInputs:   []api.RequiredInput{{FieldName: "spec.networkConfiguration.controlPlaneAndServiceDHCPNetworks", Description: "Supply DHCP range and gateway"}},
+		}}, DVPGValidator: &validation, SNAT: &evaluationSNAT{}}
+		result, err := handler.Reconcile(context.Background(), evaluationRequest(resource))
+		require.NoError(t, err)
+		require.Equal(t, transition.OutcomeNeedsInput, result.Outcome)
+		require.Zero(t, validation.calls)
+		require.Len(t, resource.Status.RequiredInputs, 1)
+		condition := meta.FindStatusCondition(resource.Status.Conditions, ConditionDVPGConversionValidated)
+		require.Equal(t, metav1.ConditionUnknown, condition.Status)
+		require.Equal(t, "InputsRequired", condition.Reason)
+	}
 }
 
 func TestEvaluateHandlerClearsOldFindingsWhenScopeDiscoveryFails(t *testing.T) {
