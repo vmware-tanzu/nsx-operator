@@ -37,11 +37,7 @@ func TestNamespaceControllerBlocksUnstagedWorkloadBeforeHandoff(t *testing.T) {
 		scheme.AddKnownTypeWithName(gv.WithKind("SupervisorNamespace"), &unstructured.Unstructured{})
 		scheme.AddKnownTypeWithName(gv.WithKind("SupervisorNamespaceList"), &unstructured.UnstructuredList{})
 	}
-	infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 1},
-		Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
-			LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, Phase: api.PhaseInfraTransitionComplete,
-			Conditions: []metav1.Condition{{Type: api.ConditionInfraTransitionComplete, Status: metav1.ConditionTrue, Reason: "Completed"}},
-		}}}
+	infra := readyStage1Transition()
 	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", UID: "batch-uid", Generation: 2},
 		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}},
 		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
@@ -57,7 +53,7 @@ func TestNamespaceControllerBlocksUnstagedWorkloadBeforeHandoff(t *testing.T) {
 	settings := &netop.NetworkSettings{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "tenant"}, Provider: netop.NetworkProviderVSphereDistributed}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "tenant", UID: "pod-uid"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.10"}}
-	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, batch).WithObjects(infra, batch, namespace, supervisorNamespace, pod, settings, network).Build()
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, batch).WithObjects(infra, batch, namespace, supervisorNamespace, pod, settings, network, preflightDependencyObjects(false)[0], preflightDependencyObjects(false)[2]).Build()
 	handoffs := 0
 	handler := transition.NamespaceExecuteHandler{
 		Staging: reservation.StagingObserver{Reader: kube},
@@ -76,7 +72,7 @@ func TestNamespaceControllerBlocksUnstagedWorkloadBeforeHandoff(t *testing.T) {
 	engine := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{
 		{Stage: transition.Namespaces, Action: api.ActionExecute}: handler,
 	}}
-	reconciler := Reconciler{Client: kube, APIReader: kube, Engine: engine, Stage: transition.Namespaces}
+	reconciler := Reconciler{Client: kube, APIReader: kube, Engine: engine, Stage: transition.Namespaces, TopologyDiscoverer: emptyTopologyDiscoverer()}
 	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: batch.Name}}
 	_, err := reconciler.Reconcile(ctx, request)
 	require.NoError(t, err)
