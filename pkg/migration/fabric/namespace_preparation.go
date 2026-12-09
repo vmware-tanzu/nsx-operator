@@ -62,6 +62,9 @@ func (p NamespacePreparation) Prepare(ctx context.Context, batch *api.NamespaceN
 	if p.Coordinator.Inspector == nil || p.Coordinator.Resolver == nil || p.Coordinator.Preparer == nil {
 		return InspectedPreparation{}, fmt.Errorf("namespace fabric inspection, resolver and preparer are required")
 	}
+	if p.Coordinator.Checkpoints == nil {
+		return InspectedPreparation{}, fmt.Errorf("namespace fabric preparation requires a durable checkpoint store")
+	}
 	reservations.TransitionUID = string(batch.UID)
 	reservations.ActionGeneration = batch.Generation
 	reservations.ComputeManagerID = liveStage1.Status.ResolvedSourceContext.NSXComputeManagerID

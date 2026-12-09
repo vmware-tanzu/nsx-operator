@@ -64,6 +64,13 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 		return reservationReadError(req, "PreparationCheckFailed", "Could not verify provider and preparation state",
 			fmt.Errorf("verifying provider and preparation state: %w", err))
 	}
+	if req.Stage1Transition != nil && req.Stage1Transition.Status != nil {
+		stage1Frontend := req.Stage1Transition.Status.LoadBalancerVPCPath
+		if state.Frontend.VPCPath != "" && state.Frontend.VPCPath != stage1Frontend {
+			return namespaceProviderError(req, "PreparationCheckFailed", fmt.Errorf("prepared frontend VPC %q differs from Stage 1 shared LB VPC %q", state.Frontend.VPCPath, stage1Frontend))
+		}
+		state.Frontend.VPCPath = stage1Frontend
+	}
 	if !state.Prepared && len(state.Targets) == 0 {
 		return reservationWait(req, "PreparationPending", "Waiting for target fabric and VDN mappings"), nil
 	}

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net"
 	"strings"
-	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -112,13 +111,15 @@ func (s NamespacePrepareStage) Check(ctx context.Context, req Request) (bool, er
 		preparationCondition(req, false, reason, message)
 		return false, nil
 	}
+	meta.SetStatusCondition(&req.Status.Conditions, metav1.Condition{Type: api.ConditionSubnetsDerived, Status: metav1.ConditionTrue,
+		Reason: "MappingsAndReservationsReady", Message: "Target Subnets, VDN mappings and protected reservations are ready", ObservedGeneration: req.Generation})
 	preparationCondition(req, true, "PreparationReady", "Target plan, VDN mappings and staging reservations are ready")
 	return true, nil
 }
 
 func validateNamespaceExecuteRequest(req Request) (*api.NamespaceNetworkTransition, error) {
 	batch, ok := req.Object.(*api.NamespaceNetworkTransition)
-	if !ok || batch == nil || req.Stage != Namespaces || req.Action != api.ActionExecute || req.Status == nil {
+	if !ok || batch == nil || batch.Status == nil || req.Stage != Namespaces || req.Action != api.ActionExecute || req.Status == nil || req.Status != &batch.Status.TransitionStatus {
 		return nil, fmt.Errorf("namespace preparation requires a namespace Execute request and status")
 	}
 	if batch.UID == "" || !batch.DeletionTimestamp.IsZero() || len(batch.Spec.Namespaces) == 0 || batch.Generation != req.Generation || batch.Spec.Action != api.ActionExecute {
@@ -133,7 +134,7 @@ func validateNamespaceExecuteRequest(req Request) (*api.NamespaceNetworkTransiti
 	stage1 := req.Stage1Transition.Status
 	project := strings.Trim(stage1.TargetNSXProjectPath, "/")
 	parts := strings.Split(project, "/")
-	if len(parts) != 4 || parts[0] != "orgs" || parts[1] == "" || parts[2] != "projects" || parts[3] == "" || !vpcInProject(stage1.PrimaryVPCPath, project) || !vpcInProject(stage1.LoadBalancerVPCPath, project) {
+	if stage1.TargetLBProvider != api.LoadBalancerProvider("NSX_LB") || len(parts) != 4 || parts[0] != "orgs" || parts[1] == "" || parts[2] != "projects" || parts[3] == "" || !vpcInProject(stage1.PrimaryVPCPath, project) || !vpcInProject(stage1.LoadBalancerVPCPath, project) {
 		return nil, fmt.Errorf("Stage 1 project, primary VPC and shared LB VPC handoff is invalid")
 	}
 	return batch, nil
@@ -166,7 +167,7 @@ func fabricCondition(req Request, ready bool, reason, message string) {
 }
 
 func retryableNamespaceStageError(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) || apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsServiceUnavailable(err) || apierrors.IsTooManyRequests(err) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsServiceUnavailable(err) || apierrors.IsTooManyRequests(err) {
 		return true
 	}
 	var n net.Error
@@ -174,17 +175,8 @@ func retryableNamespaceStageError(err error) bool {
 	return errors.As(err, &n) && (n.Timeout() || n.Temporary()) //nolint:staticcheck // Some transports still implement this contract.
 }
 
-// NamespaceExecutePipeline is the safe default until cutover and its live dependencies are installed.
-type NamespaceExecutePipeline struct{ Preparation NamespacePrepareStage }
-
-func (p NamespaceExecutePipeline) Reconcile(ctx context.Context, req Request) (Result, error) {
-	_, err := p.Preparation.Check(ctx, req)
-	if err != nil {
-		if retryableNamespaceStageError(err) {
-			preparationCondition(req, false, "PreparationRetrying", "A temporary preparation dependency error will be retried")
-			return Result{Outcome: OutcomeInProgress, RequeueAfter: 10 * time.Second}, nil
-		}
-		return Result{}, err
-	}
-	return Result{Outcome: OutcomeInProgress, RequeueAfter: 15 * time.Second}, nil
+// NamespaceExecutePipeline rechecks preparation before every cutover attempt.
+type NamespaceExecutePipeline struct {
+	Preparation NamespacePrepareStage
+	Cutover     NamespaceCutoverStage
 }

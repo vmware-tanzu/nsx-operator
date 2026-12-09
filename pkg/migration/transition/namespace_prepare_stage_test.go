@@ -19,6 +19,16 @@ import (
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 )
 
+type fabricGateFunc func(context.Context, Request, *api.NamespaceNetworkTransition) (bool, string, error)
+
+func (f fabricGateFunc) PrepareFabric(c context.Context, r Request, b *api.NamespaceNetworkTransition) (bool, string, error) {
+	return f(c, r, b)
+}
+
+var readyFabric = fabricGateFunc(func(context.Context, Request, *api.NamespaceNetworkTransition) (bool, string, error) {
+	return true, "", nil
+})
+
 type targetGateFunc func(context.Context, Request, *api.NamespaceNetworkTransition) (bool, string, error)
 
 func (f targetGateFunc) CheckTargetAndPlan(c context.Context, r Request, b *api.NamespaceNetworkTransition) (bool, string, error) {
@@ -39,7 +49,7 @@ func (f reservationGateFunc) VerifyStagedReservations(c context.Context, r Reque
 
 func prepareStageRequest() Request {
 	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", UID: types.UID("batch-uid"), Generation: 3}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 3, Phase: api.PhaseExecuting}}}
-	cp := &api.ControlPlaneNetworkTransition{Status: &api.ControlPlaneNetworkTransitionStatus{TargetNSXProjectPath: "/orgs/default/projects/p", PrimaryVPCPath: "/orgs/default/projects/p/vpcs/primary", LoadBalancerVPCPath: "/orgs/default/projects/p/vpcs/lb"}}
+	cp := &api.ControlPlaneNetworkTransition{Status: &api.ControlPlaneNetworkTransitionStatus{TargetNSXProjectPath: "/orgs/default/projects/p", TargetLBProvider: api.LoadBalancerProvider("NSX_LB"), PrimaryVPCPath: "/orgs/default/projects/p/vpcs/primary", LoadBalancerVPCPath: "/orgs/default/projects/p/vpcs/lb"}}
 	return Request{Stage: Namespaces, Action: api.ActionExecute, Generation: 3, Object: batch, Status: &batch.Status.TransitionStatus, Stage1Transition: cp}
 }
 
@@ -49,6 +59,7 @@ func TestNamespacePreparationGateOrderAndRetry(t *testing.T) {
 			req := prepareStageRequest()
 			calls := []string{}
 			stage := NamespacePrepareStage{
+				Fabric: readyFabric,
 				Target: targetGateFunc(func(context.Context, Request, *api.NamespaceNetworkTransition) (bool, string, error) {
 					calls = append(calls, "target")
 					return stop != 0, "waiting", nil
@@ -94,7 +105,7 @@ func TestNamespacePreparationRejectsStaleAndInvalidHandoff(t *testing.T) {
 }
 func TestNamespacePreparationTransientErrorPreservesExecution(t *testing.T) {
 	req := prepareStageRequest()
-	stage := NamespaceExecutePipeline{Preparation: NamespacePrepareStage{Target: targetGateFunc(func(context.Context, Request, *api.NamespaceNetworkTransition) (bool, string, error) {
+	stage := NamespaceExecutePipeline{Preparation: NamespacePrepareStage{Fabric: readyFabric, Target: targetGateFunc(func(context.Context, Request, *api.NamespaceNetworkTransition) (bool, string, error) {
 		return false, "", apierrors.NewServiceUnavailable("temporary")
 	})}}
 	result, err := stage.Reconcile(context.Background(), req)

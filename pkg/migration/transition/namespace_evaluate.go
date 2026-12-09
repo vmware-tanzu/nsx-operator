@@ -346,14 +346,14 @@ func (h NamespaceEvaluate) validate(ctx context.Context, req Request) (Result, e
 			var notFound *sdkerrors.NotFound
 			var notFoundValue sdkerrors.NotFound
 			if !errors.As(getErr, &notFound) && !errors.As(getErr, &notFoundValue) {
-				setPreviewCondition(req.Status, req.Generation, metav1.ConditionFalse, "SourceValidationFailed", fmt.Sprintf("reading NSX VALIDATION workflow for VDN %q failed", network.VDNName))
+				setPreviewCondition(req.Status, req.Generation, metav1.ConditionFalse, "SourceValidationFailed", fmt.Sprintf("reading NSX VALIDATION workflow for VDN %q failed: %v", network.VDNName, getErr))
 				return Result{}, fmt.Errorf("reading source-only NSX VALIDATION for VDN %q: %w", network.VDNName, getErr)
 			}
 			if err := migrationstatus.RecordWorkflow(req.Status, api.NSXWorkflowStatus{VDNName: network.VDNName, WorkflowID: workflowID}); err != nil {
 				return Result{}, fmt.Errorf("checkpointing source validation workflow for VDN %q: %w", network.VDNName, err)
 			}
 			if err := putNamespaceValidationWorkflow(ctx, workflowClient, request); err != nil {
-				setPreviewCondition(req.Status, req.Generation, metav1.ConditionFalse, "SourceValidationFailed", fmt.Sprintf("NSX VALIDATION request for VDN %q failed", network.VDNName))
+				setPreviewCondition(req.Status, req.Generation, metav1.ConditionFalse, "SourceValidationFailed", fmt.Sprintf("NSX VALIDATION request for VDN %q failed: %v", network.VDNName, err))
 				return Result{}, fmt.Errorf("creating source-only NSX VALIDATION for VDN %q: %w", network.VDNName, err)
 			}
 			setPreviewCondition(req.Status, req.Generation, metav1.ConditionFalse, "SourceValidationInProgress", fmt.Sprintf("NSX VALIDATION for VDN %q was submitted", network.VDNName))
@@ -388,7 +388,7 @@ func (h NamespaceEvaluate) validate(ctx context.Context, req Request) (Result, e
 		if ptr.Deref(workflowStatus.DesiredState, "") != desiredState || ptr.Deref(workflowStatus.VdsRef, "") != vdsRef {
 			request.Revision = workflowStatus.Revision
 			if err := putNamespaceValidationWorkflow(ctx, workflowClient, request); err != nil {
-				setPreviewCondition(req.Status, req.Generation, metav1.ConditionFalse, "SourceValidationFailed", fmt.Sprintf("updating NSX VALIDATION request for VDN %q failed", network.VDNName))
+				setPreviewCondition(req.Status, req.Generation, metav1.ConditionFalse, "SourceValidationFailed", fmt.Sprintf("updating NSX VALIDATION request for VDN %q failed: %v", network.VDNName, err))
 				return Result{}, fmt.Errorf("updating source-only NSX VALIDATION for VDN %q at revision %d: %w", network.VDNName, *workflowStatus.Revision, err)
 			}
 			setPreviewCondition(req.Status, req.Generation, metav1.ConditionFalse, "SourceValidationInProgress", fmt.Sprintf("NSX VALIDATION for VDN %q was submitted", network.VDNName))
@@ -410,12 +410,12 @@ func (h NamespaceEvaluate) validate(ctx context.Context, req Request) (Result, e
 		}
 		results, err := workflowClient.ListValidationResults(ctx, workflowID, 1000)
 		if err != nil {
-			setPreviewCondition(req.Status, req.Generation, metav1.ConditionFalse, "SourceValidationFailed", fmt.Sprintf("reading NSX VALIDATION results for VDN %q failed", network.VDNName))
+			setPreviewCondition(req.Status, req.Generation, metav1.ConditionFalse, "SourceValidationFailed", fmt.Sprintf("reading NSX VALIDATION results for VDN %q failed: %v", network.VDNName, err))
 			return Result{}, fmt.Errorf("listing source-only NSX validation results for VDN %q: %w", network.VDNName, err)
 		}
 		previewByVDN[network.VDNName], err = auditDVPGValidationResults(network, results)
 		if err != nil {
-			setPreviewCondition(req.Status, req.Generation, metav1.ConditionFalse, "SourceValidationFailed", fmt.Sprintf("NSX VALIDATION results for VDN %q are incomplete or contain errors", network.VDNName))
+			setPreviewCondition(req.Status, req.Generation, metav1.ConditionFalse, "SourceValidationFailed", fmt.Sprintf("NSX VALIDATION results for VDN %q are incomplete or contain errors: %v", network.VDNName, err))
 			return Result{}, err
 		}
 	}

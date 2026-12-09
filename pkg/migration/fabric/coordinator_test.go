@@ -160,7 +160,7 @@ func TestInspectAndPrepareNamespacesUsesInspectorBeforeFabric(t *testing.T) {
 	coordinator := PreparationCoordinator{
 		Inspector: inspector, Resolver: resolver, Preparer: preparer, Checkpoints: &coordinatorCheckpointStoreStub{},
 	}
-	options := PreparationOptions{TransitionUID: "transition-uid", ActionGeneration: 4, ProjectPath: "/orgs/o/projects/p/"}
+	options := PreparationOptions{ComputeManagerID: "compute-manager", TransitionUID: "transition-uid", ActionGeneration: 4, ProjectPath: "/orgs/o/projects/p/"}
 	result, err := coordinator.InspectAndPrepareNamespaces(context.Background(), []string{"tenant"}, nil, options)
 	require.NoError(t, err)
 	require.True(t, result.Ready)
@@ -188,7 +188,7 @@ func TestPrepareInspectedUsesMergedTargetIdentityFromGroup(t *testing.T) {
 		Checkpoints: &coordinatorCheckpointStoreStub{},
 	}
 	_, err := coordinator.PrepareInspected(context.Background(), inspection.Result{Networks: []inspection.Network{first, second}},
-		PreparationOptions{TransitionUID: "transition-uid", ActionGeneration: 4, ProjectPath: "/orgs/o/projects/p"})
+		PreparationOptions{ComputeManagerID: "compute-manager", TransitionUID: "transition-uid", ActionGeneration: 4, ProjectPath: "/orgs/o/projects/p"})
 	require.NoError(t, err)
 	require.Len(t, resolver.requests, 1)
 	require.Equal(t, "custom-tgw", resolver.requests[0].TGWID)
@@ -198,14 +198,14 @@ func TestPrepareInspectedUsesMergedTargetIdentityFromGroup(t *testing.T) {
 func TestPrepareInspectedSharesBlockForVDNsOnSameDVPG(t *testing.T) {
 	first := coordinatorNetwork("vdn-a", "192.0.2.0/24", "192.0.2.10", "192.0.2.20", "")
 	second := coordinatorNetwork("vdn-b", "192.0.2.0/24", "192.0.2.30", "192.0.2.40", "vdn-a")
-	shared := inspection.Topology{VCenterUUID: "vc-shared", PortGroupID: "dvpg-shared", SwitchUUID: "switch", ZoneIDs: []string{"zone-a"}}
+	shared := inspection.Topology{VCenterUUID: "vc-shared", PortGroupID: "dvpg-shared", SwitchID: "dvs-1", SwitchUUID: "switch", ZoneIDs: []string{"zone-a"}}
 	first.Source.Topologies = []inspection.Topology{shared}
 	second.Source.Topologies = []inspection.Topology{shared}
 	resolver := &coordinatorResolverStub{identities: FrozenIdentities{TGWID: "tgw", ProfileID: "profile", VPCID: "vpc"}}
 	preparer := &coordinatorPreparerStub{}
 	coordinator := PreparationCoordinator{Resolver: resolver, Preparer: preparer, Checkpoints: &coordinatorCheckpointStoreStub{}}
 	result, err := coordinator.PrepareInspected(context.Background(), inspection.Result{Networks: []inspection.Network{first, second}},
-		PreparationOptions{TransitionUID: "transition-uid", ActionGeneration: 4, ProjectPath: "/orgs/o/projects/p"})
+		PreparationOptions{ComputeManagerID: "compute-manager", TransitionUID: "transition-uid", ActionGeneration: 4, ProjectPath: "/orgs/o/projects/p"})
 	require.NoError(t, err)
 	require.True(t, result.Ready)
 	require.Len(t, result.Networks, 2)
@@ -263,7 +263,7 @@ func TestCoordinatorUsesCompleteProfileBlocksForIdentityAndIncrementalPrepare(t 
 		coordinatorNetwork("vdn-a", "192.0.2.0/24", "192.0.2.10", "192.0.2.30", ""),
 		coordinatorNetwork("vdn-b", "198.51.100.0/24", "198.51.100.10", "198.51.100.30", "vdn-a"),
 	}}
-	options := PreparationOptions{TransitionUID: "transition-uid", ActionGeneration: 4, ProjectPath: "/orgs/o/projects/p"}
+	options := PreparationOptions{ComputeManagerID: "compute-manager", TransitionUID: "transition-uid", ActionGeneration: 4, ProjectPath: "/orgs/o/projects/p"}
 
 	var result InspectedPreparation
 	var err error
@@ -316,7 +316,7 @@ func TestCoordinatorRestoresCheckpointedIdentitiesOnRetry(t *testing.T) {
 	checkpoints := &coordinatorCheckpointStoreStub{}
 	coordinator := PreparationCoordinator{Resolver: resolver, Preparer: preparer, Checkpoints: checkpoints}
 	inspected := inspection.Result{Networks: []inspection.Network{coordinatorNetwork("vdn-a", "192.0.2.0/24", "192.0.2.10", "192.0.2.30", "")}}
-	options := PreparationOptions{TransitionUID: "transition-uid", ActionGeneration: 4, ProjectPath: "/orgs/o/projects/p"}
+	options := PreparationOptions{ComputeManagerID: "compute-manager", TransitionUID: "transition-uid", ActionGeneration: 4, ProjectPath: "/orgs/o/projects/p"}
 
 	_, err := coordinator.PrepareInspected(ctx, inspected, options)
 	require.NoError(t, err)
@@ -334,7 +334,7 @@ func TestCoordinatorExpandsSharedBlockAcrossTransitions(t *testing.T) {
 	profiles := &chainProfile{}
 	service := chainService(&chainTGW{}, blocks, profiles, &chainVPC{}, &chainAttachment{})
 	coordinator := PreparationCoordinator{Resolver: service, Preparer: service, Checkpoints: &coordinatorCheckpointStoreStub{}}
-	options := PreparationOptions{TransitionUID: "first", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p", NamespaceUID: "ns1", VIPRanges: []IPRange{{"192.0.2.35", "192.0.2.35"}}, AcceptedSNATIP: "192.0.2.36", ReservationsComplete: true}
+	options := PreparationOptions{ComputeManagerID: "compute-manager", TransitionUID: "first", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p", NamespaceUID: "ns1", VIPRanges: []IPRange{{"192.0.2.35", "192.0.2.35"}}, AcceptedSNATIP: "192.0.2.36", ReservationsComplete: true}
 	first := coordinatorNetwork("first", "192.0.2.0/24", "192.0.2.10", "192.0.2.20", "")
 	first.Target.VDSUUIDs = []string{"switch", "switch-b"}
 	prepare := func(network inspection.Network) InspectedPreparation {
@@ -371,7 +371,7 @@ func TestCoordinatorExpandsSharedBlockAcrossTransitions(t *testing.T) {
 	prepare(second)
 	require.Equal(t, writes, blocks.writes)
 	second.Addressing.Gateway = netip.MustParseAddr("192.0.2.2")
-	_, err = coordinator.PrepareInspected(ctx, inspection.Result{Networks: []inspection.Network{second}}, PreparationOptions{TransitionUID: "third", ActionGeneration: 1, ProjectPath: options.ProjectPath})
+	_, err = coordinator.PrepareInspected(ctx, inspection.Result{Networks: []inspection.Network{second}}, PreparationOptions{ComputeManagerID: "compute-manager", TransitionUID: "third", ActionGeneration: 1, ProjectPath: options.ProjectPath})
 	var conflict *ConflictError
 	require.ErrorAs(t, err, &conflict)
 	require.Equal(t, writes, blocks.writes)
@@ -382,7 +382,7 @@ func TestCoordinatorSharesBlockForDifferentDVPGsOnSameVLAN(t *testing.T) {
 	second := coordinatorNetwork("second", "192.0.2.0/24", "192.0.2.30", "192.0.2.40", "")
 	preparer := &coordinatorPreparerStub{}
 	coordinator := PreparationCoordinator{Resolver: &coordinatorResolverStub{identities: FrozenIdentities{TGWID: "tgw", ProfileID: "profile", VPCID: "vpc"}}, Preparer: preparer, Checkpoints: &coordinatorCheckpointStoreStub{}}
-	result, err := coordinator.PrepareInspected(context.Background(), inspection.Result{Networks: []inspection.Network{first, second}}, PreparationOptions{TransitionUID: "one", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p"})
+	result, err := coordinator.PrepareInspected(context.Background(), inspection.Result{Networks: []inspection.Network{first, second}}, PreparationOptions{ComputeManagerID: "compute-manager", TransitionUID: "one", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p"})
 	require.NoError(t, err)
 	require.True(t, result.Ready)
 	require.Len(t, preparer.blockRequests, 1)
@@ -396,7 +396,7 @@ func TestCoordinatorSharesScopeAcrossDifferentVDSSpans(t *testing.T) {
 	first.Target.VDSUUIDs = []string{"switch", "switch-b"}
 	preparer := &coordinatorPreparerStub{}
 	coordinator := PreparationCoordinator{Resolver: &coordinatorResolverStub{identities: FrozenIdentities{TGWID: "tgw", ProfileID: "profile", VPCID: "vpc"}}, Preparer: preparer, Checkpoints: &coordinatorCheckpointStoreStub{}}
-	options := PreparationOptions{TransitionUID: "one", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p"}
+	options := PreparationOptions{ComputeManagerID: "compute-manager", TransitionUID: "one", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p"}
 	result, err := coordinator.PrepareInspected(context.Background(), inspection.Result{Networks: []inspection.Network{first, second}}, options)
 	require.NoError(t, err)
 	require.True(t, result.Ready)
@@ -420,7 +420,7 @@ func TestCoordinatorMergesSharedBlockAcrossGroupsBeforeWrite(t *testing.T) {
 	first := coordinatorNetwork("first", "192.0.2.0/24", "192.0.2.10", "192.0.2.20", "")
 	second := coordinatorNetwork("second", "192.0.2.0/24", "192.0.2.30", "192.0.2.40", "")
 	first.Target.VDSUUIDs = []string{"switch", "switch-b"}
-	options := PreparationOptions{TransitionUID: "batch", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p"}
+	options := PreparationOptions{ComputeManagerID: "compute-manager", TransitionUID: "batch", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p"}
 	var result InspectedPreparation
 	for i := 0; i < 30; i++ {
 		var err error
@@ -458,7 +458,7 @@ func TestCoordinatorRejectsConflictingCheckpointsForSharedVPC(t *testing.T) {
 	store := &coordinatorCheckpointStoreStub{}
 	preparer := &coordinatorPreparerStub{}
 	coordinator := PreparationCoordinator{Resolver: &coordinatorResolverStub{identities: FrozenIdentities{TGWID: "tgw", ProfileID: "profile", VPCID: "vpc"}}, Preparer: preparer, Checkpoints: store}
-	options := PreparationOptions{TransitionUID: "batch", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p"}
+	options := PreparationOptions{ComputeManagerID: "compute-manager", TransitionUID: "batch", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p"}
 	_, err := coordinator.PrepareInspected(ctx, inspection.Result{Networks: []inspection.Network{first, second}}, options)
 	require.NoError(t, err)
 	require.Len(t, store.items, 2)
@@ -484,7 +484,7 @@ func TestCoordinatorDoesNotSaveConflictingNewCheckpoint(t *testing.T) {
 	store := &coordinatorCheckpointStoreStub{}
 	preparer := &coordinatorPreparerStub{}
 	coordinator := PreparationCoordinator{Resolver: &sequenceIdentityResolver{}, Preparer: preparer, Checkpoints: store}
-	_, err := coordinator.PrepareInspected(context.Background(), inspection.Result{Networks: []inspection.Network{first, second}}, PreparationOptions{TransitionUID: "batch", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p"})
+	_, err := coordinator.PrepareInspected(context.Background(), inspection.Result{Networks: []inspection.Network{first, second}}, PreparationOptions{ComputeManagerID: "compute-manager", TransitionUID: "batch", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p"})
 	require.ErrorContains(t, err, "conflicting checkpointed fabric identities")
 	require.Len(t, store.items, 1)
 	require.Equal(t, 1, store.saves)
@@ -509,7 +509,7 @@ func TestCoordinatorSharesGatewayAcrossVPCs(t *testing.T) {
 	first.Target.VPCID = "vpc-a"
 	second.Target.VPCID = "vpc-b"
 	second.Target.VDSUUIDs = []string{"switch", "switch-b"}
-	options := PreparationOptions{TransitionUID: "batch", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p"}
+	options := PreparationOptions{ComputeManagerID: "compute-manager", TransitionUID: "batch", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p"}
 	var result InspectedPreparation
 	for i := 0; i < 40; i++ {
 		var err error
@@ -539,7 +539,7 @@ func TestCoordinatorRejectsDifferentZoneSpansForSharedGateway(t *testing.T) {
 	resolver := &coordinatorResolverStub{identities: FrozenIdentities{TGWID: "tgw", ProfileID: "profile", VPCID: "vpc"}}
 	preparer := &coordinatorPreparerStub{}
 	coordinator := PreparationCoordinator{Resolver: resolver, Preparer: preparer, Checkpoints: &coordinatorCheckpointStoreStub{}}
-	_, err := coordinator.PrepareInspected(context.Background(), inspection.Result{Networks: []inspection.Network{first, second}}, PreparationOptions{TransitionUID: "batch", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p"})
+	_, err := coordinator.PrepareInspected(context.Background(), inspection.Result{Networks: []inspection.Network{first, second}}, PreparationOptions{ComputeManagerID: "compute-manager", TransitionUID: "batch", ActionGeneration: 1, ProjectPath: "/orgs/o/projects/p"})
 	require.ErrorContains(t, err, "transit gateway tgw has conflicting zone spans")
 	require.Empty(t, preparer.blockRequests)
 	require.Empty(t, preparer.requests)
@@ -553,7 +553,7 @@ func coordinatorNetwork(vdn, cidr, start, end, sharedWith string) inspection.Net
 	}
 	return inspection.Network{
 		Source: inspection.Source{VDNName: vdn, VLANID: &vlan, Topologies: []inspection.Topology{{
-			VCenterUUID: "vc", PortGroupID: "dvportgroup-" + vdn, SwitchUUID: "switch", ZoneIDs: []string{"zone-a"},
+			VCenterUUID: "vc", PortGroupID: "dvportgroup-" + vdn, SwitchID: "dvs-1", SwitchUUID: "switch", ZoneIDs: []string{"zone-a"},
 		}}},
 		Addressing: inspection.Addressing{CIDR: prefix, Gateway: prefix.Addr().Next(), Ranges: []api.IPAddressRange{{Start: start, End: end}}},
 		Target: inspection.TargetDecision{
@@ -567,7 +567,7 @@ func TestBlockPlansMergeConnectedDVPGs(t *testing.T) {
 	b := coordinatorNetwork("b", "192.0.2.0/24", "192.0.2.30", "192.0.2.40", "")
 	a.Source.Topologies = []inspection.Topology{{VCenterUUID: "vc", PortGroupID: "one"}, {VCenterUUID: "vc", PortGroupID: "two"}}
 	b.Source.Topologies = []inspection.Topology{{VCenterUUID: "vc", PortGroupID: "two"}, {VCenterUUID: "vc", PortGroupID: "three"}}
-	options := PreparationOptions{TransitionUID: "uid", ActionGeneration: 1}
+	options := PreparationOptions{ComputeManagerID: "compute-manager", TransitionUID: "uid", ActionGeneration: 1}
 	plans, err := buildDVPGBlockPlans([]inspection.Network{a, b}, options)
 	require.NoError(t, err)
 	require.Len(t, plans, 1)

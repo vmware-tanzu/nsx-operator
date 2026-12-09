@@ -300,6 +300,9 @@ func TestNamespaceEvaluateReconcileRejectsInvalidNSXScopeAndDVPGResults(t *testi
 			require.NotNil(t, condition)
 			require.Equal(t, metav1.ConditionFalse, condition.Status)
 			require.Equal(t, "SourceValidationFailed", condition.Reason)
+			if tc.name != "unexpected VPC path" {
+				require.Contains(t, condition.Message, tc.wantError)
+			}
 		})
 	}
 }

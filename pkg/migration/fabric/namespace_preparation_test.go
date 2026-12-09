@@ -24,7 +24,7 @@ func TestNamespacePreparationRequiresCheckpointStoreAndReusesItsIdentities(t *te
 		Spec:   api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}},
 		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 2}}}
 	stage1 := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, UID: "infra-uid", Generation: 1},
-		Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, ObservedGeneration: 1, Phase: api.PhaseInfraTransitionComplete}, TargetNSXProjectPath: "/orgs/default/projects/p"}}
+		Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, ObservedGeneration: 1, Phase: api.PhaseInfraTransitionComplete}, ResolvedSourceContext: &api.ResolvedSourceContext{NSXComputeManagerID: "compute-manager"}, TargetNSXProjectPath: "/orgs/default/projects/p"}}
 	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(batch).WithObjects(batch, stage1).Build()
 	inspector := &coordinatorInspectorStub{result: inspection.Result{Networks: []inspection.Network{coordinatorNetwork("vdn-a", "192.0.2.0/24", "192.0.2.10", "192.0.2.30", "")}}}
 	resolver := &coordinatorResolverStub{identities: FrozenIdentities{TGWID: "tgw", ProfileID: "profile", VPCID: "vpc"}}

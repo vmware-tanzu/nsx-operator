@@ -30,10 +30,17 @@ func SetupWithManager(mgr ctrl.Manager) error {
 // namespace preflight and action handlers. A nil discoverer intentionally
 // blocks namespace actions and emits an error until discovery is implemented.
 func SetupWithManagerAndTopologyDiscoverer(mgr ctrl.Manager, discoverer topology.Discoverer) error {
+	return SetupWithManagerAndNamespaceExecution(mgr, discoverer, transition.NamespaceExecutePipeline{})
+}
+
+// SetupWithManagerAndNamespaceExecution allows the owning WBS integrations to
+// provide live, level-driven preparation and cutover implementations. The
+// default setup passes empty gates and remains safely pending.
+func SetupWithManagerAndNamespaceExecution(mgr ctrl.Manager, discoverer topology.Discoverer, pipeline transition.NamespaceExecutePipeline) error {
 	reader := mgr.GetAPIReader()
 	service := migrationservice.NewService()
 	engine := newEngine(reader, service)
-	pipeline := configureNamespacePreparation(transition.NamespaceExecutePipeline{}, reader, mgr.GetClient(), service, discoverer)
+	pipeline = configureNamespacePreparation(pipeline, reader, mgr.GetClient(), service, discoverer)
 	engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionExecute}] = pipeline
 	engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionEvaluate}] = transition.EvaluateInputs{
 		Discovery: transition.NamespaceTopologyDHCPDiscovery{},
@@ -62,10 +69,16 @@ func SetupWithEvaluateHandlerAndTopologyDiscoverer(mgr ctrl.Manager, evaluate tr
 }
 
 func SetupWithSharedNSX(mgr ctrl.Manager, evaluate transition.Handler, discoverer topology.Discoverer, service *migrationservice.Service) error {
+	return SetupWithSharedNSXAndNamespaceExecution(mgr, evaluate, discoverer, service, transition.NamespaceExecutePipeline{})
+}
+
+// SetupWithSharedNSXAndNamespaceExecution registers production collaborators,
+// including the WBS 1.4.7 and 1.4.8 verification implementations when available.
+func SetupWithSharedNSXAndNamespaceExecution(mgr ctrl.Manager, evaluate transition.Handler, discoverer topology.Discoverer, service *migrationservice.Service, pipeline transition.NamespaceExecutePipeline) error {
 	if evaluate == nil || service == nil {
 		return fmt.Errorf("infrastructure Evaluate handler and NSX service are required")
 	}
-	return setupWithSharedNSX(mgr, evaluate, discoverer, service, func(r *controllers.Reconciler) error {
+	return setupWithSharedNSXAndNamespaceExecution(mgr, evaluate, discoverer, service, pipeline, func(r *controllers.Reconciler) error {
 		return r.SetupWithManager(mgr)
 	})
 }
@@ -83,9 +96,13 @@ func setupWithEvaluateAndTopology(mgr ctrl.Manager, evaluate transition.Handler,
 }
 
 func setupWithSharedNSX(mgr ctrl.Manager, evaluate transition.Handler, discoverer topology.Discoverer, service *migrationservice.Service, register func(*controllers.Reconciler) error) error {
+	return setupWithSharedNSXAndNamespaceExecution(mgr, evaluate, discoverer, service, transition.NamespaceExecutePipeline{}, register)
+}
+
+func setupWithSharedNSXAndNamespaceExecution(mgr ctrl.Manager, evaluate transition.Handler, discoverer topology.Discoverer, service *migrationservice.Service, pipeline transition.NamespaceExecutePipeline, register func(*controllers.Reconciler) error) error {
 	reader := mgr.GetAPIReader()
 	engine := newEngineWithEvaluate(reader, service, evaluate)
-	engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionExecute}] = configureNamespacePreparation(transition.NamespaceExecutePipeline{}, reader, mgr.GetClient(), service, discoverer)
+	engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionExecute}] = configureNamespacePreparation(pipeline, reader, mgr.GetClient(), service, discoverer)
 	engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionEvaluate}] = transition.EvaluateInputs{
 		Discovery: transition.NamespaceTopologyDHCPDiscovery{},
 		Preflight: transition.NamespaceWorkloadCompatibility{Reader: reader},
@@ -110,6 +127,24 @@ func configureNamespacePreparation(pipeline transition.NamespaceExecutePipeline,
 		pipeline.Preparation.Reservations = transition.NamespaceStagingGate{Observer: reservation.StagingObserver{
 			Reader:         reader,
 			VIPAllocations: reservation.NSXVIPAllocationReader{Client: service.Client},
+		}}
+	}
+	if pipeline.Cutover.Verification == nil {
+		pipeline.Cutover.Verification = transition.NamespaceVerification{}
+	}
+	if pipeline.Cutover.Transfers == nil {
+		pipeline.Cutover.Transfers = transition.NamespaceTransferObserver{
+			Read: transition.NamespaceTransferInventory{Reader: reader}.ReadSnapshot,
+		}
+	}
+	if pipeline.Cutover.Providers == nil {
+		pipeline.Cutover.Providers = transition.NamespaceProviderCoordinator{Handler: transition.NamespaceExecuteHandler{
+			Staging: reservation.StagingObserver{
+				Reader:         reader,
+				VIPAllocations: reservation.NSXVIPAllocationReader{Client: service.Client},
+			},
+			ReadState: transition.NamespaceCutoverStateReader{Reader: reader}.Read,
+			Writer:    writer,
 		}}
 	}
 	return pipeline

@@ -46,14 +46,17 @@ func PublishNamespaceExecutionPreview(batch *api.NamespaceNetworkTransition, gen
 	if !namespacePreviewMatchesExecute(previous, generation) || actual.Generation != previous.Generation || previous.ReviewRevision < 1 {
 		return false, fmt.Errorf("cannot compare stale or unversioned namespace evaluation previews")
 	}
+	actual = actual.DeepCopy()
 	actual.ReviewRevision = previous.ReviewRevision
 	actual.ReviewRequired = false
 	actual.MaterialChanges = CompareNamespaceTargetResources(previous.Networks, actual.Networks)
 	if len(actual.MaterialChanges) != 0 {
-		batch.Status.EvaluationPreview = actual
-		if err := RequireNamespacePreviewReview(batch, generation); err != nil {
+		candidate := batch.DeepCopy()
+		candidate.Status.EvaluationPreview = actual
+		if err := RequireNamespacePreviewReview(candidate, generation); err != nil {
 			return false, err
 		}
+		batch.Status.EvaluationPreview = candidate.Status.EvaluationPreview
 		return true, nil
 	}
 	batch.Status.EvaluationPreview = actual
@@ -133,7 +136,7 @@ func CompareNamespaceTargetResources(previous, current []api.NamespaceNetworkPre
 		for _, old := range oldResources {
 			found := false
 			for i, current := range newResources {
-				validationChanged := key.kind == "VPC" && strings.HasPrefix(old.Reason, "Target validation:") && strings.HasPrefix(current.Reason, "Target validation:") && old.Reason != current.Reason
+				validationChanged := key.kind == "VPC" && (strings.HasPrefix(old.Reason, "Target validation:") || strings.HasPrefix(current.Reason, "Target validation:")) && old.Reason != current.Reason
 				if !matched[i] && old.Decision == current.Decision && old.Name == current.Name && old.Path == current.Path && !validationChanged {
 					matched[i], found = true, true
 					break

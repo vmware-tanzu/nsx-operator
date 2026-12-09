@@ -225,6 +225,12 @@ func TestSetupWithEvaluateHandlerOnlyReplacesInfrastructureEvaluate(t *testing.T
 	require.NoError(t, setupWithEvaluateHandler(mgr, handler, func(r *controllers.Reconciler) error {
 		require.Same(t, handler, r.Engine.Handlers[transition.Key{Stage: transition.Infrastructure, Action: api.ActionEvaluate}])
 		require.IsType(t, transition.EvaluateInputs{}, r.Engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionEvaluate}])
+		pipeline, ok := r.Engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionExecute}].(transition.NamespaceExecutePipeline)
+		require.True(t, ok)
+		require.IsType(t, transition.NamespaceTargetPlanGate{}, pipeline.Preparation.Target)
+		require.IsType(t, namespaceMapping{}, pipeline.Preparation.Mappings)
+		require.IsType(t, transition.NamespaceTransferObserver{}, pipeline.Cutover.Transfers)
+		require.IsType(t, transition.NamespaceProviderCoordinator{}, pipeline.Cutover.Providers)
 		if r.Stage == transition.Infrastructure {
 			require.NotNil(t, r.EvaluateResources)
 		} else {

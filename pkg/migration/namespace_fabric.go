@@ -7,12 +7,13 @@ import (
 	"context"
 	"fmt"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/fabric"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/reservation"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/transition"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/migration"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 type runtimeNamespaceFabric struct {

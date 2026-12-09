@@ -220,11 +220,14 @@ func (e *Engine) Reconcile(ctx context.Context, req Request) (Result, error) {
 			want := strconv.FormatInt(preview.ReviewRevision, 10)
 			got := batch.GetAnnotations()[api.AnnotationReviewedPreviewRevision]
 			if got != want {
+				updateRollbackCheckpoint(req)
+				req.Status.LastAction = req.Action
+				req.Status.ActionGeneration = req.Generation
 				req.Status.Phase = api.PhaseReviewRequired
 				req.Status.ActionState = api.ActionStateRunning
 				meta.SetStatusCondition(&req.Status.Conditions, ReviewCondition(req.Generation, true, preview.ReviewRevision))
 				condition(req.Status, req.Generation, metav1.ConditionFalse, "ReviewRequired", "The current evaluation preview revision has not been acknowledged")
-				return Result{}, nil
+				return Result{Outcome: OutcomeNeedsReview}, nil
 			}
 			preview.ReviewRequired = false
 			meta.SetStatusCondition(&req.Status.Conditions, ReviewCondition(req.Generation, false, preview.ReviewRevision))

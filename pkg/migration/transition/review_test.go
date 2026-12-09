@@ -5,6 +5,7 @@ package transition
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -150,7 +151,7 @@ func TestEvaluateExecuteReviewAndResume(t *testing.T) {
 	require.Equal(t, int64(2), batch.Status.EvaluationPreview.ReviewRevision)
 	result, err = engine.Reconcile(context.Background(), req)
 	require.NoError(t, err)
-	require.Empty(t, result.Outcome)
+	require.Equal(t, OutcomeNeedsReview, result.Outcome)
 	require.Equal(t, 1, calls)
 	require.NoError(t, AcknowledgeNamespacePreviewReview(batch))
 	result, err = engine.Reconcile(context.Background(), req)
@@ -167,4 +168,46 @@ func TestExecuteRejectsStalePreview(t *testing.T) {
 	require.ErrorContains(t, err, "requires a current preview")
 	_, err = (NamespaceExecute{}).Reconcile(context.Background(), Request{Object: batch, Generation: 2, Stage1Transition: stage1})
 	require.ErrorContains(t, err, "topology is unavailable")
+}
+
+func TestReviewWaitRecordsExecuteCheckpoint(t *testing.T) {
+	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Generation: 2}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionEvaluate, ActionState: api.ActionStateSucceeded, ActionGeneration: 1}, EvaluationPreview: &api.NamespaceEvaluationPreview{Generation: 1, ReviewRevision: 2, ReviewRequired: true}}}
+	req := Request{Stage: Namespaces, Object: batch, Action: api.ActionExecute, Generation: 2, Status: &batch.Status.TransitionStatus}
+	result, err := (&Engine{Enabled: true}).Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, OutcomeNeedsReview, result.Outcome)
+	require.Equal(t, api.ActionExecute, req.Status.LastAction)
+	require.Equal(t, int64(2), req.Status.ActionGeneration)
+	require.Equal(t, api.ActionStateRunning, req.Status.ActionState)
+}
+
+func TestPublishPreviewFailurePreservesInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		action   api.Action
+		revision int64
+	}{
+		{"wrong action", api.ActionEvaluate, 1},
+		{"revision exhausted", api.ActionExecute, math.MaxInt64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			batch := &api.NamespaceNetworkTransition{Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: tc.action}}, Status: &api.NamespaceNetworkTransitionStatus{EvaluationPreview: &api.NamespaceEvaluationPreview{Generation: 1, ReviewRevision: tc.revision, Networks: []api.NamespaceNetworkPreview{{VDNName: "vdn", TargetResources: []api.NamespaceTargetResourcePreview{{Kind: "VPC", Decision: "Create", Name: "old"}}}}}}}
+			actual := batch.Status.EvaluationPreview.DeepCopy()
+			actual.Networks[0].TargetResources[0].Name = "new"
+			before, beforeActual := batch.DeepCopy(), actual.DeepCopy()
+			_, err := PublishNamespaceExecutionPreview(batch, 2, actual)
+			require.Error(t, err)
+			require.Equal(t, before, batch)
+			require.Equal(t, beforeActual, actual)
+		})
+	}
+}
+
+func TestTargetValidationSummaryAddedOrRemovedIsMaterial(t *testing.T) {
+	for _, reasons := range [][2]string{{"old", "Target validation: compatible"}, {"Target validation: compatible", "old"}} {
+		resource := func(reason string) []api.NamespaceNetworkPreview {
+			return []api.NamespaceNetworkPreview{{VDNName: "vdn", TargetResources: []api.NamespaceTargetResourcePreview{{Kind: "VPC", Decision: "Reuse", Name: "vpc", Reason: reason}}}}
+		}
+		require.Len(t, CompareNamespaceTargetResources(resource(reasons[0]), resource(reasons[1])), 1)
+	}
 }
