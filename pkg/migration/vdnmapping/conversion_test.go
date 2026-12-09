@@ -43,7 +43,11 @@ func TestConverterHandlesValueNotFound(t *testing.T) {
 	for _, tagged := range []bool{false, true} {
 		workflows := &conversionWorkflows{missing: fmt.Errorf("wrapped: %w", vapierrors.NotFound{})}
 		settings := &conversionSettings{tagged: tagged, path: targetPath + "/port-settings/dvpg-1"}
-		result, err := (&Converter{Workflows: workflows, PortSettings: settings}).Reconcile(context.Background(), conversionRequest())
+		linkedPath := ""
+		if tagged {
+			linkedPath = settings.path
+		}
+		result, err := (&Converter{Workflows: workflows, PortSettings: settings}).reconcile(context.Background(), conversionRequest(), linkedPath)
 		require.NoError(t, err)
 		if tagged {
 			require.Equal(t, settings.path, result.PortSettingPath)
@@ -52,6 +56,15 @@ func TestConverterHandlesValueNotFound(t *testing.T) {
 			require.Equal(t, []string{nsxworkflow.DesiredStatePlan}, workflows.puts)
 		}
 	}
+}
+
+func TestConverterRejectsTagWithoutConversionEvidence(t *testing.T) {
+	workflows := &conversionWorkflows{}
+	settings := &conversionSettings{tagged: true, path: targetPath + "/port-settings/dvpg-1"}
+	result, err := (&Converter{Workflows: workflows, PortSettings: settings}).Reconcile(context.Background(), conversionRequest())
+	require.ErrorContains(t, err, "no conversion workflow or published mapping")
+	require.Empty(t, result.PortSettingPath)
+	require.Empty(t, workflows.puts)
 }
 
 func (f *conversionWorkflows) Put(_ context.Context, workflow model.DvpgToSubnetWorkflow) error {
@@ -161,13 +174,14 @@ func TestPreparerWaitsForCurrentLinkReadiness(t *testing.T) {
 	settings := &conversionSettings{tagged: true, path: targetPath + "/port-settings/dvpg-1"}
 	preparer := Preparer{Publisher: publisher, Converter: &Converter{Workflows: &conversionWorkflows{}, PortSettings: settings}}
 	plan := VDNPlan{SourceName: source.GetName(), SourceUID: source.GetUID(), DVPGs: []DVPGConversion{dvpg}}
+	link, err := newLink(Mapping{SourceName: source.GetName(), SourceUID: source.GetUID(), SubnetPath: targetPath,
+		PortSettings: map[string]string{dvpg.PortGroupID: settings.path}})
+	require.NoError(t, err)
+	require.NoError(t, kube.Create(ctx, link))
 	pending, err := preparer.Reconcile(ctx, plan)
 	require.NoError(t, err)
 	require.False(t, pending.Ready)
 
-	link, err := newLink(Mapping{SourceName: source.GetName(), SourceUID: source.GetUID(), SubnetPath: targetPath,
-		PortSettings: map[string]string{dvpg.PortGroupID: settings.path}})
-	require.NoError(t, err)
 	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(link), link))
 	link.SetGeneration(2)
 	conditions := []any{map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(1)}}
@@ -259,7 +273,7 @@ func (s settingsByDVPG) EnsureTag(ctx context.Context, path, dvc string, tag mod
 	return s[*tag.Tag].EnsureTag(ctx, path, dvc, tag, write)
 }
 
-func TestPreparerRecoversMultiDVPGAfterRestart(t *testing.T) {
+func TestPreparerRejectsTagOnlyMultiDVPG(t *testing.T) {
 	ctx := context.Background()
 	first, second := conversionRequest(), conversionRequest()
 	second.PortGroupID = "dvportgroup-2"
@@ -270,7 +284,7 @@ func TestPreparerRecoversMultiDVPGAfterRestart(t *testing.T) {
 			Annotations: map[string]string{nsx.AnnotationAssociatedResource: "workload:target:vlan-120"}},
 		Status: vpc.SubnetStatus{Shared: true, Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}}},
 	}
-	publisher, kube, _ := testPublisher(t, source, subnet)
+	publisher, _, _ := testPublisher(t, source, subnet)
 	settings := settingsByDVPG{
 		"vc-1:dvportgroup-1": {path: targetPath + "/port-settings/first", tagged: true},
 		"vc-1:dvportgroup-2": {path: targetPath + "/port-settings/second"},
@@ -278,32 +292,9 @@ func TestPreparerRecoversMultiDVPGAfterRestart(t *testing.T) {
 	workflows := &conversionWorkflows{}
 	plan := VDNPlan{SourceName: source.GetName(), SourceUID: source.GetUID(), DVPGs: []DVPGConversion{first, second}}
 	preparer := Preparer{Publisher: publisher, Converter: &Converter{Workflows: workflows, PortSettings: settings}}
-	pending, err := preparer.Reconcile(ctx, plan)
-	require.NoError(t, err)
-	handle := pending.WorkflowIDs[second.PortGroupID]
-	require.NotEmpty(t, handle)
-	require.NotContains(t, pending.WorkflowIDs, first.PortGroupID)
-	require.False(t, pending.Ready)
-
-	workflows.current.DesiredState = ptr.To(nsxworkflow.DesiredStateConversion)
-	setting := settings["vc-1:dvportgroup-2"]
-	workflows.current.WorkflowState = &model.DvpgToSubnetWorkflowState{Status: ptr.To("SUCCESS"), MigrationStatus: &model.DvpgToSubnetMigrationStatus{
-		NsxObject: []model.DvpgToSubnetNsxObjectMigrationStatus{{PolicyPath: &setting.path, ResourceType: ptr.To("PortConfig"), State: ptr.To("COMPLETED")}},
-	}}
-	preparer.Converter = &Converter{Workflows: workflows, PortSettings: settings}
-	_, err = preparer.Reconcile(ctx, plan)
-	require.NoError(t, err)
-	published, err := preparer.Reconcile(ctx, plan)
-	require.NoError(t, err)
-	require.Equal(t, map[string]string{second.PortGroupID: handle}, published.WorkflowIDs)
-
-	mapping := Mapping{SourceName: source.GetName(), SourceUID: source.GetUID(), SubnetPath: targetPath,
-		PortSettings: map[string]string{first.PortGroupID: settings["vc-1:dvportgroup-1"].path, second.PortGroupID: setting.path}}
-	link, err := newLink(mapping)
-	require.NoError(t, err)
-	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(link), link))
-	require.True(t, matchesMapping(link, mapping))
-	require.Equal(t, []string{nsxworkflow.DesiredStatePlan}, workflows.puts)
+	_, err := preparer.Reconcile(ctx, plan)
+	require.ErrorContains(t, err, "no conversion workflow or published mapping")
+	require.Empty(t, workflows.puts)
 }
 
 func TestPreparerVerifiesPublishedMappingBeforeConversion(t *testing.T) {

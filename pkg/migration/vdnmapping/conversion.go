@@ -4,7 +4,6 @@
 package vdnmapping
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -100,10 +99,12 @@ func (c *Converter) reconcileSingle(ctx context.Context, conversion DVPGConversi
 		if err := conversion.checkWorkflow(workflow); err != nil {
 			return result, err
 		}
-	} else if publishedPath := cmp.Or(linkedPath, taggedPath); publishedPath != "" {
+	} else if linkedPath != "" {
 		// A committed conversion can outlive its workflow. A published link
 		// gives us the exact path to verify even when the search index lags.
-		return c.confirmSetting(ctx, conversion, tag, result, publishedPath, false)
+		return c.confirmSetting(ctx, conversion, tag, result, linkedPath, false)
+	} else if taggedPath != "" {
+		return result, fmt.Errorf("tagged PortSetting %q for DVPG %s has no conversion workflow or published mapping", taggedPath, conversion.PortGroupID)
 	} else if !create {
 		return result, errUnconvertedDVPG
 	}

@@ -85,6 +85,12 @@ func TestBatchPreparerDeduplicatesAndAttributesUnorderedResults(t *testing.T) {
 		settings["vc-1:"+request.PortGroupID] = &conversionSettings{
 			path: request.SubnetPath + "/port-settings/" + name, tagged: name == "vdn-reused",
 		}
+		if name == "vdn-reused" {
+			link, err := newLink(Mapping{SourceName: name, SourceUID: source.GetUID(), SubnetPath: request.SubnetPath,
+				PortSettings: map[string]string{request.PortGroupID: settings["vc-1:"+request.PortGroupID].path}})
+			require.NoError(t, err)
+			objects = append(objects, link)
+		}
 	}
 	publisher, kube, _ := testPublisher(t, objects...)
 	workflows := &groupWorkflows{current: map[string]model.DvpgToSubnetWorkflow{}}
