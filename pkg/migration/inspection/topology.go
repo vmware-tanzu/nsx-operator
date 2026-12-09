@@ -25,11 +25,12 @@ type TargetInventory interface {
 // The inventory must verify the migration tag and source DVPG identity, and
 // resolve the parent subnet and DVC from current NSX resources.
 type TargetTopology struct {
-	TGWID, TGWName     string
-	ZoneIDs, VDSUUIDs  []string
-	VPCID, VPCName     string
-	VPCReady, Attached bool
-	PortSettings       []ConvertedPortSetting
+	TGWID, TGWName                     string
+	ZoneIDs, VDSUUIDs                  []string
+	VPCID, VPCName                     string
+	VPCReady, Attached                 bool
+	TGWCreatedForUID, VPCCreatedForUID string
+	PortSettings                       []ConvertedPortSetting
 }
 
 // ConvertedPortSetting is a migration-tagged PortSetting and its resolved resources.
@@ -41,10 +42,12 @@ type ConvertedPortSetting struct {
 
 // TargetDecision tells the handler which TGW/VPC and DVPG conversions to use.
 type TargetDecision struct {
-	TGWID, TGWName, VPCID, VPCName string
-	CreateTGW, CreateVPC           bool
+	TGWID, TGWName, VPCID, VPCName     string
+	TGWCreatedForUID, VPCCreatedForUID string
+	CreateTGW, CreateVPC               bool
 	// Pending marks a discovered target pair that is incomplete and may be
-	// resumed only from a matching durable preparation checkpoint.
+	// resumed only when its migration provenance or immutable requested names
+	// identify the same TGW/VPC pair.
 	Pending bool
 	// SharedWithVDN identifies the network whose target plan creates the pair.
 	// Empty for the plan owner or when an existing pair is reused.
@@ -168,6 +171,8 @@ func resolveTargetTopology(vdnName string, zoneIDs, requiredVDSUUIDs []string, s
 		if candidate.TGWID == "" || candidate.VPCID == "" || !candidate.VPCReady || !candidate.Attached {
 			decision.TGWID = candidate.TGWID
 			decision.VPCID = candidate.VPCID
+			decision.TGWCreatedForUID = candidate.TGWCreatedForUID
+			decision.VPCCreatedForUID = candidate.VPCCreatedForUID
 			if candidate.TGWName != "" {
 				decision.TGWName = candidate.TGWName
 			}

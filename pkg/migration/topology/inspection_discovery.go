@@ -71,7 +71,7 @@ func (d InspectionDiscoverer) DiscoverBatch(ctx context.Context, batch *api.Name
 	}
 	sort.Strings(vdns)
 	if batch.Spec.Action == api.ActionExecute {
-		return d.discoverExecute(ctx, batch, vdns)
+		return d.discoverExecute(ctx, batch, vdns, membersByVDN)
 	}
 	// Evaluate's source preflight must let the handler report missing inputs.
 	// Rollback may have already removed a conversion and has no forward plan.
@@ -146,7 +146,7 @@ func hasSourceRecoveryCheckpoint(batch *api.NamespaceNetworkTransition, member s
 	return false
 }
 
-func (d InspectionDiscoverer) discoverExecute(ctx context.Context, batch *api.NamespaceNetworkTransition, vdns []string) (BatchSnapshot, error) {
+func (d InspectionDiscoverer) discoverExecute(ctx context.Context, batch *api.NamespaceNetworkTransition, vdns []string, membersByVDN map[string][]string) (BatchSnapshot, error) {
 	if d.Service.TargetInventory == nil {
 		return BatchSnapshot{}, fmt.Errorf("target inspection inventory is required for Execute")
 	}
@@ -201,7 +201,41 @@ func (d InspectionDiscoverer) discoverExecute(ctx context.Context, batch *api.Na
 			}
 		}
 	}
-	return d.discoverShared(ctx, batch, result.Networks, claims)
+	snapshot, err := d.discoverShared(ctx, batch, result.Networks, claims)
+	if err != nil {
+		return BatchSnapshot{}, err
+	}
+	if d.ComputeManagerID == "" {
+		return BatchSnapshot{}, fmt.Errorf("NSX compute manager identity is required for source validation")
+	}
+	for _, network := range result.Networks {
+		source := network.Source
+		entry := SourceNetwork{VDNName: source.VDNName, DHCPKnown: true, DHCPBacked: source.DHCP, Namespaces: membersByVDN[source.VDNName]}
+		zones := map[string]struct{}{}
+		for _, backing := range source.Topologies {
+			if _, err := inspection.DVPGIdentity(backing.VCenterUUID, backing.PortGroupID); err != nil {
+				return BatchSnapshot{}, err
+			}
+			ref := d.ComputeManagerID + ":" + backing.SwitchID
+			if backing.SwitchID == "" || (entry.VDSRef != "" && entry.VDSRef != ref) {
+				return BatchSnapshot{}, fmt.Errorf("VDN %s has missing or inconsistent source VDS identity", source.VDNName)
+			}
+			entry.VDSRef = ref
+			entry.DVPGRefs = append(entry.DVPGRefs, d.ComputeManagerID+":"+backing.PortGroupID)
+			entry.Backings = append(entry.Backings, SourceBacking{VCenterUUID: backing.VCenterUUID, PortGroupID: backing.PortGroupID})
+			for _, zone := range backing.ZoneIDs {
+				zones[zone] = struct{}{}
+			}
+		}
+		for zone := range zones {
+			entry.ZoneIDs = append(entry.ZoneIDs, zone)
+		}
+		sort.Strings(entry.ZoneIDs)
+		sort.Strings(entry.DVPGRefs)
+		snapshot.Resources = append(snapshot.Resources, ResourceIdentity{ResourceType: ResourceVDN, Key: source.VDNName, VDNName: source.VDNName})
+		snapshot.SourceNetworks = append(snapshot.SourceNetworks, entry)
+	}
+	return snapshot, nil
 }
 
 func hasCurrentExecuteRecoveryCheckpoint(batch *api.NamespaceNetworkTransition) bool {
@@ -219,7 +253,7 @@ func hasCurrentExecuteRecoveryCheckpoint(batch *api.NamespaceNetworkTransition) 
 // the same TGW/VPC pair. An action checkpoint alone proves that Execute started,
 // not that an arbitrary incomplete NSX object belongs to this batch.
 func pendingTargetsMatchFrozenNames(batch *api.NamespaceNetworkTransition, result inspection.Result) bool {
-	if batch == nil || batch.Spec.NetworkConfiguration == nil || batch.Spec.NetworkConfiguration.ResourceNaming == nil {
+	if batch == nil {
 		return false
 	}
 	var pending int
@@ -228,6 +262,14 @@ func pendingTargetsMatchFrozenNames(batch *api.NamespaceNetworkTransition, resul
 			continue
 		}
 		pending++
+		if (network.Target.TGWCreatedForUID == string(batch.UID) &&
+			(network.Target.VPCID == "" || network.Target.VPCCreatedForUID == string(batch.UID))) ||
+			network.Target.VPCCreatedForUID == string(batch.UID) {
+			continue
+		}
+		if batch.Spec.NetworkConfiguration == nil || batch.Spec.NetworkConfiguration.ResourceNaming == nil {
+			return false
+		}
 		matched := false
 		for _, names := range batch.Spec.NetworkConfiguration.ResourceNaming.Networks {
 			if names.TGWName == "" || names.VPCName == "" {

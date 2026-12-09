@@ -27,37 +27,53 @@ type RuntimeTopologyDiscoverer struct {
 }
 
 func (d RuntimeTopologyDiscoverer) DiscoverBatch(ctx context.Context, batch *api.NamespaceNetworkTransition) (topology.BatchSnapshot, error) {
-	if d.Reader == nil || d.Client == nil || d.LoadClients == nil || batch == nil {
-		return topology.BatchSnapshot{}, fmt.Errorf("migration topology clients and namespace transition are required")
+	service, stage1, err := d.InspectionService(ctx)
+	if err != nil {
+		return topology.BatchSnapshot{}, err
+	}
+	discoverer := topology.InspectionDiscoverer{
+		Service:          service,
+		ComputeManagerID: stage1.Status.ResolvedSourceContext.NSXComputeManagerID,
+		Graph:            topology.KubernetesSharedGraph{Reader: d.Reader},
+	}
+	return discoverer.DiscoverBatch(ctx, batch)
+}
+
+// InspectionService builds the same authenticated source and target inventory
+// used by preflight. Fabric Execute uses it to derive resource requests from
+// current source facts and the Stage 1 identity contract.
+func (d RuntimeTopologyDiscoverer) InspectionService(ctx context.Context) (inspection.Service, *api.ControlPlaneNetworkTransition, error) {
+	if d.Reader == nil || d.Client == nil || d.LoadClients == nil {
+		return inspection.Service{}, nil, fmt.Errorf("migration topology clients are required")
 	}
 	stage1 := &api.ControlPlaneNetworkTransition{}
 	if err := d.Reader.Get(ctx, client.ObjectKey{Name: api.ControlPlaneNetworkTransitionName}, stage1); err != nil {
-		return topology.BatchSnapshot{}, fmt.Errorf("read Stage 1 source context: %w", err)
+		return inspection.Service{}, nil, fmt.Errorf("read Stage 1 source context: %w", err)
 	}
 	if stage1.Status == nil || stage1.Status.ResolvedSourceContext == nil {
-		return topology.BatchSnapshot{}, fmt.Errorf("Stage 1 source identity is unavailable")
+		return inspection.Service{}, nil, fmt.Errorf("Stage 1 source identity is unavailable")
 	}
 	source := stage1.Status.ResolvedSourceContext
 	if source.EvaluatedGeneration < 1 || source.EvaluatedGeneration > stage1.Generation || source.NSXComputeManagerID == "" || source.VCenterInstanceUUID == "" {
-		return topology.BatchSnapshot{}, fmt.Errorf("Stage 1 source identity is incomplete or stale")
+		return inspection.Service{}, nil, fmt.Errorf("Stage 1 source identity is incomplete or stale")
 	}
 	clients, err := d.LoadClients(ctx)
 	if err != nil {
-		return topology.BatchSnapshot{}, fmt.Errorf("load authenticated migration clients: %w", err)
+		return inspection.Service{}, nil, fmt.Errorf("load authenticated migration clients: %w", err)
 	}
 	if clients == nil || clients.VCenter == nil || clients.VCenter.Client == nil || clients.VCenter.ServiceContent.About.InstanceUuid != source.VCenterInstanceUUID {
-		return topology.BatchSnapshot{}, fmt.Errorf("authenticated vCenter does not match Stage 1 source identity")
+		return inspection.Service{}, nil, fmt.Errorf("authenticated vCenter does not match Stage 1 source identity")
 	}
 	supervisorID := d.SupervisorID
 	if supervisorID == "" {
 		supervisorID, err = infrastructure.ReadSupervisorIDCandidateFromNCPConfig(ctx, d.Reader, d.OperatorNamespace)
 		if err != nil {
-			return topology.BatchSnapshot{}, fmt.Errorf("read Supervisor identity: %w", err)
+			return inspection.Service{}, nil, fmt.Errorf("read Supervisor identity: %w", err)
 		}
 	}
 	projectID, err := infrastructure.ProjectID(stage1.Spec.NSXProjectID)
 	if err != nil {
-		return topology.BatchSnapshot{}, fmt.Errorf("resolve Stage 1 NSX project: %w", err)
+		return inspection.Service{}, nil, fmt.Errorf("resolve Stage 1 NSX project: %w", err)
 	}
 	service, err := inspection.NewService(inspection.ServiceConfig{
 		KubernetesReader: d.Reader,
@@ -71,12 +87,7 @@ func (d RuntimeTopologyDiscoverer) DiscoverBatch(ctx context.Context, batch *api
 		ProjectID:        projectID,
 	})
 	if err != nil {
-		return topology.BatchSnapshot{}, fmt.Errorf("initialize live topology inspection: %w", err)
+		return inspection.Service{}, nil, fmt.Errorf("initialize live topology inspection: %w", err)
 	}
-	discoverer := topology.InspectionDiscoverer{
-		Service:          service,
-		ComputeManagerID: source.NSXComputeManagerID,
-		Graph:            topology.KubernetesSharedGraph{Reader: d.Reader},
-	}
-	return discoverer.DiscoverBatch(ctx, batch)
+	return service, stage1, nil
 }

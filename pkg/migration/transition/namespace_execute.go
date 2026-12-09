@@ -340,6 +340,8 @@ func ensureNamespaceVPC(ctx context.Context, client *nsx.Client, batch *api.Name
 		model.Tag{Scope: ptr.To(common.TagScopeManagedBy), Tag: ptr.To(common.AutoCreatedTagValue)},
 		model.Tag{Scope: ptr.To(namespaceMigrationOwnerTag), Tag: ptr.To(owner)},
 		model.Tag{Scope: ptr.To(namespaceMigrationVPCKeyTag), Tag: ptr.To(key)},
+		model.Tag{Scope: ptr.To("migration.network.vmware.com/vpc-purpose"), Tag: ptr.To("workload")},
+		model.Tag{Scope: ptr.To("migration.network.vmware.com/created-for"), Tag: ptr.To(owner)},
 	)
 	decision := "Create"
 	matches := uniqueVPCsByPath(vpcsByDVSKey[key])

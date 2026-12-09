@@ -15,6 +15,7 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/controllers"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/infrastructure"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/inspection"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/reservation"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/topology"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/transition"
 	migrationservice "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/migration"
@@ -32,6 +33,8 @@ func SetupWithManagerAndTopologyDiscoverer(mgr ctrl.Manager, discoverer topology
 	reader := mgr.GetAPIReader()
 	service := migrationservice.NewService()
 	engine := newEngine(reader, service)
+	pipeline := configureNamespacePreparation(transition.NamespaceExecutePipeline{}, reader, mgr.GetClient(), service, discoverer)
+	engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionExecute}] = pipeline
 	engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionEvaluate}] = transition.EvaluateInputs{
 		Discovery: transition.NamespaceTopologyDHCPDiscovery{},
 		Preflight: transition.NamespaceWorkloadCompatibility{Reader: reader},
@@ -82,6 +85,7 @@ func setupWithEvaluateAndTopology(mgr ctrl.Manager, evaluate transition.Handler,
 func setupWithSharedNSX(mgr ctrl.Manager, evaluate transition.Handler, discoverer topology.Discoverer, service *migrationservice.Service, register func(*controllers.Reconciler) error) error {
 	reader := mgr.GetAPIReader()
 	engine := newEngineWithEvaluate(reader, service, evaluate)
+	engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionExecute}] = configureNamespacePreparation(transition.NamespaceExecutePipeline{}, reader, mgr.GetClient(), service, discoverer)
 	engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionEvaluate}] = transition.EvaluateInputs{
 		Discovery: transition.NamespaceTopologyDHCPDiscovery{},
 		Preflight: transition.NamespaceWorkloadCompatibility{Reader: reader},
@@ -90,19 +94,35 @@ func setupWithSharedNSX(mgr ctrl.Manager, evaluate transition.Handler, discovere
 	return registerControllersWithNSX(mgr.GetClient(), reader, engine, discoverer, service, register)
 }
 
+func configureNamespacePreparation(pipeline transition.NamespaceExecutePipeline, reader client.Reader, writer client.Writer, service *migrationservice.Service, discoverer topology.Discoverer) transition.NamespaceExecutePipeline {
+	if pipeline.Preparation.Fabric == nil {
+		if runtimeDiscoverer, ok := discoverer.(RuntimeTopologyDiscoverer); ok {
+			pipeline.Preparation.Fabric = runtimeNamespaceFabric{Reader: reader, Discoverer: runtimeDiscoverer, NSX: service}
+		}
+	}
+	if pipeline.Preparation.Target == nil {
+		pipeline.Preparation.Target = transition.NamespaceTargetPlanGate{Handler: transition.NamespaceExecute{NSXService: service}}
+	}
+	if pipeline.Preparation.Mappings == nil {
+		pipeline.Preparation.Mappings = namespaceMapping{reader: reader, writer: writer, service: service}
+	}
+	if pipeline.Preparation.Reservations == nil {
+		pipeline.Preparation.Reservations = transition.NamespaceStagingGate{Observer: reservation.StagingObserver{
+			Reader:         reader,
+			VIPAllocations: reservation.NSXVIPAllocationReader{Client: service.Client},
+		}}
+	}
+	return pipeline
+}
 func newEngine(reader client.Reader, workflows transition.WorkflowCleanup) *transition.Engine {
 	return newEngineWithEvaluate(reader, workflows, nil)
 }
 
 func newEngineWithEvaluate(reader client.Reader, workflows transition.WorkflowCleanup, evaluate transition.Handler) *transition.Engine {
-	var nsxService *migrationservice.Service
-	if service, ok := workflows.(*migrationservice.Service); ok {
-		nsxService = service
-	}
 	handlers := map[transition.Key]transition.Handler{
 		{Stage: transition.Infrastructure, Action: api.ActionEvaluate}: transition.EvaluateInputs{},
 		{Stage: transition.Namespaces, Action: api.ActionEvaluate}:     transition.EvaluateInputs{},
-		{Stage: transition.Namespaces, Action: api.ActionExecute}:      transition.NamespaceExecute{NSXService: nsxService},
+		{Stage: transition.Namespaces, Action: api.ActionExecute}:      transition.NamespaceExecutePipeline{},
 		{Stage: transition.Namespaces, Action: api.ActionCommit}:       &transition.NamespaceCommitHandler{Reader: reader, Workflows: workflows},
 	}
 	if evaluate != nil {

@@ -395,6 +395,7 @@ func TestNamespacePreflightRediscoversRetainedBackingAfterCutover(t *testing.T) 
 		batch, member, settings, source, vdn, desired, readyStage1Transition(), deps[0], deps[2],
 	).Build()
 	discoverer := topology.InspectionDiscoverer{
+		ComputeManagerID: "cm",
 		Service: inspection.Service{
 			Inventory:       inspection.KubernetesInventory{Reader: c, Topology: preflightPortGroupReader{}},
 			TargetInventory: preflightTargetInventory{},
@@ -409,7 +410,7 @@ func TestNamespacePreflightRediscoversRetainedBackingAfterCutover(t *testing.T) 
 	checkExecute := func() {
 		t.Helper()
 		outcome, err := checkNamespaceBatchPrerequisites(ctx, c, batch, discoverer)
-		if err != nil || !outcome.ready || len(outcome.topologySnapshot.Resources) != 1 || outcome.topologySnapshot.Resources[0].Key != "vc:dvpg-1" {
+		if err != nil || !outcome.ready || len(outcome.topologySnapshot.Resources) != 2 || outcome.topologySnapshot.Resources[0].Key != "vc:dvpg-1" {
 			t.Fatalf("Execute preflight = %+v, err = %v", outcome, err)
 		}
 	}

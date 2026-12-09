@@ -64,7 +64,13 @@ type BatchSnapshot struct {
 // DHCPBacked is meaningful only when DHCPKnown is true. Namespaces records the
 // batch members that currently use this VDN. VDSRef and DVPGRefs are the exact
 // vCenter identities supplied to and expected from source-only NSX validation.
+type SourceBacking struct {
+	VCenterUUID string
+	PortGroupID string
+}
+
 type SourceNetwork struct {
+	Backings []SourceBacking
 	VDNName  string
 	VDSRef   string
 	DVPGRefs []string

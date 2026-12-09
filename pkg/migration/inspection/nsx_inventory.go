@@ -20,6 +20,9 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 )
 
+const migrationCreatedForTagScope = "migration.network.vmware.com/created-for"
+const migrationTargetTGWTagScope = "migration.network.vmware.com/target-tgw"
+
 // NSXTargetInventory reads topology and tagged converted PortSettings in one project.
 // Topology must read DVPGs from the vCenter identified by VCenterUUID.
 type NSXTargetInventory struct {
@@ -173,6 +176,7 @@ func (inventory NSXTargetInventory) ListTopology(ctx context.Context) ([]TargetT
 		}
 	}
 	vpcsByTGW := make(map[string][]TargetTopology)
+	partialVPCsByTGW := make(map[string][]TargetTopology)
 	dvcsByID := make(map[string]model.DistributedVlanConnection)
 	topologiesByDVPG := make(map[string]Topology)
 	for _, vpc := range vpcs {
@@ -225,10 +229,28 @@ func (inventory NSXTargetInventory) ListTopology(ctx context.Context) ([]TargetT
 			if e != nil {
 				return nil, e
 			}
-			vpcsByTGW[*profile.TransitGatewayPath] = append(vpcsByTGW[*profile.TransitGatewayPath], TargetTopology{VPCID: vpcID, VPCName: optionalString(vpc.DisplayName), VPCReady: vpcReady, Attached: attached, PortSettings: settings})
+			vpcsByTGW[*profile.TransitGatewayPath] = append(vpcsByTGW[*profile.TransitGatewayPath], TargetTopology{
+				VPCID: vpcID, VPCName: optionalString(vpc.DisplayName), VPCReady: vpcReady, Attached: attached,
+				VPCCreatedForUID: tagValue(vpc.Tags, migrationCreatedForTagScope), PortSettings: settings,
+			})
 		}
 		if len(settings) > 0 && !associated {
 			return nil, fmt.Errorf("VPC %s has tagged PortSettings but no valid connectivity profile", vpcID)
+		}
+		// Fabric preparation creates the VPC before its attachment. Retain only
+		// migration-tagged partial VPCs with an explicit target TGW identity so a
+		// restart can resume safely when that TGW was reused from another batch.
+		if !associated {
+			if targetTGW := tagValue(vpc.Tags, migrationTargetTGWTagScope); targetTGW != "" {
+				vpcReady, readyErr := inventory.realized(*vpc.Path)
+				if readyErr != nil {
+					return nil, fmt.Errorf("check realization of pending migration VPC %s: %w", vpcID, readyErr)
+				}
+				partialVPCsByTGW[targetTGW] = append(partialVPCsByTGW[targetTGW], TargetTopology{
+					VPCID: vpcID, VPCName: optionalString(vpc.DisplayName), VPCReady: vpcReady,
+					VPCCreatedForUID: tagValue(vpc.Tags, migrationCreatedForTagScope),
+				})
+			}
 		}
 	}
 	var result []TargetTopology
@@ -252,7 +274,8 @@ func (inventory NSXTargetInventory) ListTopology(ctx context.Context) ([]TargetT
 			}
 			// Retain its identity for collision checks, but do not match it
 			// against a zone-based migration span.
-			candidates := vpcsByTGW[*tgw.Path]
+			candidates := append([]TargetTopology(nil), vpcsByTGW[*tgw.Path]...)
+			candidates = append(candidates, partialVPCsByTGW[*tgw.Id]...)
 			if len(candidates) == 0 {
 				candidates = []TargetTopology{{}}
 			}
@@ -281,7 +304,8 @@ func (inventory NSXTargetInventory) ListTopology(ctx context.Context) ([]TargetT
 		if err != nil {
 			return nil, err
 		}
-		candidates := vpcsByTGW[*tgw.Path]
+		candidates := append([]TargetTopology(nil), vpcsByTGW[*tgw.Path]...)
+		candidates = append(candidates, partialVPCsByTGW[*tgw.Id]...)
 		resolvedTGWs[*tgw.Path] = true
 		if len(candidates) == 0 {
 			candidates = []TargetTopology{{}}
@@ -289,6 +313,7 @@ func (inventory NSXTargetInventory) ListTopology(ctx context.Context) ([]TargetT
 		for _, candidate := range candidates {
 			candidate.TGWID = *tgw.Id
 			candidate.TGWName = optionalString(tgw.DisplayName)
+			candidate.TGWCreatedForUID = tagValue(tgw.Tags, migrationCreatedForTagScope)
 			candidate.ZoneIDs = span.ZoneExternalIds
 			candidate.VDSUUIDs = vdsUUIDs
 			result = append(result, candidate)
@@ -336,6 +361,20 @@ func optionalString(value *string) string {
 		return ""
 	}
 	return *value
+}
+
+func tagValue(tags []model.Tag, scope string) string {
+	value := ""
+	for _, tag := range tags {
+		if tag.Scope == nil || *tag.Scope != scope || tag.Tag == nil {
+			continue
+		}
+		if value != "" && value != *tag.Tag {
+			return ""
+		}
+		value = *tag.Tag
+	}
+	return value
 }
 
 func (inventory NSXTargetInventory) realized(path string) (bool, error) {

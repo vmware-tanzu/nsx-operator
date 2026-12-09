@@ -32,6 +32,7 @@ const (
 )
 
 const migrationCreatedForTagScope = "migration.network.vmware.com/created-for"
+const migrationTargetTGWTagScope = "migration.network.vmware.com/target-tgw"
 
 // Resource contains the identity and dependency fields that must be verified
 // against live NSX state. Zones and Blocks are sets, not ordered lists.
@@ -79,17 +80,15 @@ type FabricPreparationRequest struct {
 	// all live consumers before deletion. It is stamped only on creation; reuse
 	// never changes the original creator tag.
 	CreatedFor   string
+	SourceVDSKey string
 	NamespaceUID string
 	// VPCPurpose separates VPCs with different roles while allowing VDNs with
 	// the same purpose and owner to reuse a VPC. Empty defaults to primary;
 	// namespace preparation defaults it to workload.
 	VPCPurpose VPCPurpose
-	// Frozen is optional because transition status does not currently persist
-	// the selected TGW, profile and VPC IDs. Without it, Prepare reselects
-	// identities from live inventory on each call, so reuse after an uncertain
-	// write or restart is not guaranteed to retain a previously selected ID.
-	// Callers that can checkpoint identities should persist ResolveIdentities'
-	// result before the first write and pass it here for every retry.
+	// Frozen carries identities loaded from an optional durable checkpoint. When
+	// absent, callers must provide plan-selected or deterministic TGW/VPC IDs;
+	// the resolver accepts only a unique compatible live profile/VPC relationship.
 	Frozen *FrozenIdentities
 	// SNAT identifies the accepted dedicated block, if the profile includes one.
 	SNAT                   *SNATPreparationRequest
@@ -344,8 +343,9 @@ func (s *FabricService) PrepareIPBlock(ctx context.Context, req FabricPreparatio
 	return true, nil
 }
 
-// ResolveIdentities discovers identities without modifying NSX. Persist its
-// result in the transition checkpoint before calling Prepare with Frozen set.
+// ResolveIdentities discovers identities without modifying NSX. Callers may
+// persist the result in a durable checkpoint before calling Prepare with Frozen
+// set; production callers can also recover from deterministic IDs and NSX tags.
 func (s *FabricService) ResolveIdentities(ctx context.Context, req FabricPreparationRequest) (_ FrozenIdentities, resultErr error) {
 	defer func() { resultErr = translateNSXError(resultErr) }()
 	if s == nil {
@@ -472,6 +472,15 @@ func (s *FabricService) prepareRequestedResource(ctx context.Context, expected R
 			Scope: common.String(migrationCreatedForTagScope),
 			Tag:   common.String(req.CreatedFor),
 		})
+	}
+	if !found && expected.Kind == VPC && req.SourceVDSKey != "" {
+		expected.Tags = append(expected.Tags,
+			model.Tag{Scope: common.String("migration.network.vmware.com/namespace-transition"), Tag: common.String(req.CreatedFor)},
+			model.Tag{Scope: common.String("migration.network.vmware.com/source-vds-key"), Tag: common.String(req.SourceVDSKey)},
+		)
+		if req.TGWID != "" {
+			expected.Tags = append(expected.Tags, model.Tag{Scope: common.String(migrationTargetTGWTagScope), Tag: common.String(req.TGWID)})
+		}
 	}
 	if found && expected.Kind == IPBlock && req.IPBlockScope != "" {
 		comparison := expected
