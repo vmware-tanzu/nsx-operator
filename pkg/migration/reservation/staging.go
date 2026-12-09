@@ -109,6 +109,9 @@ func (o StagingObserver) Observe(ctx context.Context, namespaces []string) (Stag
 }
 
 func readStagedSource(obj client.Object, batch sets.Set[string]) (*stagingSource, StagedReservation, error) {
+	if !obj.GetDeletionTimestamp().IsZero() {
+		return nil, StagedReservation{}, nil
+	}
 	ref := client.ObjectKeyFromObject(obj)
 	var owner stagingSource
 	// A malformed annotation cannot identify a source. It cannot satisfy live

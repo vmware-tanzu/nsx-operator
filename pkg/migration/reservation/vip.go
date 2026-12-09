@@ -24,6 +24,8 @@ import (
 
 // VIPFrontend identifies the shared LB VPC and its configured IPBlock name.
 // Both values come from the verified fabric configuration.
+// IPBlock uses the IPAddressAllocation format: ":block" for a global IPBlock
+// and "project:block" for a project IPBlock.
 type VIPFrontend struct {
 	VPCPath string
 	IPBlock string
@@ -120,19 +122,15 @@ func vipBackingMatches(allocations []model.VpcIpAddressAllocation, vip VIP) bool
 	actual := &allocations[0]
 	prefix := vip.Frontend.VPCPath + "/ip-address-allocations/"
 	id, match := strings.CutPrefix(ptr.Deref(actual.Path, ""), prefix)
-	project, blockID, qualified := strings.Cut(vip.Frontend.IPBlock, ":")
-	if !qualified || blockID == "" || strings.ContainsAny(project+blockID, ":/") {
+	info, err := common.ParseVPCResourcePath(vip.Frontend.VPCPath)
+	if err != nil {
 		return false
 	}
-	blockPath := "/infra/ip-blocks/" + blockID
-	if project != "" {
-		info, err := common.ParseVPCResourcePath(vip.Frontend.VPCPath)
-		if err != nil {
-			return false
-		}
-		blockPath = "/orgs/" + info.OrgID + "/projects/" + project + blockPath
+	blockPath, err := common.BuildIPBlockPath(vip.Frontend.IPBlock, info.OrgID)
+	if err != nil || blockPath == nil {
+		return false
 	}
-	return match && id != "" && !strings.Contains(id, "/") && ptr.Deref(actual.IpBlock, "") == blockPath &&
+	return match && id != "" && !strings.Contains(id, "/") && ptr.Deref(actual.IpBlock, "") == *blockPath &&
 		util.IPAddressAllocationHasOwner(actual, vip.UID, vip.Allocation.Namespace, vip.Allocation.Name) &&
 		slices.Contains(actual.UsedFor, model.VpcIpAddressAllocation_USED_FOR_FRONTEND) &&
 		sameVIP(ptr.Deref(actual.AllocationIps, ""), vip.IP)

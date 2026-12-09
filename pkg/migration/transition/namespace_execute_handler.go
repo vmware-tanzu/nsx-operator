@@ -5,16 +5,21 @@ package transition
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	nsxapierrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/reservation"
+	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
 )
 
 // NamespaceCutoverState comes from the live fabric/mapping and provider
@@ -48,12 +53,12 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 		return Result{}, fmt.Errorf("namespace Execute requires live staging, preparation, and provider-switch collaborators")
 	}
 	if err := h.checkExecuteCheckpoint(ctx, batch, req.Generation); err != nil {
-		return Result{}, err
+		return reservationReadError(req, "ExecuteCheckpointCheckFailed", "Could not read or verify the Execute checkpoint", err)
 	}
 	state, err := h.ReadState(ctx, batch)
 	if err != nil {
-		reservationWait(req, "PreparationCheckFailed", "Could not verify provider and preparation state")
-		return Result{}, fmt.Errorf("verifying provider and preparation state: %w", err)
+		return reservationReadError(req, "PreparationCheckFailed", "Could not verify provider and preparation state",
+			fmt.Errorf("verifying provider and preparation state: %w", err))
 	}
 	switching := sets.New(state.SwitchingNamespaces...)
 	var pending []string
@@ -70,13 +75,17 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 		observer.Frontend = state.Frontend
 		staged, err := observer.Observe(ctx, pending)
 		if err != nil {
-			reservationWait(req, "ReservationCheckFailed", "Could not read staged reservations")
-			return Result{}, fmt.Errorf("observing staged reservations: %w", err)
+			observeErr := fmt.Errorf("observing staged reservations: %w", err)
+			if apierrors.IsForbidden(err) {
+				observeErr = fmt.Errorf("grant the migration ServiceAccount staging inventory access using build/yaml/migration/rbac-staging in %s: %w",
+					reservation.StagingNamespace, observeErr)
+			}
+			return reservationReadError(req, "ReservationCheckFailed", "Could not read staged reservations", observeErr)
 		}
 		blockers, err := reservation.CheckNamespaces(ctx, observer.Reader, pending, staged)
 		if err != nil {
-			reservationWait(req, "ReservationCheckFailed", "Could not verify staged reservations")
-			return Result{}, fmt.Errorf("verifying staged reservations: %w", err)
+			return reservationReadError(req, "ReservationCheckFailed", "Could not verify staged reservations",
+				fmt.Errorf("verifying staged reservations: %w", err))
 		}
 		if len(blockers) != 0 {
 			first := blockers[0]
@@ -90,7 +99,7 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 	// Discovery and NSX reads can take time. Recheck the live action before
 	// handing off, including when resuming an existing switch.
 	if err := h.checkExecuteCheckpoint(ctx, batch, req.Generation); err != nil {
-		return Result{}, err
+		return reservationReadError(req, "ExecuteCheckpointCheckFailed", "Could not read or verify the Execute checkpoint", err)
 	}
 	if len(pending) != 0 {
 		meta.SetStatusCondition(&req.Status.Conditions, metav1.Condition{Type: "StagedReservationsReady", Status: metav1.ConditionTrue,
@@ -121,4 +130,32 @@ func reservationWait(req Request, reason, message string) Result {
 	meta.SetStatusCondition(&req.Status.Conditions, metav1.Condition{Type: "StagedReservationsReady", Status: metav1.ConditionFalse,
 		Reason: reason, Message: message, ObservedGeneration: req.Generation})
 	return Result{Outcome: OutcomeInProgress, RequeueAfter: 15 * time.Second}
+}
+
+func reservationReadError(req Request, reason, message string, err error) (Result, error) {
+	if retryableReservationRead(err) {
+		return reservationWait(req, reason, fmt.Sprintf("%s: %v", message, err)), nil
+	}
+	reservationWait(req, reason, message)
+	return Result{}, err
+}
+
+func retryableReservationRead(err error) bool {
+	if apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsTooManyRequests(err) ||
+		apierrors.IsServiceUnavailable(err) || apierrors.IsInternalError(err) ||
+		utilnet.IsTimeout(err) || utilnet.IsConnectionReset(err) || utilnet.IsConnectionRefused(err) || utilnet.IsHTTP2ConnectionLost(err) {
+		return true
+	}
+	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		if utilnet.IsProbableEOF(cause) || nsxutil.ShouldGroundPoint(cause) || nsxutil.ShouldRetry(cause) {
+			return true
+		}
+		switch cause.(type) {
+		case nsxapierrors.ServiceUnavailable, *nsxapierrors.ServiceUnavailable, nsxapierrors.TimedOut, *nsxapierrors.TimedOut,
+			nsxapierrors.InternalServerError, *nsxapierrors.InternalServerError,
+			*nsxutil.ServiceClusterUnavailable, *nsxutil.ServiceUnavailable, *nsxutil.TooManyRequests:
+			return true
+		}
+	}
+	return false
 }

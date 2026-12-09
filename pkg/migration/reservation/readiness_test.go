@@ -238,6 +238,21 @@ func TestVIPReservation(t *testing.T) {
 	blockers, err := Check(context.Background(), reader, Inventory{VIPs: []VIP{vip}, VIPAllocations: fakeVIPAllocations{wrong}})
 	require.NoError(t, err)
 	require.Equal(t, []Blocker{{Resource: vip.Allocation, Reason: "VIPAllocationBackingMismatch"}}, blockers)
+
+	for _, blockName := range []string{":frontend", "  : frontend  "} {
+		t.Run("global IPBlock "+blockName, func(t *testing.T) {
+			globalVIP := vip
+			globalVIP.Frontend.IPBlock = blockName
+			globalAllocation := obj.DeepCopy()
+			globalAllocation.Spec.IPBlockName = blockName
+			backing := realizedVIP(globalVIP)
+			backing.IpBlock = ptr.To("/infra/ip-blocks/frontend")
+			reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(globalAllocation).Build()
+			blockers, err := Check(context.Background(), reader, Inventory{VIPs: []VIP{globalVIP}, VIPAllocations: fakeVIPAllocations{backing}})
+			require.NoError(t, err)
+			require.Empty(t, blockers)
+		})
+	}
 }
 
 func TestConflictingReservations(t *testing.T) {
