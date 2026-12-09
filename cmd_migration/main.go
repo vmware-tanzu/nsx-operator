@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -207,7 +208,8 @@ func startManager(ctx context.Context, opts *options, deps managerDependencies) 
 			ControllerUser: fmt.Sprintf("system:serviceaccount:%s:%s", opts.operatorNamespace, migrationadmission.MigrationControllerServiceAccount),
 		}})
 		server.Register(migrationadmission.WorkloadValidationPath, &webhookadmission.Webhook{Handler: migrationadmission.WorkloadCutoverValidator{
-			Reader: mgr.GetAPIReader(),
+			Reader:           mgr.GetAPIReader(),
+			ExpectedVMUpdate: resolveExpectedVMUpdate,
 		}})
 		if err := mgr.AddReadyzCheck("migration-admission", server.StartedChecker()); err != nil {
 			return err
@@ -222,6 +224,12 @@ func startManager(ctx context.Context, opts *options, deps managerDependencies) 
 		return err
 	}
 	return mgr.Start(ctx)
+}
+
+// resolveExpectedVMUpdate keeps protected VM updates denied until the cutover
+// integration can supply trusted expected state for the VM and transition.
+func resolveExpectedVMUpdate(ctx context.Context, namespace, name string, uid types.UID, transitionName, version string) (*migrationadmission.ExpectedVMUpdate, error) {
+	return nil, nil
 }
 
 func main() {
