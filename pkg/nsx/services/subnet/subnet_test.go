@@ -1817,6 +1817,78 @@ func TestMapNSXSubnetToSubnetCR(t *testing.T) {
 	}
 }
 
+func TestMapNSXSubnetToSubnetCRClearsReservedIPRanges(t *testing.T) {
+	service := &SubnetService{}
+	subnetCR := &v1alpha1.Subnet{}
+	service.MapNSXSubnetToSubnetCR(subnetCR, &model.VpcSubnet{
+		IpAddressType: common.String("IPV4_IPV6"),
+		SubnetDhcpConfig: &model.SubnetDhcpConfig{
+			Mode: common.String("DHCP_SERVER"),
+			DhcpServerAdditionalConfig: &model.DhcpServerAdditionalConfig{
+				ReservedIpRanges: []string{"40.200.96.141-40.200.96.150"},
+			},
+		},
+		SubnetDhcpv6Config: &model.SubnetDhcpv6Config{
+			Mode: common.String("DHCP_SERVER"),
+			Dhcpv6ServerAdditionalConfig: &model.DhcpV6ServerAdditionalConfig{
+				ReservedIpRanges: []string{"2001:db8::10-2001:db8::20"},
+			},
+		},
+	})
+	require.NotEmpty(t, subnetCR.Spec.SubnetDHCPConfig.DHCPServerAdditionalConfig.ReservedIPRanges)
+	require.NotEmpty(t, subnetCR.Spec.SubnetDHCPv6Config.DHCPv6ServerAdditionalConfig.ReservedIPRanges)
+
+	tests := []struct {
+		name         string
+		dhcpConfig   *model.SubnetDhcpConfig
+		dhcpv6Config *model.SubnetDhcpv6Config
+		wantMode     string
+		wantModeV6   v1alpha1.DHCPv6ConfigMode
+	}{
+		{
+			name:         "deactivate DHCP",
+			dhcpConfig:   &model.SubnetDhcpConfig{Mode: common.String("DHCP_DEACTIVATED")},
+			dhcpv6Config: &model.SubnetDhcpv6Config{Mode: common.String("DHCP_DEACTIVATED")},
+			wantMode:     v1alpha1.DHCPConfigModeDeactivated,
+			wantModeV6:   v1alpha1.DHCPv6ConfigModeDeactivated,
+		},
+		{
+			name: "remove ranges while DHCP server stays enabled",
+			dhcpConfig: &model.SubnetDhcpConfig{
+				Mode:                       common.String("DHCP_SERVER"),
+				DhcpServerAdditionalConfig: &model.DhcpServerAdditionalConfig{},
+			},
+			dhcpv6Config: &model.SubnetDhcpv6Config{Mode: common.String("DHCP_SERVER")},
+			wantMode:     v1alpha1.DHCPConfigModeServer,
+			wantModeV6:   v1alpha1.DHCPv6ConfigModeServer,
+		},
+		{
+			name:         "switch to relay and stateless DHCPv6",
+			dhcpConfig:   &model.SubnetDhcpConfig{Mode: common.String("DHCP_RELAY")},
+			dhcpv6Config: &model.SubnetDhcpv6Config{Mode: common.String("DHCP_SERVER_STATELESS")},
+			wantMode:     v1alpha1.DHCPConfigModeRelay,
+			wantModeV6:   v1alpha1.DHCPv6ConfigModeServerStateless,
+		},
+		{
+			name:       "NSX omits DHCP configuration",
+			wantMode:   v1alpha1.DHCPConfigModeDeactivated,
+			wantModeV6: v1alpha1.DHCPv6ConfigModeDeactivated,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			updated := subnetCR.DeepCopy()
+			service.MapNSXSubnetToSubnetCR(updated, &model.VpcSubnet{
+				IpAddressType:      common.String("IPV4_IPV6"),
+				SubnetDhcpConfig:   tt.dhcpConfig,
+				SubnetDhcpv6Config: tt.dhcpv6Config,
+			})
+			assert.Equal(t, v1alpha1.SubnetDHCPConfig{Mode: v1alpha1.DHCPConfigMode(tt.wantMode)}, updated.Spec.SubnetDHCPConfig)
+			assert.Equal(t, v1alpha1.SubnetDHCPv6Config{Mode: tt.wantModeV6}, updated.Spec.SubnetDHCPv6Config)
+		})
+	}
+}
+
 func TestMapNSXSubnetStatusToSubnetCRStatus(t *testing.T) {
 	// Test cases
 	tests := []struct {

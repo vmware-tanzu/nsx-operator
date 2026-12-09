@@ -710,6 +710,8 @@ func (service *SubnetService) MapNSXSubnetToSubnetCR(subnetCR *v1alpha1.Subnet, 
 	subnetCR.Spec.IPv4SubnetSize = 0
 	subnetCR.Spec.VLANConnectionName = ""
 	subnetCR.Spec.AdvancedConfig = v1alpha1.SubnetAdvancedConfig{}
+	subnetCR.Spec.SubnetDHCPConfig = v1alpha1.SubnetDHCPConfig{}
+	subnetCR.Spec.SubnetDHCPv6Config = v1alpha1.SubnetDHCPv6Config{}
 
 	// Map AccessMode
 	if nsxSubnet.AccessMode != nil {
