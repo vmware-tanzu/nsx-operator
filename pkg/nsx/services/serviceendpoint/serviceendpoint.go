@@ -34,8 +34,7 @@ type ServiceEndpointService struct {
 // InitializeServiceEndpoint loads existing NSX state into the store.
 func InitializeServiceEndpoint(service common.Service, vpcService common.VPCServiceProvider) (*ServiceEndpointService, error) {
 	wg := sync.WaitGroup{}
-	wgDone := make(chan bool)
-	fatalErrors := make(chan error)
+	fatalErrors := make(chan error, 1)
 
 	serviceEndpointService := &ServiceEndpointService{Service: service, VPCService: vpcService}
 	serviceEndpointService.ServiceEndpointStore = buildServiceEndpointStore()
@@ -45,14 +44,9 @@ func InitializeServiceEndpoint(service common.Service, vpcService common.VPCServ
 		[]model.Tag{{Scope: String(common.TagScopeCluster), Tag: String(service.NSXClient.NsxConfig.Cluster)}},
 		serviceEndpointService.ServiceEndpointStore)
 
-	go func() {
-		wg.Wait()
-		close(wgDone)
-	}()
-	select {
-	case <-wgDone:
-		break
-	case err := <-fatalErrors:
+	wg.Wait()
+	close(fatalErrors)
+	for err := range fatalErrors {
 		return serviceEndpointService, err
 	}
 	return serviceEndpointService, nil
