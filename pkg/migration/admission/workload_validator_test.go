@@ -98,7 +98,7 @@ func TestControlPlaneWorkloadProtection(t *testing.T) {
 	makeRequest := func(namespace string, operation admissionv1.Operation, user string, old, current string) admission.Request {
 		req := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
 			Namespace: namespace, Operation: operation,
-			Resource:  metav1.GroupVersionResource{Group: "vmoperator.vmware.com", Version: "v1", Resource: "virtualmachines"},
+			Resource:  metav1.GroupVersionResource{Group: "vmoperator.vmware.com", Version: "v1alpha1", Resource: "virtualmachines"},
 			OldObject: runtime.RawExtension{Raw: []byte(old)}, Object: runtime.RawExtension{Raw: []byte(current)},
 		}}
 		req.UserInfo.Username = user
@@ -193,7 +193,7 @@ func TestWorkloadControllerCheckpointAndFields(t *testing.T) {
 	wrongAnnotation := `{"metadata":{"name":"vm","uid":"uid","annotations":{"migration.vmoperator.vmware.com/in-transition":"false"}},"spec":{"networkInterfaces":[{"name":"new"}]}}`
 	request := func(user, current string, op admissionv1.Operation) admission.Request {
 		return admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
-			Namespace: "kube-system", Operation: op, Resource: metav1.GroupVersionResource{Group: "vmoperator.vmware.com", Version: "v1", Resource: "virtualmachines"},
+			Namespace: "kube-system", Operation: op, Resource: metav1.GroupVersionResource{Group: "vmoperator.vmware.com", Version: "v1alpha1", Resource: "virtualmachines"},
 			UserInfo: authenticationv1.UserInfo{Username: user}, OldObject: runtime.RawExtension{Raw: []byte(old)}, Object: runtime.RawExtension{Raw: []byte(current)},
 		}}
 	}
@@ -209,11 +209,12 @@ func TestWorkloadControllerCheckpointAndFields(t *testing.T) {
 				}
 				validator := WorkloadCutoverValidator{
 					Reader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(transition).Build(),
-					ExpectedVMUpdate: func(_ context.Context, namespace, name string, uid types.UID, transitionName string) (*ExpectedVMUpdate, error) {
+					ExpectedVMUpdate: func(_ context.Context, namespace, name string, uid types.UID, transitionName, version string) (*ExpectedVMUpdate, error) {
 						require.Equal(t, "kube-system", namespace)
 						require.Equal(t, "vm", name)
 						require.Equal(t, types.UID("uid"), uid)
 						require.NotEmpty(t, transitionName)
+						require.Equal(t, "v1alpha1", version)
 						return &ExpectedVMUpdate{
 							NetworkInterfaces:    []interface{}{map[string]interface{}{"name": "new"}},
 							TransitionAnnotation: stringPointer("true"),
@@ -242,7 +243,7 @@ func TestWorkloadControllerCheckpointAndFields(t *testing.T) {
 		validator := WorkloadCutoverValidator{Reader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(transition).Build()}
 		req := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
 			Namespace: "kube-system", Operation: admissionv1.Update,
-			Resource:  metav1.GroupVersionResource{Group: "vmoperator.vmware.com", Version: "v1", Resource: "virtualmachines"},
+			Resource:  metav1.GroupVersionResource{Group: "vmoperator.vmware.com", Version: "v1alpha1", Resource: "virtualmachines"},
 			UserInfo:  authenticationv1.UserInfo{Username: NetOperatorControllerUser},
 			OldObject: runtime.RawExtension{Raw: []byte(old)}, Object: runtime.RawExtension{Raw: []byte(allowed)},
 		}}
@@ -253,13 +254,13 @@ func TestWorkloadControllerCheckpointAndFields(t *testing.T) {
 		transition := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 2}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"kube-system"}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: status}}
 		validator := WorkloadCutoverValidator{
 			Reader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(transition).Build(),
-			ExpectedVMUpdate: func(context.Context, string, string, types.UID, string) (*ExpectedVMUpdate, error) {
+			ExpectedVMUpdate: func(context.Context, string, string, types.UID, string, string) (*ExpectedVMUpdate, error) {
 				return nil, errors.New("checkpoint unavailable")
 			},
 		}
 		req := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
 			Namespace: "kube-system", Operation: admissionv1.Update,
-			Resource:  metav1.GroupVersionResource{Group: "vmoperator.vmware.com", Version: "v1", Resource: "virtualmachines"},
+			Resource:  metav1.GroupVersionResource{Group: "vmoperator.vmware.com", Version: "v1alpha1", Resource: "virtualmachines"},
 			UserInfo:  authenticationv1.UserInfo{Username: NetOperatorControllerUser},
 			OldObject: runtime.RawExtension{Raw: []byte(old)}, Object: runtime.RawExtension{Raw: []byte(allowed)},
 		}}
@@ -281,9 +282,9 @@ func TestWorkloadControllerCheckpointAndFields(t *testing.T) {
 		require.NoError(t, unstructured.SetNestedField(residual.Object, "false", "metadata", "annotations", "migration.vmoperator.vmware.com/in-transition"))
 		empty := clean.DeepCopy()
 		require.NoError(t, unstructured.SetNestedField(empty.Object, "", "metadata", "annotations", "migration.vmoperator.vmware.com/in-transition"))
-		require.True(t, onlyAllowedWorkloadFieldsChanged(NetOperatorControllerUser, "virtualmachines", oldObject, clean, expected))
-		require.False(t, onlyAllowedWorkloadFieldsChanged(NetOperatorControllerUser, "virtualmachines", oldObject, residual, expected))
-		require.False(t, onlyAllowedWorkloadFieldsChanged(NetOperatorControllerUser, "virtualmachines", oldObject, empty, expected))
+		require.True(t, onlyAllowedWorkloadFieldsChanged(NetOperatorControllerUser, "virtualmachines", "v1alpha1", oldObject, clean, expected))
+		require.False(t, onlyAllowedWorkloadFieldsChanged(NetOperatorControllerUser, "virtualmachines", "v1alpha1", oldObject, residual, expected))
+		require.False(t, onlyAllowedWorkloadFieldsChanged(NetOperatorControllerUser, "virtualmachines", "v1alpha1", oldObject, empty, expected))
 	})
 }
 
@@ -470,4 +471,48 @@ func TestWorkloadProtectionErrorAndNonSystemPaths(t *testing.T) {
 	})
 
 	require.False(t, controlPlaneTransitionProtectsWorkloads(nil))
+}
+
+func TestWorkloadVMInterfaceVersions(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	status := api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 2, ObservedGeneration: 2}
+	transition := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 2}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: status}}
+	validator := WorkloadCutoverValidator{
+		Reader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(transition).Build(),
+		ExpectedVMUpdate: func(context.Context, string, string, types.UID, string, string) (*ExpectedVMUpdate, error) {
+			return &ExpectedVMUpdate{NetworkInterfaces: []interface{}{map[string]interface{}{"name": "new"}}}, nil
+		},
+	}
+	for _, version := range []string{"v1alpha1", "v1alpha2", "v1alpha3", "v1alpha4", "v1alpha5", "v1alpha6", "v1alpha7"} {
+		t.Run(version, func(t *testing.T) {
+			oldSpec := `"network":{"interfaces":[{"name":"old"}],"other":"keep"}`
+			newSpec := `"network":{"interfaces":[{"name":"new"}],"other":"keep"}`
+			if version == "v1alpha1" {
+				oldSpec = `"networkInterfaces":[{"name":"old"}]`
+				newSpec = `"networkInterfaces":[{"name":"new"}]`
+			}
+			object := func(spec string) runtime.RawExtension {
+				return runtime.RawExtension{Raw: []byte(`{"metadata":{"name":"vm","uid":"uid"},"spec":{` + spec + `}}`)}
+			}
+			req := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+				Namespace: "tenant", Operation: admissionv1.Update,
+				Resource: metav1.GroupVersionResource{Group: "vmoperator.vmware.com", Version: version, Resource: "virtualmachines"},
+				UserInfo: authenticationv1.UserInfo{Username: NetOperatorControllerUser}, OldObject: object(oldSpec), Object: object(newSpec),
+			}}
+			require.Equal(t, version != "v1alpha7", validator.Handle(context.Background(), req).Allowed)
+			if version == "v1alpha4" || version == "v1alpha6" {
+				req.OldObject = object(``)
+				req.Object = object(`"network":{"interfaces":[{"name":"new"}]}`)
+				require.True(t, validator.Handle(context.Background(), req).Allowed)
+				req.OldObject = object(oldSpec)
+				req.Object = object(`"network":{"interfaces":[{"name":"wrong"}],"other":"keep"}`)
+				require.False(t, validator.Handle(context.Background(), req).Allowed)
+				req.Object = object(`"network":{"interfaces":[{"name":"new"}],"other":"changed"}`)
+				require.False(t, validator.Handle(context.Background(), req).Allowed)
+				req.Object = object(`"network":{"interfaces":[{"name":"new"}],"other":"keep"},"networkInterfaces":[{"name":"injected"}]`)
+				require.False(t, validator.Handle(context.Background(), req).Allowed)
+			}
+		})
+	}
 }

@@ -46,8 +46,9 @@ type WorkloadCutoverValidator struct {
 	// ExpectedVMUpdate resolves the VM state authorized by trusted migration
 	// state. Implementations receive object identity only, never the incoming
 	// object, so they cannot use the requested values as their own expectation.
+	// Version identifies the representation used in the admission request.
 	// A nil resolver or nil result fails closed.
-	ExpectedVMUpdate func(ctx context.Context, namespace, name string, uid types.UID, transition string) (*ExpectedVMUpdate, error)
+	ExpectedVMUpdate func(ctx context.Context, namespace, name string, uid types.UID, transition, version string) (*ExpectedVMUpdate, error)
 }
 
 // ExpectedVMUpdate contains the only VM fields Net Operator may change during
@@ -94,12 +95,12 @@ func (v WorkloadCutoverValidator) Handle(ctx context.Context, req admission.Requ
 		var expected *ExpectedVMUpdate
 		if resource == "virtualmachines" && req.UserInfo.Username == NetOperatorControllerUser && v.ExpectedVMUpdate != nil {
 			var resolveErr error
-			expected, resolveErr = v.ExpectedVMUpdate(ctx, req.Namespace, oldObject.GetName(), oldObject.GetUID(), protection.name)
+			expected, resolveErr = v.ExpectedVMUpdate(ctx, req.Namespace, oldObject.GetName(), oldObject.GetUID(), protection.name, req.Resource.Version)
 			if resolveErr != nil {
 				return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("resolving expected VM migration update: %w", resolveErr))
 			}
 		}
-		if expected != nil && onlyAllowedWorkloadFieldsChanged(req.UserInfo.Username, resource, oldObject, newObject, expected) {
+		if expected != nil && onlyAllowedWorkloadFieldsChanged(req.UserInfo.Username, resource, req.Resource.Version, oldObject, newObject, expected) {
 			return admission.Allowed("checkpoint-authorized controller workload update")
 		}
 	}
@@ -109,14 +110,23 @@ func (v WorkloadCutoverValidator) Handle(ctx context.Context, req admission.Requ
 // Only the Net Operator VM update described here has a field-level exception.
 // Other workload-controller writes remain denied until their exact fields and
 // values are sourced from trusted migration state.
-func onlyAllowedWorkloadFieldsChanged(username, resource string, oldObject, newObject *unstructured.Unstructured, expected *ExpectedVMUpdate) bool {
+func onlyAllowedWorkloadFieldsChanged(username, resource, version string, oldObject, newObject *unstructured.Unstructured, expected *ExpectedVMUpdate) bool {
 	if username != NetOperatorControllerUser || resource != "virtualmachines" {
 		return false
 	}
 	if expected == nil || expected.NetworkInterfaces == nil {
 		return false
 	}
-	interfaces, found, err := unstructured.NestedSlice(newObject.Object, "spec", "networkInterfaces")
+	var interfacePath []string
+	switch version {
+	case "v1alpha1":
+		interfacePath = []string{"spec", "networkInterfaces"}
+	case "v1alpha2", "v1alpha3", "v1alpha4", "v1alpha5", "v1alpha6":
+		interfacePath = []string{"spec", "network", "interfaces"}
+	default:
+		return false
+	}
+	interfaces, found, err := unstructured.NestedSlice(newObject.Object, interfacePath...)
 	if err != nil || !found || !reflect.DeepEqual(interfaces, expected.NetworkInterfaces) {
 		return false
 	}
@@ -143,7 +153,12 @@ func onlyAllowedWorkloadFieldsChanged(username, resource string, oldObject, newO
 		if annotations, found, _ := unstructured.NestedMap(object, "metadata", "annotations"); found && len(annotations) == 0 {
 			unstructured.RemoveNestedField(object, "metadata", "annotations")
 		}
-		unstructured.RemoveNestedField(object, "spec", "networkInterfaces")
+		unstructured.RemoveNestedField(object, interfacePath...)
+		if len(interfacePath) == 3 {
+			if network, found, _ := unstructured.NestedMap(object, "spec", "network"); found && len(network) == 0 {
+				unstructured.RemoveNestedField(object, "spec", "network")
+			}
+		}
 	}
 	return reflect.DeepEqual(oldValue, newValue)
 }
