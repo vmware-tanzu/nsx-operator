@@ -1,0 +1,75 @@
+// Copyright © 2026 Broadcom, Inc. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package controllers
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
+	vmapi "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
+	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/reservation"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/transition"
+)
+
+func TestNamespaceControllerBlocksUnstagedWorkloadBeforeHandoff(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{api.AddToScheme, vpc.AddToScheme, netop.AddToScheme, vmapi.AddToScheme, corev1.AddToScheme} {
+		require.NoError(t, add(scheme))
+	}
+	infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 1},
+		Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+			LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, Phase: api.PhaseInfraTransitionComplete,
+			Conditions: []metav1.Condition{{Type: api.ConditionInfraTransitionComplete, Status: metav1.ConditionTrue, Reason: "Completed"}},
+		}}}
+	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", UID: "batch-uid", Generation: 2},
+		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}},
+		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+			LastAction: api.ActionEvaluate, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, Phase: api.PhaseEvaluated,
+		}}}
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "tenant-uid"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "tenant", UID: "pod-uid"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.10"}}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, batch).WithObjects(infra, batch, namespace, pod).Build()
+	handoffs := 0
+	handler := transition.NamespaceExecuteHandler{
+		Staging: reservation.StagingObserver{Reader: kube},
+		ReadState: func(context.Context, *api.NamespaceNetworkTransition) (transition.NamespaceCutoverState, error) {
+			return transition.NamespaceCutoverState{Prepared: true}, nil
+		},
+		Cutover: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
+			handoffs++
+			return transition.Result{Outcome: transition.OutcomeInProgress}, nil
+		}),
+	}
+	engine := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{
+		{Stage: transition.Namespaces, Action: api.ActionExecute}: handler,
+	}}
+	reconciler := Reconciler{Client: kube, APIReader: kube, Engine: engine, Stage: transition.Namespaces}
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: batch.Name}}
+	_, err := reconciler.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Zero(t, handoffs)
+	result, err := reconciler.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	require.Zero(t, handoffs)
+	require.NoError(t, kube.Get(ctx, request.NamespacedName, batch))
+	condition := meta.FindStatusCondition(batch.Status.Conditions, "StagedReservationsReady")
+	require.NotNil(t, condition)
+	require.Equal(t, "ReservationsPending", condition.Reason)
+	require.Equal(t, api.ActionStateRunning, batch.Status.ActionState)
+}
