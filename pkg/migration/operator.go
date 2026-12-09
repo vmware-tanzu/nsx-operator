@@ -95,9 +95,14 @@ func newEngine(reader client.Reader, workflows transition.WorkflowCleanup) *tran
 }
 
 func newEngineWithEvaluate(reader client.Reader, workflows transition.WorkflowCleanup, evaluate transition.Handler) *transition.Engine {
+	var nsxService *migrationservice.Service
+	if service, ok := workflows.(*migrationservice.Service); ok {
+		nsxService = service
+	}
 	handlers := map[transition.Key]transition.Handler{
 		{Stage: transition.Infrastructure, Action: api.ActionEvaluate}: transition.EvaluateInputs{},
 		{Stage: transition.Namespaces, Action: api.ActionEvaluate}:     transition.EvaluateInputs{},
+		{Stage: transition.Namespaces, Action: api.ActionExecute}:      transition.NamespaceExecute{NSXService: nsxService},
 		{Stage: transition.Namespaces, Action: api.ActionCommit}:       &transition.NamespaceCommitHandler{Reader: reader, Workflows: workflows},
 	}
 	if evaluate != nil {

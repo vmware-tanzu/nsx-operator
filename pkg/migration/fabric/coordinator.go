@@ -186,6 +186,7 @@ func (coordinator PreparationCoordinator) PrepareInspected(ctx context.Context, 
 		groupRequest := FabricPreparationRequest{
 			ProjectPath:       options.ProjectPath,
 			Identity:          groupIdentity,
+			CreatedFor:        options.TransitionUID,
 			NamespaceUID:      options.NamespaceUID,
 			VPCPurpose:        options.VPCPurpose,
 			Zones:             sourceZones(first),

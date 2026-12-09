@@ -285,6 +285,7 @@ func TestNamespaceEvaluateReconcileRejectsInvalidNSXScopeAndDVPGResults(t *testi
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			batch, status := namespaceEvaluateRequest()
+			status.NSXWorkflows = []api.NSXWorkflowStatus{{VDNName: "vdn-a", WorkflowID: "recorded-workflow"}}
 			workflow := &namespaceWorkflowClientStub{status: tc.status, results: tc.results}
 			result, err := (NamespaceEvaluate{WorkflowClient: workflow}).Reconcile(context.Background(), Request{
 				Object: batch, Generation: 4, Status: status, NamespaceTopology: namespaceTopology(
@@ -457,6 +458,38 @@ func TestNamespaceEvaluateWorkflowRetryAndRequeue(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNamespaceEvaluatePersistsWorkflowIdentityBeforeNSXWrite(t *testing.T) {
+	batch, status := namespaceEvaluateRequest()
+	workflow := &namespaceWorkflowClientStub{getError: sdkerrors.NewNotFound()}
+	topologySnapshot := namespaceTopology(topology.SourceNetwork{VDNName: "vdn-a", VDSRef: "cm:dvs-1", DVPGRefs: []string{"dvpg-1"}, DHCPKnown: true, Namespaces: []string{"tenant"}})
+	req := Request{Object: batch, Generation: 4, Status: status, NamespaceTopology: topologySnapshot}
+	handler := NamespaceEvaluate{WorkflowClient: workflow}
+
+	result, err := handler.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, OutcomeInProgress, result.Outcome)
+	require.Empty(t, workflow.getIDs)
+	require.Empty(t, workflow.putRequests)
+	require.Len(t, status.NSXWorkflows, 1)
+	require.Equal(t, namespaceValidationWorkflowID(batch, "vdn-a"), status.NSXWorkflows[0].WorkflowID)
+
+	// A lost status update must repeat the checkpoint without contacting NSX.
+	stale := &api.TransitionStatus{}
+	staleReq := req
+	staleReq.Status = stale
+	_, err = handler.Reconcile(context.Background(), staleReq)
+	require.NoError(t, err)
+	require.Empty(t, workflow.putRequests)
+	require.Empty(t, workflow.getIDs)
+
+	// After status persistence, the same workflow identity can be submitted.
+	result, err = handler.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, OutcomeInProgress, result.Outcome)
+	require.Len(t, workflow.putRequests, 1)
+	require.Equal(t, status.NSXWorkflows[0].WorkflowID, ptr.Deref(workflow.putRequests[0].Id, ""))
 }
 
 func boolToInt(value bool) int {

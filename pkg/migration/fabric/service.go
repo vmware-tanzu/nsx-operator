@@ -31,6 +31,8 @@ const (
 	Attachment Kind = "attachment"
 )
 
+const migrationCreatedForTagScope = "migration.network.vmware.com/created-for"
+
 // Resource contains the identity and dependency fields that must be verified
 // against live NSX state. Zones and Blocks are sets, not ordered lists.
 type Resource struct {
@@ -72,7 +74,12 @@ const (
 // FabricPreparationRequest describes the target topology to prepare in NSX.
 type FabricPreparationRequest struct {
 	ProjectPath, Identity string
-	NamespaceUID          string
+	// CreatedFor is the transition UID that first created the resource. This is
+	// provenance only: resources are shared by default, and cleanup must inspect
+	// all live consumers before deletion. It is stamped only on creation; reuse
+	// never changes the original creator tag.
+	CreatedFor   string
+	NamespaceUID string
 	// VPCPurpose separates VPCs with different roles while allowing VDNs with
 	// the same purpose and owner to reuse a VPC. Empty defaults to primary;
 	// namespace preparation defaults it to workload.
@@ -457,6 +464,14 @@ func (s *FabricService) prepareRequestedResource(ctx context.Context, expected R
 	actual, found, err := access.Get(ctx, expected)
 	if err != nil {
 		return false, fmt.Errorf("read %s %s: %w", expected.Kind, expected.Path, err)
+	}
+	if !found && req.CreatedFor != "" {
+		// This tag is creation provenance, not an ownership precondition. Never
+		// add or change it on a resource that was found and is being reused.
+		expected.Tags = append(expected.Tags, model.Tag{
+			Scope: common.String(migrationCreatedForTagScope),
+			Tag:   common.String(req.CreatedFor),
+		})
 	}
 	if found && expected.Kind == IPBlock && req.IPBlockScope != "" {
 		comparison := expected
