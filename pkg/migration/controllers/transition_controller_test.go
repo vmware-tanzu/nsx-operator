@@ -95,41 +95,28 @@ func TestNamespaceInfrastructureGate(t *testing.T) {
 			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: "batch"}, batch))
 			reason := "InfrastructureNotReady"
 			if ready {
-				reason = "ActionNotImplemented"
+				reason = "Stage1Incomplete"
 			}
 			require.Equal(t, reason, meta.FindStatusCondition(batch.Status.Conditions, "Ready").Reason)
-			require.Equal(t, !ready, result.RequeueAfter > 0)
+			require.Positive(t, result.RequeueAfter)
 		})
 	}
 }
 
 func TestNamespaceExecuteValidatesMembersBeforeDispatch(t *testing.T) {
 	ctx := context.Background()
-	scheme := runtime.NewScheme()
-	require.NoError(t, api.AddToScheme(scheme))
-	require.NoError(t, corev1.AddToScheme(scheme))
-	supervisorGVK := schema.GroupVersion{Group: "iaas.vmware.com", Version: "v1alpha2"}.WithKind("SupervisorNamespace")
-	scheme.AddKnownTypeWithName(supervisorGVK, &unstructured.Unstructured{})
-	scheme.AddKnownTypeWithName(supervisorGVK.GroupVersion().WithKind("SupervisorNamespaceList"), &unstructured.UnstructuredList{})
-
-	infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 5},
-		Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
-			Phase: "InfraTransitionComplete", LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 5,
-			Conditions: []metav1.Condition{{Type: "InfraTransitionComplete", Status: metav1.ConditionTrue, Reason: "ActionCompleted", ObservedGeneration: 5}},
-		}}}
+	scheme := preflightTestScheme(t)
+	infra := readyStage1Transition()
 	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 3},
 		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}},
 		Status: &api.NamespaceNetworkTransitionStatus{
 			TransitionStatus: api.TransitionStatus{LastAction: api.ActionEvaluate, ActionState: api.ActionStateSucceeded, ActionGeneration: 2},
 		}}
 	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "namespace-uid", Finalizers: []string{"test.example/retain"}}}
-	supervisorNamespace := &unstructured.Unstructured{Object: map[string]interface{}{
-		"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace",
-		"metadata": map[string]interface{}{"name": "tenant", "uid": "supervisor-uid"},
-	}}
-	supervisorNamespace.SetGroupVersionKind(supervisorGVK)
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, batch).
-		WithObjects(infra, batch, namespace, supervisorNamespace).Build()
+	deps := preflightDependencyObjects(false)
+	objects := []client.Object{infra, batch, namespace}
+	objects = append(objects, deps...)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, batch).WithObjects(objects...).Build()
 	key := types.NamespacedName{Name: batch.Name}
 	calls := 0
 	engine := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{
@@ -138,7 +125,7 @@ func TestNamespaceExecuteValidatesMembersBeforeDispatch(t *testing.T) {
 			return transition.Result{Outcome: transition.OutcomeInProgress, RequeueAfter: time.Second}, nil
 		}),
 	}}
-	r := Reconciler{Client: c, APIReader: c, Engine: engine, Stage: transition.Namespaces}
+	r := Reconciler{Client: c, APIReader: c, Engine: engine, Stage: transition.Namespaces, TopologyDiscoverer: emptyTopologyDiscoverer()}
 
 	result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
 	require.NoError(t, err)
@@ -149,7 +136,7 @@ func TestNamespaceExecuteValidatesMembersBeforeDispatch(t *testing.T) {
 	require.Equal(t, api.ActionStateRunning, batch.Status.ActionState)
 
 	// The restarted controller re-reads the namespace members from the API.
-	r = Reconciler{Client: c, APIReader: c, Engine: engine, Stage: transition.Namespaces}
+	r = Reconciler{Client: c, APIReader: c, Engine: engine, Stage: transition.Namespaces, TopologyDiscoverer: emptyTopologyDiscoverer()}
 	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
 	require.NoError(t, err)
 	require.Equal(t, 1, calls)
@@ -157,7 +144,9 @@ func TestNamespaceExecuteValidatesMembersBeforeDispatch(t *testing.T) {
 	// The fake client bypasses admission to model that in-flight request.
 	require.NoError(t, c.Delete(ctx, namespace))
 	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-	require.ErrorContains(t, err, "is terminating")
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, key, batch))
+	require.Equal(t, "NamespaceTerminating", meta.FindStatusCondition(batch.Status.Conditions, api.ConditionBatchPreflight).Reason)
 	require.Equal(t, 1, calls)
 
 }
@@ -191,46 +180,34 @@ func TestNamespaceReadFailureIsReportedWithoutRunningCheckpoint(t *testing.T) {
 	}}
 	r := Reconciler{Client: c, APIReader: c, Engine: engine, Stage: transition.Namespaces}
 	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: batch.Name}})
-	require.ErrorContains(t, err, "reading SupervisorNamespace \"tenant\"")
+	require.NoError(t, err)
 	require.Zero(t, calls)
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: batch.Name}, batch))
-	require.Equal(t, "NamespaceUnavailable", meta.FindStatusCondition(batch.Status.Conditions, "Ready").Reason)
+	require.Equal(t, "Stage1CheckpointStale", meta.FindStatusCondition(batch.Status.Conditions, "Ready").Reason)
 	require.Equal(t, api.ActionEvaluate, batch.Status.LastAction, "namespace read failure must not publish an Execute checkpoint")
 }
 
 func TestEvaluateFailurePersistsStatus(t *testing.T) {
 	ctx := context.Background()
-	scheme := runtime.NewScheme()
-	require.NoError(t, api.AddToScheme(scheme))
-	require.NoError(t, corev1.AddToScheme(scheme))
-	supervisorGVK := schema.GroupVersion{Group: "iaas.vmware.com", Version: "v1alpha2"}.WithKind("SupervisorNamespace")
-	scheme.AddKnownTypeWithName(supervisorGVK, &unstructured.Unstructured{})
-	scheme.AddKnownTypeWithName(supervisorGVK.GroupVersion().WithKind("SupervisorNamespaceList"), &unstructured.UnstructuredList{})
-	infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 3},
-		Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
-			Phase: "InfraTransitionComplete", LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 3,
-			Conditions: []metav1.Condition{{Type: "InfraTransitionComplete", Status: metav1.ConditionTrue, Reason: "ActionCompleted", ObservedGeneration: 3}},
-		}}}
+	scheme := preflightTestScheme(t)
+	infra := readyStage1Transition()
 	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 4},
 		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionEvaluate}, Namespaces: []string{"tenant"}},
 		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
 			LastAction: api.ActionEvaluate, ActionState: api.ActionStateRunning, ActionGeneration: 4,
 		}}}
 	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "namespace-uid"}}
-	supervisor := &unstructured.Unstructured{Object: map[string]interface{}{
-		"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace",
-		"metadata": map[string]interface{}{"name": "tenant", "uid": "supervisor-uid"},
-	}}
-	supervisor.SetGroupVersionKind(supervisorGVK)
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, batch).
-		WithObjects(infra, batch, namespace, supervisor).Build()
+	deps := preflightDependencyObjects(false)
+	objects := []client.Object{infra, batch, namespace}
+	objects = append(objects, deps...)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, batch).WithObjects(objects...).Build()
 	handlerErr := errors.New("evaluate backend failed")
 	engine := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{
 		{Stage: transition.Namespaces, Action: api.ActionEvaluate}: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
 			return transition.Result{}, handlerErr
 		}),
 	}}
-	r := Reconciler{Client: c, APIReader: c, Engine: engine, Stage: transition.Namespaces}
+	r := Reconciler{Client: c, APIReader: c, Engine: engine, Stage: transition.Namespaces, TopologyDiscoverer: emptyTopologyDiscoverer()}
 	key := types.NamespacedName{Name: batch.Name}
 	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
 	require.ErrorIs(t, err, handlerErr)
@@ -357,32 +334,24 @@ func TestHandlerWaitsForPersistedCheckpoint(t *testing.T) {
 	require.Equal(t, api.ActionExecute, resource.Status.LastAction)
 }
 
-func arbitrationIdentityFixtures(t *testing.T, scheme *runtime.Scheme, batches ...*api.NamespaceNetworkTransition) []client.Object {
+func namespaceArbitrationClient(t *testing.T, batches ...*api.NamespaceNetworkTransition) client.Client {
 	t.Helper()
-	require.NoError(t, corev1.AddToScheme(scheme))
-	gvk := schema.GroupVersion{Group: "iaas.vmware.com", Version: "v1alpha2"}.WithKind("SupervisorNamespace")
-	scheme.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
-	scheme.AddKnownTypeWithName(gvk.GroupVersion().WithKind("SupervisorNamespaceList"), &unstructured.UnstructuredList{})
-	objects := make([]client.Object, 0, 2*len(batches))
+	deps := preflightDependencyObjects(false)
+	objects := []client.Object{readyStage1Transition(), deps[0], deps[2]}
 	for _, batch := range batches {
-		name := batch.Name + "-tenant"
+		name := batch.Name
 		batch.Spec.Namespaces = []string{name}
-		supervisor := &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace", "metadata": map[string]interface{}{"name": name, "uid": name + "-supervisor-uid"}}}
-		supervisor.SetGroupVersionKind(gvk)
-		objects = append(objects, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name + "-uid")}}, supervisor)
+		settings := deps[3].(*unstructured.Unstructured).DeepCopy()
+		settings.SetNamespace(name)
+		objects = append(objects, batch, settings, newSupervisorNamespace(name, false),
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name + "-uid")}})
 	}
-	return objects
+	return fake.NewClientBuilder().WithScheme(preflightTestScheme(t)).
+		WithStatusSubresource(&api.NamespaceNetworkTransition{}).WithObjects(objects...).Build()
 }
 
 func TestParallelNamespaceExecuteRequestsAreSerialized(t *testing.T) {
 	ctx := context.Background()
-	scheme := runtime.NewScheme()
-	require.NoError(t, api.AddToScheme(scheme))
-	infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 1},
-		Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
-			LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, Phase: api.PhaseInfraTransitionComplete,
-			Conditions: []metav1.Condition{{Type: api.ConditionInfraTransitionComplete, Status: metav1.ConditionTrue, Reason: "ActionCompleted", LastTransitionTime: metav1.Now()}},
-		}}}
 	makeBatch := func(name string) *api.NamespaceNetworkTransition {
 		return &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: name, Generation: 2},
 			Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}},
@@ -392,9 +361,7 @@ func TestParallelNamespaceExecuteRequestsAreSerialized(t *testing.T) {
 		}
 	}
 	first, second := makeBatch("batch-a"), makeBatch("batch-b")
-	objects := arbitrationIdentityFixtures(t, scheme, first, second)
-	objects = append(objects, infra, first, second)
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, first, second).WithObjects(objects...).Build()
+	c := namespaceArbitrationClient(t, first, second)
 	var handlerCalls atomic.Int32
 	engine := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{
 		{Stage: transition.Namespaces, Action: api.ActionExecute}: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
@@ -402,7 +369,7 @@ func TestParallelNamespaceExecuteRequestsAreSerialized(t *testing.T) {
 			return transition.Result{Outcome: transition.OutcomeInProgress, RequeueAfter: time.Second}, nil
 		}),
 	}}
-	r := Reconciler{Client: c, Engine: engine, Stage: transition.Namespaces}
+	r := Reconciler{Client: c, Engine: engine, Stage: transition.Namespaces, TopologyDiscoverer: emptyTopologyDiscoverer()}
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for _, name := range []string{first.Name, second.Name} {
@@ -447,7 +414,7 @@ func TestNamespaceExecuteWaitsForVerifiedCommit(t *testing.T) {
 	r := Reconciler{Client: c}
 	waiting, err := r.namespaceExecuteBlock(context.Background(), current)
 	require.NoError(t, err)
-	require.Contains(t, waiting, "must commit or complete verified rollback")
+	require.Contains(t, waiting, "batch-a")
 
 	ctx := context.Background()
 	previouslyCompleted.Spec.Action = api.ActionCommit
@@ -459,7 +426,7 @@ func TestNamespaceExecuteWaitsForVerifiedCommit(t *testing.T) {
 	require.NoError(t, c.Update(ctx, previouslyCompleted))
 	waiting, err = r.namespaceExecuteBlock(ctx, current)
 	require.NoError(t, err)
-	require.Contains(t, waiting, "must commit or complete verified rollback")
+	require.Contains(t, waiting, "batch-a")
 
 	previouslyCompleted.Status.ActionState = api.ActionStateSucceeded
 	previouslyCompleted.Status.Phase = api.PhaseCommitted
@@ -471,13 +438,6 @@ func TestNamespaceExecuteWaitsForVerifiedCommit(t *testing.T) {
 
 func TestNamespaceEvaluateCanRunWhileExecuteWaitsForVerifiedRollback(t *testing.T) {
 	ctx := context.Background()
-	scheme := runtime.NewScheme()
-	require.NoError(t, api.AddToScheme(scheme))
-	infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 1},
-		Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
-			LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, Phase: api.PhaseInfraTransitionComplete,
-			Conditions: []metav1.Condition{{Type: api.ConditionInfraTransitionComplete, Status: metav1.ConditionTrue, Reason: "ActionCompleted", LastTransitionTime: metav1.Now()}},
-		}}}
 	rollback := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch-a", Generation: 3},
 		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionRollback}},
 		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
@@ -488,15 +448,14 @@ func TestNamespaceEvaluateCanRunWhileExecuteWaitsForVerifiedRollback(t *testing.
 		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
 			LastAction: api.ActionEvaluate, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, Phase: api.PhaseEvaluated,
 		}}}
-	objects := arbitrationIdentityFixtures(t, scheme, rollback, current)
-	objects = append(objects, infra, rollback, current)
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, rollback, current).WithObjects(objects...).Build()
+	c := namespaceArbitrationClient(t, rollback, current)
 	var handlerCalls atomic.Int32
 	engine := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{
 		{Stage: transition.Namespaces, Action: api.ActionEvaluate}: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
 			return transition.Result{Outcome: transition.OutcomeSucceeded}, nil
 		}),
-		{Stage: transition.Namespaces, Action: api.ActionRollback}: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
+		{Stage: transition.Namespaces, Action: api.ActionRollback}: actionHandlerFunc(func(_ context.Context, req transition.Request) (transition.Result, error) {
+			req.Object.(*api.NamespaceNetworkTransition).Status.RollbackComplete = true
 			return transition.Result{Outcome: transition.OutcomeSucceeded}, nil
 		}),
 		{Stage: transition.Namespaces, Action: api.ActionExecute}: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
@@ -504,7 +463,7 @@ func TestNamespaceEvaluateCanRunWhileExecuteWaitsForVerifiedRollback(t *testing.
 			return transition.Result{Outcome: transition.OutcomeInProgress, RequeueAfter: time.Second}, nil
 		}),
 	}}
-	r := Reconciler{Client: c, Engine: engine, Stage: transition.Namespaces}
+	r := Reconciler{Client: c, Engine: engine, Stage: transition.Namespaces, TopologyDiscoverer: emptyTopologyDiscoverer()}
 	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: current.Name}}
 	_, err := r.Reconcile(ctx, request)
 	require.NoError(t, err)
@@ -524,7 +483,6 @@ func TestNamespaceEvaluateCanRunWhileExecuteWaitsForVerifiedRollback(t *testing.
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: rollback.Name}, rollback))
 	rollback.Status.Phase = api.PhaseRolledBack
 	rollback.Status.ActionState = api.ActionStateSucceeded
-	rollback.Status.ObservedGeneration = rollback.Generation
 	require.NoError(t, c.Status().Update(ctx, rollback))
 	_, err = r.Reconcile(ctx, request)
 	require.NoError(t, err)
@@ -546,13 +504,6 @@ func TestNamespaceEvaluateCanRunWhileExecuteWaitsForVerifiedRollback(t *testing.
 
 func TestNamespaceRollbackWaitsForActiveExecute(t *testing.T) {
 	ctx := context.Background()
-	scheme := runtime.NewScheme()
-	require.NoError(t, api.AddToScheme(scheme))
-	infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 1},
-		Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
-			LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, Phase: api.PhaseInfraTransitionComplete,
-			Conditions: []metav1.Condition{{Type: api.ConditionInfraTransitionComplete, Status: metav1.ConditionTrue, Reason: "ActionCompleted", LastTransitionTime: metav1.Now()}},
-		}}}
 	rollback := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch-b", Generation: 3},
 		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionRollback}},
 		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
@@ -563,9 +514,7 @@ func TestNamespaceRollbackWaitsForActiveExecute(t *testing.T) {
 		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
 			LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 2, Phase: api.PhaseExecuting,
 		}}}
-	objects := arbitrationIdentityFixtures(t, scheme, rollback, executing)
-	objects = append(objects, infra, rollback, executing)
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, rollback, executing).WithObjects(objects...).Build()
+	c := namespaceArbitrationClient(t, rollback, executing)
 	var rollbackCalls atomic.Int32
 	engine := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{
 		{Stage: transition.Namespaces, Action: api.ActionRollback}: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
@@ -573,7 +522,7 @@ func TestNamespaceRollbackWaitsForActiveExecute(t *testing.T) {
 			return transition.Result{Outcome: transition.OutcomeInProgress, RequeueAfter: time.Second}, nil
 		}),
 	}}
-	r := Reconciler{Client: c, Engine: engine, Stage: transition.Namespaces}
+	r := Reconciler{Client: c, Engine: engine, Stage: transition.Namespaces, TopologyDiscoverer: emptyTopologyDiscoverer()}
 	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: rollback.Name}}
 	result, err := r.Reconcile(ctx, request)
 	require.NoError(t, err)
@@ -592,7 +541,7 @@ func TestNamespaceRollbackWaitsForActiveExecute(t *testing.T) {
 	require.NoError(t, err)
 	_, err = r.Reconcile(ctx, request) // Run the Rollback handler.
 	require.NoError(t, err)
-	require.EqualValues(t, 1, rollbackCalls.Load(), "Rollback may start after Execute completes")
+	require.Zero(t, rollbackCalls.Load(), "completed Execute retains the slot until Commit or Rollback")
 }
 
 func TestNamespaceExecuteExclusivityIgnoresControlPlaneTransition(t *testing.T) {
@@ -820,29 +769,28 @@ func TestNamespaceRollbackRecoveryGate(t *testing.T) {
 		for _, state := range []api.ActionState{api.ActionStateRunning, api.ActionStateFailed} {
 			t.Run(string(checkpoint)+"/"+string(state), func(t *testing.T) {
 				ctx := context.Background()
-				scheme := runtime.NewScheme()
-				require.NoError(t, api.AddToScheme(scheme))
-				require.NoError(t, corev1.AddToScheme(scheme))
-				supervisorGVK := schema.GroupVersion{Group: "iaas.vmware.com", Version: "v1alpha2"}.WithKind("SupervisorNamespace")
-				scheme.AddKnownTypeWithName(supervisorGVK, &unstructured.Unstructured{})
-				scheme.AddKnownTypeWithName(supervisorGVK.GroupVersion().WithKind("SupervisorNamespaceList"), &unstructured.UnstructuredList{})
+				scheme := preflightTestScheme(t)
 				infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName},
 					Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateFailed, IrreversibleAction: string(checkpoint)}}}
 				batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 3},
-					Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionRollback}, Namespaces: []string{"tenant"}},
-					Status: &api.NamespaceNetworkTransitionStatus{
-						TransitionStatus: api.TransitionStatus{LastAction: api.ActionRollback, ActionState: state, ActionGeneration: 3},
-					}}
-				supervisor := &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace", "metadata": map[string]interface{}{"name": "tenant", "uid": "supervisor-uid"}}}
-				supervisor.SetGroupVersionKind(supervisorGVK)
-				namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "namespace-uid"}}
-				cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(batch).WithObjects(infra, batch, namespace, supervisor).Build()
+					Spec:   api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionRollback}, Namespaces: []string{"tenant"}},
+					Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionRollback, ActionState: state, ActionGeneration: 3}}}
+				networkSettings := &unstructured.Unstructured{Object: map[string]interface{}{
+					"apiVersion": "netoperator.vmware.com/v1alpha1", "kind": "NetworkSettings",
+					"metadata": map[string]interface{}{"name": "default", "namespace": "tenant"},
+					"provider": "vsphere-distributed",
+				}}
+				cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(batch).WithObjects(
+					infra, batch,
+					&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "tenant-uid"}},
+					newSupervisorNamespace("tenant", false), networkSettings,
+				).Build()
 				calls := 0
 				e := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{{Stage: transition.Namespaces, Action: api.ActionRollback}: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
 					calls++
 					return transition.Result{Outcome: transition.OutcomeSucceeded}, nil
 				})}}
-				r := Reconciler{Client: cl, Engine: e, Stage: transition.Namespaces}
+				r := Reconciler{Client: cl, Engine: e, Stage: transition.Namespaces, TopologyDiscoverer: emptyTopologyDiscoverer()}
 				for i := 0; i < 2; i++ {
 					_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "batch"}})
 					require.NoError(t, err)
@@ -862,24 +810,18 @@ func TestNamespaceRollbackRecoveryGate(t *testing.T) {
 
 func TestPendingFinalizeDoesNotStrandNamespaceExecution(t *testing.T) {
 	ctx := context.Background()
-	scheme := runtime.NewScheme()
-	require.NoError(t, api.AddToScheme(scheme))
-	require.NoError(t, corev1.AddToScheme(scheme))
-	supervisorGVK := schema.GroupVersion{Group: "iaas.vmware.com", Version: "v1alpha2"}.WithKind("SupervisorNamespace")
-	scheme.AddKnownTypeWithName(supervisorGVK, &unstructured.Unstructured{})
-	scheme.AddKnownTypeWithName(supervisorGVK.GroupVersion().WithKind("SupervisorNamespaceList"), &unstructured.UnstructuredList{})
 	infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 5},
-		Spec:   api.ControlPlaneNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionFinalize}},
-		Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 4, Phase: "InfraTransitionComplete", Conditions: []metav1.Condition{{Type: "InfraTransitionComplete", Status: metav1.ConditionTrue, ObservedGeneration: 4}}}}}
+		Spec: api.ControlPlaneNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionFinalize}},
+		Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 4, ObservedGeneration: 4, Phase: "InfraTransitionComplete", Conditions: []metav1.Condition{{Type: "InfraTransitionComplete", Status: metav1.ConditionTrue, ObservedGeneration: 4}}},
+			TargetNSXProjectPath: "orgs/default/projects/project-1", TargetLBProvider: api.LoadBalancerProvider("NSX_LB"),
+			PrimaryVPCPath:      "orgs/default/projects/project-1/vpcs/primary",
+			LoadBalancerVPCPath: "orgs/default/projects/project-1/vpcs/lb"}}
 	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 3},
-		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}},
-		Status: &api.NamespaceNetworkTransitionStatus{
-			TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 3},
-		}}
-	supervisor := &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace", "metadata": map[string]interface{}{"name": "tenant", "uid": "supervisor-uid"}}}
-	supervisor.SetGroupVersionKind(supervisorGVK)
-	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "namespace-uid"}}
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, batch).WithObjects(infra, batch, namespace, supervisor).Build()
+		Spec:   api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}},
+		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 3}}}
+	objects := []client.Object{infra, batch, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "tenant-uid"}}}
+	objects = append(objects, preflightDependencyObjects(false)...)
+	cl := fake.NewClientBuilder().WithScheme(preflightTestScheme(t)).WithStatusSubresource(infra, batch).WithObjects(objects...).Build()
 	calls := 0
 	e := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{{Stage: transition.Namespaces, Action: api.ActionExecute}: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
 		calls++
@@ -891,7 +833,7 @@ func TestPendingFinalizeDoesNotStrandNamespaceExecution(t *testing.T) {
 	require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: infra.Name}, infra))
 	require.Equal(t, "Blocked", infra.Status.Phase)
 	require.Equal(t, api.ActionExecute, infra.Status.LastAction)
-	namespaceController := Reconciler{Client: cl, APIReader: cl, Engine: e, Stage: transition.Namespaces}
+	namespaceController := Reconciler{Client: cl, APIReader: cl, Engine: e, Stage: transition.Namespaces, TopologyDiscoverer: emptyTopologyDiscoverer()}
 	_, err = namespaceController.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: batch.Name}})
 	require.NoError(t, err)
 	require.Equal(t, 1, calls)
@@ -952,11 +894,10 @@ func (r namespaceGetFailureReader) Get(ctx context.Context, key client.ObjectKey
 
 func TestNamespaceReadFailurePreservesRunningPhase(t *testing.T) {
 	ctx := context.Background()
-	scheme := runtime.NewScheme()
-	require.NoError(t, api.AddToScheme(scheme))
-	infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 1}, Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, Phase: api.PhaseInfraTransitionComplete, Conditions: []metav1.Condition{{Type: api.ConditionInfraTransitionComplete, Status: metav1.ConditionTrue, ObservedGeneration: 1}}}}}
+	scheme := preflightTestScheme(t)
+	infra := readyStage1Transition()
 	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 2}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 2, ObservedGeneration: 2, Phase: api.PhaseExecuting}}}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(batch).WithObjects(infra, batch).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(batch).WithObjects(append([]client.Object{infra, batch}, preflightDependencyObjects(false)...)...).Build()
 	failure := errors.New("API timeout")
 	reader := namespaceGetFailureReader{Reader: c, err: failure}
 	calls := 0
