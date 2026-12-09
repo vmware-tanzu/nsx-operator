@@ -20,6 +20,13 @@ rules:
   verbs:
   - get
   - list
+  - watch
+- apiGroups:
+  - iaas.vmware.com
+  resources:
+  - supervisornamespaces
+  verbs:
+  - get
 - apiGroups:
   - migration.network.vmware.com
   resources:
@@ -68,6 +75,7 @@ rules:
   - netoperator.vmware.com
   resources:
   - workloadnetworkconfigurations
+  - networksettings
   verbs:
   - get
 ---
@@ -99,3 +107,18 @@ rules:
   - create
   - get
   - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: supervisor-network-migration-operator
+  namespace: vmware-system-vks-public
+rules:
+- apiGroups:
+  - ""
+  resourceNames:
+  - supervisor-properties
+  resources:
+  - configmaps
+  verbs:
+  - get

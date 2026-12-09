@@ -14,13 +14,21 @@ import (
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/controllers"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/infrastructure"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/topology"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/transition"
 	nsxmigration "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/migration"
 )
 
 // SetupWithManager registers both stages with input validation for Evaluate.
 func SetupWithManager(mgr ctrl.Manager) error {
-	return setupWithManager(mgr, func(r *controllers.Reconciler) error {
+	return SetupWithManagerAndTopologyDiscoverer(mgr, nil)
+}
+
+// SetupWithManagerAndTopologyDiscoverer provides the live topology reader to
+// namespace preflight and action handlers. A nil discoverer intentionally
+// blocks namespace actions and emits an error until discovery is implemented.
+func SetupWithManagerAndTopologyDiscoverer(mgr ctrl.Manager, discoverer topology.Discoverer) error {
+	return setupWithTopologyDiscoverer(mgr, discoverer, func(r *controllers.Reconciler) error {
 		return r.SetupWithManager(mgr)
 	})
 }
@@ -43,7 +51,13 @@ func setupWithManager(mgr ctrl.Manager, register func(*controllers.Reconciler) e
 func setupWithEvaluateHandler(mgr ctrl.Manager, evaluate transition.Handler, register func(*controllers.Reconciler) error) error {
 	reader := mgr.GetAPIReader()
 	engine := newEngineWithEvaluate(reader, nsxmigration.NewService(), evaluate)
-	return registerControllers(mgr.GetClient(), reader, engine, register)
+	return registerControllers(mgr.GetClient(), reader, engine, nil, register)
+}
+
+func setupWithTopologyDiscoverer(mgr ctrl.Manager, discoverer topology.Discoverer, register func(*controllers.Reconciler) error) error {
+	reader := mgr.GetAPIReader()
+	engine := newEngine(reader, nsxmigration.NewService())
+	return registerControllers(mgr.GetClient(), reader, engine, discoverer, register)
 }
 
 func newEngine(reader client.Reader, workflows transition.WorkflowDeleter) *transition.Engine {
@@ -62,10 +76,10 @@ func newEngineWithEvaluate(reader client.Reader, workflows transition.WorkflowDe
 	return &transition.Engine{Enabled: true, Handlers: handlers}
 }
 
-func registerControllers(c client.Client, reader client.Reader, engine *transition.Engine, register func(*controllers.Reconciler) error) error {
+func registerControllers(c client.Client, reader client.Reader, engine *transition.Engine, discoverer topology.Discoverer, register func(*controllers.Reconciler) error) error {
 	starter := &infrastructure.Service{Readiness: &infrastructure.KubernetesReadiness{Reader: reader}, Projects: nsxmigration.NewService()}
 	for _, stage := range []transition.Stage{transition.Infrastructure, transition.Namespaces} {
-		r := &controllers.Reconciler{Client: c, APIReader: reader, Engine: engine, Stage: stage}
+		r := &controllers.Reconciler{Client: c, APIReader: reader, Engine: engine, Stage: stage, TopologyDiscoverer: discoverer}
 		if stage == transition.Infrastructure {
 			r.Infrastructure = starter
 			if handler, ok := engine.Handlers[transition.Key{Stage: stage, Action: api.ActionEvaluate}].(interface {
