@@ -21,7 +21,7 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-func TestEndpointCRDAdmission(t *testing.T) {
+func TestVPCCRDAdmission(t *testing.T) {
 	type admissionCase struct {
 		name      string
 		spec, old map[string]any
@@ -63,6 +63,20 @@ func TestEndpointCRDAdmission(t *testing.T) {
 	}
 	tests[1].cases = append(tests[1].cases, admissionCase{"valid DNS subdomain allocation", map[string]any{"serviceEndpointName": "project-1:vpc_1:endpoint.1", "ipAllocationName": "allocation.example"}, nil, true})
 
+	withoutIntent := map[string]any{"allocationSize": 1}
+	withIntent := map[string]any{"allocationSize": 1, "usedFor": UsedForLBFrontend}
+	tests = append(tests, struct {
+		resource string
+		cases    []admissionCase
+	}{"ipaddressallocations", []admissionCase{
+		{"create without usedFor", withoutIntent, nil, true},
+		{"create with usedFor", withIntent, nil, true},
+		{"leave usedFor absent", withoutIntent, withoutIntent, true},
+		{"keep usedFor", withIntent, withIntent, true},
+		{"add usedFor", withIntent, withoutIntent, false},
+		{"remove usedFor", withoutIntent, withIntent, false},
+	}})
+
 	for _, tt := range tests {
 		t.Run(tt.resource, func(t *testing.T) {
 			data, err := os.ReadFile("../../../../build/yaml/crd/vpc/crd.nsx.vmware.com_" + tt.resource + ".yaml")
@@ -83,7 +97,7 @@ func TestEndpointCRDAdmission(t *testing.T) {
 			require.NoError(t, err)
 			for _, tc := range tt.cases {
 				t.Run(tc.name, func(t *testing.T) {
-					obj := map[string]any{}
+					obj := map[string]any{"metadata": map[string]any{"name": "test"}}
 					if tc.spec != nil {
 						obj["spec"] = tc.spec
 					}
