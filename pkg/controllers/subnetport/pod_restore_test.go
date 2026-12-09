@@ -402,3 +402,21 @@ func TestReconcileRestoreModeSkipsIncompletePod(t *testing.T) {
 		})
 	}
 }
+
+func TestRestoreFailureStatusWithStaleCache(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+	port := &v1alpha1.SubnetPort{ObjectMeta: metav1.ObjectMeta{Name: "port", Namespace: "ns"}}
+	api := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.SubnetPort{}).WithObjects(port).Build()
+	cached := podRestoreCachedClient{Client: api}
+	r := &SubnetPortReconciler{APIReader: api, restoreMode: true}
+
+	r.setSubnetPortReadyStatusFalse(cached, ctx, port, metav1.Now(), fmt.Errorf("restore failed"), (*serviceport.SubnetPortService)(nil), true, false)
+
+	actual := &v1alpha1.SubnetPort{}
+	require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(port), actual))
+	require.Len(t, actual.Status.Conditions, 1)
+	require.Equal(t, v1.ConditionFalse, actual.Status.Conditions[0].Status)
+	require.Equal(t, "SubnetPortNotReady", actual.Status.Conditions[0].Reason)
+}
