@@ -274,7 +274,7 @@ func TestNSXServiceAccountReconciler_Reconcile(t *testing.T) {
 			name: "RefreshNSXManagersAfterRestart",
 			prepareFunc: func(t *testing.T, r *NSXServiceAccountReconciler, ctx context.Context) *gomonkey.Patches {
 				r.Service.Client = r.Client
-				r.Service.NSXConfig.NsxApiManagers = []string{"new-manager-1:443", "new-manager-2:443"}
+				r.Service.NSXConfig.NsxApiManagers = []string{"https://192-163-128-2.private.broadcom.net", "https://new-manager-2:443"}
 				require.NoError(t, r.Client.Create(ctx, &nsxvmwarecomv1alpha1.NSXServiceAccount{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:       requestArgs.req.Name,
@@ -303,7 +303,7 @@ func TestNSXServiceAccountReconciler_Reconcile(t *testing.T) {
 				},
 				Status: nsxvmwarecomv1alpha1.NSXServiceAccountStatus{
 					Phase:       nsxvmwarecomv1alpha1.NSXServiceAccountPhaseRealized,
-					NSXManagers: []string{"new-manager-1:443", "new-manager-2:443"},
+					NSXManagers: []string{"192-163-128-2.private.broadcom.net", "new-manager-2:443"},
 					ClusterID:   "existing-cluster",
 					Secrets:     []nsxvmwarecomv1alpha1.NSXSecret{{Name: "existing-secret", Namespace: "ns1"}},
 				},
