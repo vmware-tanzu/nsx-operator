@@ -12,6 +12,7 @@ import (
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -170,6 +171,43 @@ func TestStagingShareRequiresExistingVPCConfiguration(t *testing.T) {
 	unstructured.RemoveNestedField(staging.Object, "spec", "networking", "vpcNetworkConfig")
 	require.NoError(t, kube.Update(ctx, staging))
 	require.ErrorContains(t, publisher.ensureShare(ctx, targetPath), "requires an existing spec.networking.vpcNetworkConfig")
+}
+
+func TestStagingShareFallsBackToV1Alpha1(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	legacy := &unstructured.Unstructured{}
+	legacy.SetGroupVersionKind(supervisorNamespaceGVK)
+	legacy.SetAPIVersion("iaas.vmware.com/v1alpha1")
+	legacy.SetName(StagingNamespace)
+	require.NoError(t, unstructured.SetNestedMap(legacy.Object, map[string]any{"vpc": "vpc"}, "spec", "vpcNetworkConfig"))
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(legacy).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if obj.GetObjectKind().GroupVersionKind() == supervisorNamespaceGVK {
+				return &meta.NoKindMatchError{GroupKind: supervisorNamespaceGVK.GroupKind(), SearchedVersions: []string{"v1alpha2"}}
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	publisher := Publisher{Reader: kube, Writer: kube}
+	require.NoError(t, publisher.ensureShare(ctx, targetPath))
+	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(legacy), legacy))
+	shares, found, err := unstructured.NestedSlice(legacy.Object, "spec", "vpcNetworkConfig", "sharedSubnets")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, []any{map[string]any{"path": targetPath}}, shares)
+}
+
+func TestStagingSubnetForbiddenReportsRBAC(t *testing.T) {
+	publisher, _, _ := testPublisher(t)
+	publisher.Reader = fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return apierrors.NewForbidden(vpc.GroupVersion.WithResource("subnets").GroupResource(), "", nil)
+		},
+	}).Build()
+	_, err := publisher.stagingSubnetReady(context.Background(), targetPath)
+	require.ErrorContains(t, err, "build/yaml/migration/rbac-staging")
+	require.True(t, apierrors.IsForbidden(err))
 }
 
 func TestSameNameVDNReplacementUsesNewLinkIdentity(t *testing.T) {

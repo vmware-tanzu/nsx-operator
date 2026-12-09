@@ -703,6 +703,8 @@ verified rollback preserves the restored baseline.
 
 WBS 1.4.4 deduplicates approved DVPGs across the owning batch. A later batch
 verifies reusable backing after Commit or rediscovers backing after Rollback.
+Production registration of the VDN mapping preparer depends on the WBS 1.4.9
+namespace Execute integration.
 WBS 1.4.5 checks live source and staging reservations for the owning batch
 before its provider switch. Net Operator continues staging eligible source
 addresses during coexistence.

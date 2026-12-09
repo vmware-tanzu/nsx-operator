@@ -322,7 +322,14 @@ func supervisorNamespaceRequest(operation admissionv1.Operation, object, usernam
 func TestStageOneAllowsOnlyMigrationControllerToAddStagingShares(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, api.AddToScheme(scheme))
-	validator := NamespaceLifecycleValidator{Reader: fake.NewClientBuilder().WithScheme(scheme).Build(), ControllerUser: "controller"}
+	batch := &api.NamespaceNetworkTransition{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 2},
+		Spec:       api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}},
+		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+			LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 2, ObservedGeneration: 2,
+		}},
+	}
+	validator := NamespaceLifecycleValidator{Reader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch).Build(), ControllerUser: "controller"}
 	const before = `{"spec":{"networking":{"vpcNetworkConfig":{"vpc":"vpc","sharedSubnets":[{"path":"first","vmDefault":"True"}]}}}}`
 	const after = `{"spec":{"networking":{"vpcNetworkConfig":{"vpc":"vpc","sharedSubnets":[{"path":"first","vmDefault":"True"},{"path":"second"}]}}}}`
 	for _, tc := range []struct {
@@ -346,6 +353,22 @@ func TestStageOneAllowsOnlyMigrationControllerToAddStagingShares(t *testing.T) {
 			require.Equal(t, tc.allowed, validator.Handle(context.Background(), req).Allowed)
 		})
 	}
+	req := supervisorNamespaceRequest(admissionv1.Update, after, "controller")
+	req.Name = "vmware-system-net-staging"
+	req.OldObject = runtime.RawExtension{Raw: []byte(before)}
+	validator.Reader = fake.NewClientBuilder().WithScheme(scheme).Build()
+	require.False(t, validator.Handle(context.Background(), req).Allowed)
+	stale := batch.DeepCopy()
+	stale.Status.ActionGeneration = 1
+	validator.Reader = fake.NewClientBuilder().WithScheme(scheme).WithObjects(stale).Build()
+	require.False(t, validator.Handle(context.Background(), req).Allowed)
+	validator.Reader = fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch).Build()
+	req.OldObject.Raw = []byte(`{"spec":{"vpcNetworkConfig":{"sharedSubnets":[]}}}`)
+	req.Object.Raw = []byte(`{"spec":{"vpcNetworkConfig":{"sharedSubnets":[{"path":"second"}]}}}`)
+	require.True(t, validator.Handle(context.Background(), req).Allowed)
+	req.Object.Raw = []byte(`{"metadata":{"deletionTimestamp":"2026-01-01T00:00:00Z"},"spec":{"networking":{"vpcNetworkConfig":{"vpc":"vpc","sharedSubnets":[{"path":"first","vmDefault":"True"},{"path":"second"}]}}}}`)
+	req.OldObject.Raw = []byte(`{"metadata":{"deletionTimestamp":"2026-01-01T00:00:00Z"},"spec":{"networking":{"vpcNetworkConfig":{"vpc":"vpc","sharedSubnets":[{"path":"first","vmDefault":"True"}]}}}}`)
+	require.False(t, validator.Handle(context.Background(), req).Allowed)
 }
 
 func TestNamespaceProviderDetectionHelpers(t *testing.T) {

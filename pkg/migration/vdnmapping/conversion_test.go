@@ -26,13 +26,32 @@ import (
 type conversionWorkflows struct {
 	current model.DvpgToSubnetWorkflow
 	puts    []string
+	missing error
 }
 
 func (f *conversionWorkflows) GetStatus(_ context.Context, workflowID string) (model.DvpgToSubnetWorkflow, error) {
 	if ptr.Deref(f.current.Id, "") != workflowID {
+		if f.missing != nil {
+			return model.DvpgToSubnetWorkflow{}, f.missing
+		}
 		return model.DvpgToSubnetWorkflow{}, &vapierrors.NotFound{}
 	}
 	return f.current, nil
+}
+
+func TestConverterHandlesValueNotFound(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		workflows := &conversionWorkflows{missing: fmt.Errorf("wrapped: %w", vapierrors.NotFound{})}
+		settings := &conversionSettings{tagged: tagged, path: targetPath + "/port-settings/dvpg-1"}
+		result, err := (&Converter{Workflows: workflows, PortSettings: settings}).Reconcile(context.Background(), conversionRequest())
+		require.NoError(t, err)
+		if tagged {
+			require.Equal(t, settings.path, result.PortSettingPath)
+			require.Empty(t, workflows.puts)
+		} else {
+			require.Equal(t, []string{nsxworkflow.DesiredStatePlan}, workflows.puts)
+		}
+	}
 }
 
 func (f *conversionWorkflows) Put(_ context.Context, workflow model.DvpgToSubnetWorkflow) error {

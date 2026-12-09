@@ -7,8 +7,11 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/util/retry"
@@ -24,9 +27,15 @@ const StagingNamespace = "vmware-system-net-staging"
 const maxStagingShares = 32
 
 var (
-	supervisorNamespaceGVK = schema.GroupVersionKind{Group: "iaas.vmware.com", Version: "v1alpha1", Kind: "SupervisorNamespace"}
-	stagingVPCConfig       = []string{"spec", "networking", "vpcNetworkConfig"}
+	supervisorNamespaceGVK = schema.GroupVersionKind{Group: "iaas.vmware.com", Version: "v1alpha2", Kind: "SupervisorNamespace"}
 )
+
+func stagingVPCConfig(ns *unstructured.Unstructured) []string {
+	if ns.GroupVersionKind().Version == "v1alpha1" {
+		return []string{"spec", "vpcNetworkConfig"}
+	}
+	return []string{"spec", "networking", "vpcNetworkConfig"}
+}
 
 // +kubebuilder:rbac:groups=iaas.vmware.com,resources=supervisornamespaces,resourceNames=vmware-system-net-staging,verbs=get;patch
 
@@ -39,7 +48,7 @@ func (p Publisher) ensureShare(ctx context.Context, path string) error {
 			return err
 		}
 		before := ns.DeepCopy()
-		if err := unstructured.SetNestedMap(ns.Object, cfg, stagingVPCConfig...); err != nil {
+		if err := unstructured.SetNestedMap(ns.Object, cfg, stagingVPCConfig(ns)...); err != nil {
 			return fmt.Errorf("updating staging SupervisorNamespace sharedSubnets: %w", err)
 		}
 		return p.Writer.Patch(ctx, ns, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
@@ -51,18 +60,25 @@ func (p Publisher) ensureShare(ctx context.Context, path string) error {
 func (p Publisher) stagingShare(ctx context.Context, paths ...string) (*unstructured.Unstructured, map[string]any, error) {
 	ns := &unstructured.Unstructured{}
 	ns.SetGroupVersionKind(supervisorNamespaceGVK)
-	if err := p.Reader.Get(ctx, client.ObjectKey{Name: StagingNamespace}, ns); err != nil {
+	err := p.Reader.Get(ctx, client.ObjectKey{Name: StagingNamespace}, ns)
+	if meta.IsNoMatchError(err) {
+		ns = &unstructured.Unstructured{}
+		ns.SetGroupVersionKind(schema.GroupVersionKind{Group: "iaas.vmware.com", Version: "v1alpha1", Kind: "SupervisorNamespace"})
+		err = p.Reader.Get(ctx, client.ObjectKey{Name: StagingNamespace}, ns)
+	}
+	if err != nil {
 		return nil, nil, fmt.Errorf("reading staging SupervisorNamespace: %w", err)
 	}
 	if !ns.GetDeletionTimestamp().IsZero() {
 		return nil, nil, fmt.Errorf("staging SupervisorNamespace %s is being deleted", ns.GetName())
 	}
-	cfg, found, err := unstructured.NestedMap(ns.Object, stagingVPCConfig...)
+	configPath := stagingVPCConfig(ns)
+	cfg, found, err := unstructured.NestedMap(ns.Object, configPath...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading staging SupervisorNamespace VPC configuration: %w", err)
 	}
 	if !found || cfg == nil {
-		return nil, nil, fmt.Errorf("staging SupervisorNamespace %s requires an existing spec.networking.vpcNetworkConfig", ns.GetName())
+		return nil, nil, fmt.Errorf("staging SupervisorNamespace %s requires an existing %s", ns.GetName(), strings.Join(configPath, "."))
 	}
 	shares, _, err := unstructured.NestedSlice(cfg, "sharedSubnets")
 	if err != nil {
@@ -103,6 +119,9 @@ func (p Publisher) stagingSubnetReady(ctx context.Context, path string) (bool, e
 	}
 	var subnets vpc.SubnetList
 	if err := p.Reader.List(ctx, &subnets, client.InNamespace(StagingNamespace)); err != nil {
+		if apierrors.IsForbidden(err) {
+			return false, fmt.Errorf("grant the migration ServiceAccount staging inventory access using build/yaml/migration/rbac-staging: %w", err)
+		}
 		return false, fmt.Errorf("listing staging Subnets: %w", err)
 	}
 	var match *vpc.Subnet

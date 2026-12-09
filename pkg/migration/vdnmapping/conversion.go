@@ -150,8 +150,9 @@ func (c *Converter) findSetting(ctx context.Context, conversion DVPGConversion, 
 func (c *Converter) getWorkflow(ctx context.Context, id string) (model.DvpgToSubnetWorkflow, bool, error) {
 	workflow, err := c.Workflows.GetStatus(ctx, id)
 	var notFound *vapierrors.NotFound
+	var notFoundValue vapierrors.NotFound
 	switch {
-	case errors.As(err, &notFound):
+	case errors.As(err, &notFound), errors.As(err, &notFoundValue):
 		return workflow, false, nil
 	case err != nil:
 		return workflow, false, fmt.Errorf("reading workflow %s: %w", id, err)

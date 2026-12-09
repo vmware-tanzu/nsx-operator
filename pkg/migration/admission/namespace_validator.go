@@ -133,7 +133,20 @@ func (v NamespaceLifecycleValidator) Handle(ctx context.Context, req admission.R
 	if req.Operation == admissionv1.Update && namespaceProviderConfigurationChanged(oldObject, object) {
 		if req.Name == "vmware-system-net-staging" && v.ControllerUser != "" && req.UserInfo.Username == v.ControllerUser &&
 			onlyStagingSharesAdded(oldObject, object) {
-			return admission.Allowed("migration controller added staging subnet shares")
+			if !oldObject.GetDeletionTimestamp().IsZero() || !object.GetDeletionTimestamp().IsZero() {
+				return admission.Denied("staging SupervisorNamespace is being deleted")
+			}
+			var transitions api.NamespaceNetworkTransitionList
+			if err := v.Reader.List(ctx, &transitions); err != nil {
+				return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("checking staging share Execute checkpoint: %w", err))
+			}
+			for i := range transitions.Items {
+				t := &transitions.Items[i]
+				if t.DeletionTimestamp.IsZero() && t.Spec.Action == api.ActionExecute && namespaceControllerMayChange(t) {
+					return admission.Allowed("migration controller added staging subnet shares during Namespace Execute")
+				}
+			}
+			return admission.Denied("staging subnet shares require an active Namespace Execute checkpoint")
 		}
 		coexistence, err := v.inCoexistenceMode(ctx)
 		if err != nil {
@@ -157,6 +170,9 @@ func (v NamespaceLifecycleValidator) Handle(ctx context.Context, req admission.R
 
 func onlyStagingSharesAdded(oldObject, newObject *unstructured.Unstructured) bool {
 	configPath := []string{"spec", "networking", "vpcNetworkConfig"}
+	if !hasNonNilField(oldObject, configPath...) {
+		configPath = []string{"spec", "vpcNetworkConfig"}
+	}
 	oldConfig, _, _ := unstructured.NestedFieldNoCopy(oldObject.Object, configPath...)
 	if _, ok := oldConfig.(map[string]any); !ok {
 		return false
