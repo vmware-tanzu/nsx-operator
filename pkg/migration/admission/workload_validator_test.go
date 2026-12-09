@@ -237,7 +237,7 @@ func TestWorkloadControllerCheckpointAndFields(t *testing.T) {
 		}
 	}
 
-	t.Run("missing trusted expected VM update fails closed", func(t *testing.T) {
+	t.Run("missing production resolver reports configuration error", func(t *testing.T) {
 		status := api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 2, ObservedGeneration: 2}
 		transition := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 2}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"kube-system"}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: status}}
 		validator := WorkloadCutoverValidator{Reader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(transition).Build()}
@@ -247,7 +247,15 @@ func TestWorkloadControllerCheckpointAndFields(t *testing.T) {
 			UserInfo:  authenticationv1.UserInfo{Username: NetOperatorControllerUser},
 			OldObject: runtime.RawExtension{Raw: []byte(old)}, Object: runtime.RawExtension{Raw: []byte(allowed)},
 		}}
-		require.False(t, validator.Handle(context.Background(), req).Allowed)
+		response := validator.Handle(context.Background(), req)
+		require.False(t, response.Allowed)
+		require.EqualValues(t, http.StatusServiceUnavailable, response.Result.Code)
+		require.Contains(t, response.Result.Message, "expected VM migration update resolver is not configured")
+
+		req.UserInfo.Username = VMOperatorControllerUser
+		response = validator.Handle(context.Background(), req)
+		require.False(t, response.Allowed)
+		require.EqualValues(t, http.StatusForbidden, response.Result.Code)
 	})
 	t.Run("expected VM update resolver error returns unavailable", func(t *testing.T) {
 		status := api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 2, ObservedGeneration: 2}

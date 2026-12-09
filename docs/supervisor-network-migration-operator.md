@@ -640,9 +640,10 @@ delete in the protected scope. With a current Running or Failed Execute
 checkpoint (or namespace Rollback checkpoint), the handler permits Net Operator
 to update a VM's transition annotation and `networkInterfaces` only when a
 trusted expected-state resolver is configured and the requested values match.
-The current manager registration does not configure that resolver, so protected
-VM updates fail closed and cutover remains blocked until its trusted state source
-is integrated. Other
+The current manager registration does not configure that resolver. An otherwise
+eligible Net Operator VM update returns a ServiceUnavailable admission response
+that identifies the missing resolver. Integrate the trusted state source before
+installing the opt-in workload webhook for cutover. Other
 workload fields and controller writes remain denied pending confirmation of the
 required operations with their owners. This provisional allowlist can block
 cutover or recovery until those integrations are confirmed. It does not verify

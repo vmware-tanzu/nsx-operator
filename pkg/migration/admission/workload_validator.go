@@ -90,15 +90,14 @@ func (v WorkloadCutoverValidator) Handle(ctx context.Context, req admission.Requ
 		return admission.Allowed("namespace is outside unresolved migration scope")
 	}
 	if req.Operation == admissionv1.Update && protection.controllerMayChange &&
-		isWorkloadController(req.UserInfo.Username) && oldObject.GetUID() != "" &&
+		resource == "virtualmachines" && req.UserInfo.Username == NetOperatorControllerUser && oldObject.GetUID() != "" &&
 		oldObject.GetUID() == newObject.GetUID() {
-		var expected *ExpectedVMUpdate
-		if resource == "virtualmachines" && req.UserInfo.Username == NetOperatorControllerUser && v.ExpectedVMUpdate != nil {
-			var resolveErr error
-			expected, resolveErr = v.ExpectedVMUpdate(ctx, req.Namespace, oldObject.GetName(), oldObject.GetUID(), protection.name, req.Resource.Version)
-			if resolveErr != nil {
-				return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("resolving expected VM migration update: %w", resolveErr))
-			}
+		if v.ExpectedVMUpdate == nil {
+			return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("expected VM migration update resolver is not configured for transition %s", protection.name))
+		}
+		expected, err := v.ExpectedVMUpdate(ctx, req.Namespace, oldObject.GetName(), oldObject.GetUID(), protection.name, req.Resource.Version)
+		if err != nil {
+			return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("resolving expected VM migration update: %w", err))
 		}
 		if expected != nil && onlyAllowedWorkloadFieldsChanged(req.UserInfo.Username, resource, req.Resource.Version, oldObject, newObject, expected) {
 			return admission.Allowed("checkpoint-authorized controller workload update")
@@ -161,15 +160,6 @@ func onlyAllowedWorkloadFieldsChanged(username, resource, version string, oldObj
 		}
 	}
 	return reflect.DeepEqual(oldValue, newValue)
-}
-
-func isWorkloadController(username string) bool {
-	switch username {
-	case NCPControllerUser, NetOperatorControllerUser, VMOperatorControllerUser, AKOControllerUser:
-		return true
-	default:
-		return false
-	}
 }
 
 func workloadResource(req admission.Request) (resource string, relevant bool) {
