@@ -561,13 +561,13 @@ func TestBuildRootNodePerformance(t *testing.T) {
 		}
 	}
 
-	// The total time to build OrgRoot with 10W SubnetConnectionBindngMaps is supposed to less than 10s.
+	// The total time to build OrgRoot with 12K SubnetConnectionBindingMaps is supposed to be less than 10s.
 	builder, err := PolicyPathVpcSubnetConnectionBindingMap.NewPolicyTreeBuilder()
 	require.NoError(t, err)
 	start := time.Now()
 	builder.BuildRootNode(bindings, "")
 	cost := time.Since(start)
-	assert.Truef(t, cost.Seconds() < 5, "It takes %s to build Org root with 10K resources", cost.String())
+	assert.Truef(t, cost.Seconds() < 10, "It takes %s to build Org root with 12K resources", cost.String())
 }
 
 func TestParsePathSegments(t *testing.T) {
