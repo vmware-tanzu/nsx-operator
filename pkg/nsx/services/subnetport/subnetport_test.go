@@ -1478,13 +1478,6 @@ func TestSubnetPortService_AllocateAndReleasePortFromSubnet(t *testing.T) {
 		},
 	}
 	subnetPortService := createSubnetPortService(t)
-	// This test doesn't exercise the DHCPv6-pool-statistics path; keep NSXCheckVersion(IPv6)
-	// false so checkIPv6Capacity's DHCP-sourced branch keeps its unconditional-allow fallback
-	// instead of calling the (unmocked) real Cluster.GetVersion().
-	patches := gomonkey.ApplyMethod(reflect.TypeOf(subnetPortService.NSXClient), "NSXCheckVersion", func(_ *nsx.Client, _ int) bool {
-		return false
-	})
-	defer patches.Reset()
 	// Reset Subnet totalIP without SubnetPort does not influence the port count info
 	subnetPortService.ResetSubnetTotalIP(subnetPath)
 
@@ -1605,15 +1598,14 @@ func TestSubnetPortService_AllocatePortFromSubnet(t *testing.T) {
 
 	dhcpRelaySubnet := &model.VpcSubnet{
 		Ipv4SubnetSize:   common.Int64(16),
-		IpAddresses:      []string{"10.0.0.1/28"},
+		IpAddresses:      []string{"10.0.0.0/28", "2001:db8::/64"},
 		Path:             &subnetPath,
 		Id:               &subnetId,
 		SubnetDhcpConfig: &model.SubnetDhcpConfig{Mode: common.String("DHCP_RELAY")},
 	}
 
 	dhcpRelaySubnet1 := &model.VpcSubnet{
-		Ipv4SubnetSize:   common.Int64(16),
-		IpAddresses:      []string{"10.0.0.1/30"},
+		IpAddresses:      []string{"10.0.0.0/30", "2001:db8::/64"},
 		Path:             &subnetPath,
 		Id:               &subnetId,
 		SubnetDhcpConfig: &model.SubnetDhcpConfig{Mode: common.String("DHCP_RELAY")},
@@ -1796,7 +1788,7 @@ func TestSubnetPortService_AllocatePortFromSubnet(t *testing.T) {
 					getFunc: func(orgIdParam string, projectIdParam string, vpcIdParam string, subnetIdParam string, poolIdParam string) (model.IpAddressPool, error) {
 						if poolIdParam == "static-ipv6-default" {
 							return model.IpAddressPool{
-								PoolUsage: &model.PolicyPoolUsage{TotalIps: common.Int64(20)},
+								PoolUsage: &model.PolicyPoolUsage{TotalIpsCount: common.String("20")},
 							}, nil
 						}
 						return model.IpAddressPool{}, nil
@@ -1807,7 +1799,7 @@ func TestSubnetPortService_AllocatePortFromSubnet(t *testing.T) {
 			expectedValue: true,
 		},
 		{
-			name:                   "Allocate SubnetPort when static IPv6 pool usage is unavailable",
+			name:                   "Reject SubnetPort when static IPv6 pool usage is unavailable",
 			subnet:                 staticIPv6Subnet,
 			interfaceIPType:        v1alpha1.IPAddressTypeIPv6,
 			staticIPAllocationType: v1alpha1.StaticIPAllocationTypeIPv6,
@@ -1819,10 +1811,10 @@ func TestSubnetPortService_AllocatePortFromSubnet(t *testing.T) {
 				}
 				return nil
 			},
-			expectedValue: true,
+			expectedErr: "missing total_ips_count",
 		},
 		{
-			name:                   "Allocate shared SubnetPort when static IPv6 pool usage is unavailable",
+			name:                   "Reject shared SubnetPort when only the deprecated IPv6 total is present",
 			subnet:                 staticIPv6Subnet,
 			sharedSubnet:           true,
 			interfaceIPType:        v1alpha1.IPAddressTypeIPv6,
@@ -1830,12 +1822,12 @@ func TestSubnetPortService_AllocatePortFromSubnet(t *testing.T) {
 			prepareFunc: func(service *SubnetPortService) *gomonkey.Patches {
 				service.NSXClient.IPPoolClient = &mockFuncIPPoolClient{
 					getFunc: func(_, _, _, _, _ string) (model.IpAddressPool, error) {
-						return model.IpAddressPool{}, nil
+						return model.IpAddressPool{PoolUsage: &model.PolicyPoolUsage{TotalIps: common.Int64(0)}}, nil
 					},
 				}
 				return nil
 			},
-			expectedValue: true,
+			expectedErr: "missing total_ips_count",
 		},
 		{
 			name:                   "Allocate Dual-Stack SubnetPort failed due to IPv4 starvation",
@@ -1874,7 +1866,7 @@ func TestSubnetPortService_AllocatePortFromSubnet(t *testing.T) {
 						}
 						if poolIdParam == "static-ipv6-default" {
 							return model.IpAddressPool{
-								PoolUsage: &model.PolicyPoolUsage{TotalIps: common.Int64(0)},
+								PoolUsage: &model.PolicyPoolUsage{TotalIpsCount: common.String("0")},
 							}, nil
 						}
 						return model.IpAddressPool{}, nil
@@ -1910,8 +1902,13 @@ func TestSubnetPortService_AllocatePortFromSubnet(t *testing.T) {
 			expectedValue: true,
 		},
 		{
-			name:                   "Allocate SubnetPort from DHCPv6 server Subnet failed when large PoolSize is exhausted",
-			subnet:                 dhcpServerIPv6Subnet,
+			name: "Allocate SubnetPort from DHCPv6 stateless server Subnet failed when large PoolSize is exhausted",
+			subnet: &model.VpcSubnet{
+				Path:               &subnetPath,
+				Id:                 &subnetId,
+				IpAddressType:      common.String(model.VpcSubnet_IP_ADDRESS_TYPE_IPV6),
+				SubnetDhcpv6Config: &model.SubnetDhcpv6Config{Mode: common.String(model.SubnetDhcpv6Config_MODE_SERVER_STATELESS)},
+			},
 			sharedSubnet:           true,
 			interfaceIPType:        v1alpha1.IPAddressTypeIPv6,
 			staticIPAllocationType: v1alpha1.StaticIPAllocationTypeNone,
@@ -2137,6 +2134,213 @@ func TestSubnetPortService_AllocatePortFromSubnet(t *testing.T) {
 	}
 }
 
+func TestAllocatePortFromSubnet_DHCPv6RelayCapacity(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		prefix      *int64
+		cidrs       []string
+		allocations int
+		checkFull   bool
+		wantError   bool
+	}{
+		{name: "default /64 supports allocation", allocations: 1},
+		{name: "explicit /125 overrides mixed CIDRs", prefix: common.Int64(125), cidrs: []string{"192.0.2.0/24", "2001:db8::/64"}, allocations: 4, checkFull: true},
+		{name: "falls back to IPv6 CIDRs only", cidrs: []string{"192.0.2.0/24", "2001:db8::/126", "2001:db8::4/127"}, allocations: 2, checkFull: true},
+		{name: "reserved addresses exhaust /127", prefix: common.Int64(127), checkFull: true},
+		{name: "invalid prefix rejected", prefix: common.Int64(129), wantError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service := createSubnetPortService(t)
+			service.NSXClient.DhcpServerConfigStatsClient = nil
+			subnet := &model.VpcSubnet{
+				Path:             common.String("/orgs/default/projects/default/vpcs/vpc/subnets/subnet"),
+				Ipv6PrefixLength: test.prefix,
+				IpAddresses:      test.cidrs,
+				SubnetDhcpv6Config: &model.SubnetDhcpv6Config{
+					Mode: common.String(model.SubnetDhcpv6Config_MODE_RELAY),
+				},
+			}
+			allocate := func() (bool, error) {
+				return service.AllocatePortFromSubnet(subnet, false, v1alpha1.IPAddressTypeIPv6, v1alpha1.StaticIPAllocationTypeNone, nil)
+			}
+			if test.wantError {
+				ok, err := allocate()
+				require.ErrorContains(t, err, "invalid IPv6 prefix length")
+				require.False(t, ok)
+				return
+			}
+			for attempt := 0; attempt < test.allocations; attempt++ {
+				ok, err := allocate()
+				require.NoError(t, err)
+				require.True(t, ok)
+			}
+			if test.checkFull {
+				ok, err := allocate()
+				require.NoError(t, err)
+				require.False(t, ok)
+			}
+			service.updateExhaustedSubnet(*subnet.Path)
+			ok, err := allocate()
+			require.NoError(t, err)
+			require.False(t, ok)
+		})
+	}
+}
+
+func TestAllocatePortFromSubnet_DHCPv6RelayCapacityReset(t *testing.T) {
+	service := createSubnetPortService(t)
+	subnet := &model.VpcSubnet{
+		Path:             common.String("/orgs/default/projects/default/vpcs/vpc/subnets/subnet"),
+		Ipv6PrefixLength: common.Int64(126),
+		SubnetDhcpv6Config: &model.SubnetDhcpv6Config{
+			Mode: common.String(model.SubnetDhcpv6Config_MODE_RELAY),
+		},
+	}
+	allocate := func(want bool) {
+		t.Helper()
+		ok, err := service.AllocatePortFromSubnet(subnet, false, v1alpha1.IPAddressTypeIPv6, v1alpha1.StaticIPAllocationTypeNone, nil)
+		require.NoError(t, err)
+		require.Equal(t, want, ok)
+	}
+
+	allocate(false)
+	patches := gomonkey.ApplyMethod(service.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, _ int) bool { return true })
+	defer patches.Reset()
+	patches.ApplyMethod(reflect.TypeOf(service.NSXClient.DhcpServerConfigStatsClient), "Get", func(_ *fakeStatsClient, _, _, _, _ string, _ *string, _ *string, _ *bool, _ *bool, _ *string, _ *int64, _ *bool, _ *string) (model.DhcpServerStatistics, error) {
+		return model.DhcpServerStatistics{
+			DhcpIpv6: &model.DhcpIpv6Statistics{
+				IpPoolStats: []model.DhcpIpv6IpPoolUsage{{PoolSize: common.String("1")}},
+			},
+		}, nil
+	})
+	subnet.SubnetDhcpv6Config.Mode = common.String(model.SubnetDhcpv6Config_MODE_SERVER)
+	allocate(true)
+	service.ReleasePortInSubnet(*subnet.Path, v1alpha1.IPAddressTypeIPv6, v1alpha1.StaticIPAllocationTypeNone, nil)
+	subnet.SubnetDhcpv6Config.Mode = common.String(model.SubnetDhcpv6Config_MODE_RELAY)
+	allocate(false)
+	subnet.Ipv6PrefixLength = common.Int64(125)
+	allocate(false)
+	service.ResetSubnetTotalIP(*subnet.Path)
+	for attempt := 0; attempt < 4; attempt++ {
+		allocate(true)
+	}
+	allocate(false)
+}
+
+func TestDHCPv6MissingStatsHonorsExhaustion(t *testing.T) {
+	service := createSubnetPortService(t)
+	subnet := &model.VpcSubnet{
+		Path:               common.String("/orgs/default/projects/default/vpcs/vpc/subnets/subnet"),
+		SubnetDhcpv6Config: &model.SubnetDhcpv6Config{Mode: common.String(model.SubnetDhcpv6Config_MODE_SERVER)},
+	}
+	for _, supported := range []bool{false, true} {
+		t.Run(fmt.Sprintf("supported=%t", supported), func(t *testing.T) {
+			patches := gomonkey.ApplyMethod(service.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, _ int) bool { return supported })
+			defer patches.Reset()
+			info := &CountInfo{exhaustedCheckTime: time.Now()}
+			check := func(want bool) {
+				t.Helper()
+				ok, err := service.checkIPv6Capacity(subnet, false, info, common.VPCResourceInfo{}, false, 1)
+				require.NoError(t, err)
+				require.Equal(t, want, ok)
+			}
+			check(false)
+			info.exhaustedCheckTime = time.Now().Add(-IPReleaseTime)
+			check(true)
+		})
+	}
+}
+
+func TestAllocatePortFromSubnet_DHCPv4RelayPrefersCIDR(t *testing.T) {
+	service := createSubnetPortService(t)
+	subnet := &model.VpcSubnet{
+		Path:             common.String("/orgs/default/projects/default/vpcs/vpc/subnets/subnet"),
+		Ipv4SubnetSize:   common.Int64(16),
+		IpAddresses:      []string{"192.0.2.0/29", "2001:db8::/64"},
+		SubnetDhcpConfig: &model.SubnetDhcpConfig{Mode: common.String(model.SubnetDhcpConfig_MODE_RELAY)},
+	}
+	for allocation := 0; allocation < 5; allocation++ {
+		ok, err := service.AllocatePortFromSubnet(subnet, false, v1alpha1.IPAddressTypeIPv4, "", nil)
+		require.NoError(t, err)
+		require.Equal(t, allocation < 4, ok)
+	}
+}
+
+func TestStaticIPv4PoolSize(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		exact *string
+		want  bool
+	}{
+		{"exact zero takes precedence over legacy total", common.String("0"), false},
+		{"missing exact count falls back to legacy total", nil, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service := createSubnetPortService(t)
+			service.NSXClient.IPPoolClient = &mockFuncIPPoolClient{getFunc: func(_, _, _, _, _ string) (model.IpAddressPool, error) {
+				return model.IpAddressPool{PoolUsage: &model.PolicyPoolUsage{TotalIpsCount: test.exact, TotalIps: common.Int64(1)}}, nil
+			}}
+			subnet := &model.VpcSubnet{
+				Path:           common.String("/orgs/default/projects/default/vpcs/vpc/subnets/subnet"),
+				AdvancedConfig: &model.SubnetAdvancedConfig{StaticIpAllocation: &model.StaticIpAllocation{Enabled: common.Bool(true)}},
+			}
+			ok, err := service.AllocatePortFromSubnet(subnet, false, v1alpha1.IPAddressTypeIPv4, v1alpha1.StaticIPAllocationTypeIPv4, nil)
+			require.NoError(t, err)
+			require.Equal(t, test.want, ok)
+		})
+	}
+}
+
+func TestAllocatePortFromSubnet_StaticIPv6ExactPoolSize(t *testing.T) {
+	const largePool = "18446744073709551614"
+	for _, test := range []struct {
+		name      string
+		total     string
+		legacy    int64
+		shared    bool
+		requested int64
+		want      bool
+		wantError bool
+	}{
+		{name: "large pool overrides negative legacy value", total: largePool, legacy: -2, want: true},
+		{name: "zero overrides positive legacy value", total: "0", legacy: 20},
+		{name: "shared pool has one address left", total: "9223372036854775808", legacy: -1, shared: true, requested: 9223372036854775807, want: true},
+		{name: "shared pool exhausted", total: "9223372036854775807", legacy: -1, shared: true, requested: 9223372036854775807},
+		{name: "malformed total", total: "invalid", legacy: 20, wantError: true},
+		{name: "negative total", total: "-1", legacy: 20, wantError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service := createSubnetPortService(t)
+			subnet := &model.VpcSubnet{
+				Path: common.String("/orgs/default/projects/default/vpcs/vpc/subnets/subnet"),
+				AdvancedConfig: &model.SubnetAdvancedConfig{
+					StaticIpAllocation: &model.StaticIpAllocation{Enabled: common.Bool(true)},
+				},
+			}
+			service.NSXClient.IPPoolClient = &mockFuncIPPoolClient{
+				getFunc: func(_, _, _, _, poolID string) (model.IpAddressPool, error) {
+					require.Equal(t, "static-ipv6-default", poolID)
+					return model.IpAddressPool{PoolUsage: &model.PolicyPoolUsage{
+						TotalIpsCount:          common.String(test.total),
+						TotalIps:               common.Int64(test.legacy),
+						RequestedIpAllocations: common.Int64(test.requested),
+					}}, nil
+				},
+			}
+			ok, err := service.AllocatePortFromSubnet(subnet, test.shared, v1alpha1.IPAddressTypeIPv6, v1alpha1.StaticIPAllocationTypeIPv6, nil)
+			require.Equal(t, test.want, ok)
+			if test.wantError {
+				require.ErrorContains(t, err, "invalid total_ips_count")
+				return
+			}
+			require.NoError(t, err)
+			info, exists := service.SubnetPortStore.PortCountInfo.Load(*subnet.Path)
+			require.True(t, exists)
+			require.Equal(t, test.total, info.(*CountInfo).totalStaticIPv6.String())
+		})
+	}
+}
+
 // An exhausted pool must recover after expansion
 // without restarting the operator or resetting its in-flight reservations.
 func TestAllocatePortFromSubnet_StaticPoolResize(t *testing.T) {
@@ -2160,8 +2364,11 @@ func TestAllocatePortFromSubnet_StaticPoolResize(t *testing.T) {
 			total := int64(3)
 			poolReads := 0
 			service.NSXClient.IPPoolClient = &mockFuncIPPoolClient{
-				getFunc: func(_, _, _, _, _ string) (model.IpAddressPool, error) {
+				getFunc: func(_, _, _, _, poolID string) (model.IpAddressPool, error) {
 					poolReads++
+					if poolID == "static-ipv6-default" {
+						return model.IpAddressPool{PoolUsage: &model.PolicyPoolUsage{TotalIpsCount: common.String(fmt.Sprint(total))}}, nil
+					}
 					return model.IpAddressPool{PoolUsage: &model.PolicyPoolUsage{TotalIps: common.Int64(total)}}, nil
 				},
 			}

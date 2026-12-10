@@ -108,10 +108,11 @@ func (s *SubnetIPPoolsStorage) fetchIPPools(ctx context.Context, namespace, nsxS
 
 		if pool.PoolUsage != nil {
 			pu := pool.PoolUsage
+			// TODO: Migrate EAS pool usage to the exact string counts so IPv6 totals can exceed int64.
 			item.PoolUsage = &easv1alpha1.IPPoolUsage{
-				TotalIPs:               DerefInt64(pu.TotalIps),
-				AvailableIPs:           DerefInt64(pu.AvailableIps),
-				AllocatedIPAllocations: DerefInt64(pu.AllocatedIpAllocations),
+				TotalIPs:               DerefInt64(pu.TotalIps),               //nolint:staticcheck // SA1019: preserve the existing EAS API field.
+				AvailableIPs:           DerefInt64(pu.AvailableIps),           //nolint:staticcheck // SA1019: preserve the existing EAS API field.
+				AllocatedIPAllocations: DerefInt64(pu.AllocatedIpAllocations), //nolint:staticcheck // SA1019: preserve the existing EAS API field.
 				RequestedIPAllocations: DerefInt64(pu.RequestedIpAllocations),
 				ReservedIPs:            DerefString(pu.ReservedIps),
 			}
