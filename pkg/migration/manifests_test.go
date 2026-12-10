@@ -159,7 +159,7 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 		}
 		for _, resource := range rule.Resources {
 			if resource == "controlplanenetworktransitions" {
-				require.ElementsMatch(t, []string{"get", "list", "patch", "watch"}, rule.Verbs)
+				require.ElementsMatch(t, []string{"get", "list", "patch", "update", "watch"}, rule.Verbs)
 			}
 			if resource == "controlplanenetworktransitions/status" {
 				statusPatches = true

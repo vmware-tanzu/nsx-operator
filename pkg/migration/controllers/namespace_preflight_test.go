@@ -497,7 +497,7 @@ func TestFindActiveNamespaceBatchConflictsOnSharedDVPG(t *testing.T) {
 			name = "network-b"
 		}
 		return topology.BatchSnapshot{Complete: true, Resources: []topology.ResourceIdentity{{
-			Kind: topology.ResourceDVPG, Key: "vcenter-uuid:dvpg-moid", VDNName: name,
+			ResourceType: topology.ResourceDVPG, Key: "vcenter-uuid:dvpg-moid", VDNName: name,
 		}}}, nil
 	}}
 	outcome, err := checkNamespaceBatchPrerequisites(context.Background(), c, current, discoverer)
@@ -518,7 +518,7 @@ func TestSharedVDNOnlyConflictsWhenResourcesAreMutated(t *testing.T) {
 		TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"b"},
 	}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "shared"}}}}}
 	c := fake.NewClientBuilder().WithScheme(preflightTestScheme(t)).WithObjects(current, other).Build()
-	dvpg := topology.ResourceIdentity{Kind: topology.ResourceDVPG, Key: "vc:dvpg"}
+	dvpg := topology.ResourceIdentity{ResourceType: topology.ResourceDVPG, Key: "vc:dvpg"}
 	for _, tc := range []struct {
 		name         string
 		resources    []topology.ResourceIdentity
@@ -553,7 +553,7 @@ func TestUnresolvedBatchDiscoveryFailureBlocksWithDiagnosis(t *testing.T) {
 				if batch.Name == "other" {
 					return topology.BatchSnapshot{}, &inspection.ConfigurationError{Message: "source VDN missing"}
 				}
-				return topology.BatchSnapshot{Complete: true, Resources: []topology.ResourceIdentity{{Kind: topology.ResourceDVPG, Key: "vc:dvpg"}}}, nil
+				return topology.BatchSnapshot{Complete: true, Resources: []topology.ResourceIdentity{{ResourceType: topology.ResourceDVPG, Key: "vc:dvpg"}}}, nil
 			}}
 			var outcome preflightOutcome
 			var err error
@@ -849,7 +849,7 @@ func TestStartedExecuteProceedsPastPendingExecute(t *testing.T) {
 						LastAction: api.ActionEvaluate, ActionState: api.ActionStateSucceeded, ActionGeneration: 2,
 					}},
 				}
-				resource := topology.ResourceIdentity{Kind: topology.ResourceDVPG, Key: "vc:shared"}
+				resource := topology.ResourceIdentity{ResourceType: topology.ResourceDVPG, Key: "vc:shared"}
 				snapshot := topology.BatchSnapshot{Complete: true, Resources: []topology.ResourceIdentity{resource}}
 				discoverer := &topologyDiscovererFunc{fn: func(context.Context, *api.NamespaceNetworkTransition) (topology.BatchSnapshot, error) {
 					return snapshot, nil
@@ -914,7 +914,7 @@ func TestRollbackMakesProgressWhileSharedDVPGExecuteWaits(t *testing.T) {
 		WithStatusSubresource(&api.NamespaceNetworkTransition{}).WithObjects(objects...).Build()
 	discoverer := &topologyDiscovererFunc{fn: func(_ context.Context, batch *api.NamespaceNetworkTransition) (topology.BatchSnapshot, error) {
 		return topology.BatchSnapshot{Complete: true, Resources: []topology.ResourceIdentity{{
-			Kind: topology.ResourceDVPG, Key: "vcenter-uuid:shared-dvpg", VDNName: batch.Name + "-vdn",
+			ResourceType: topology.ResourceDVPG, Key: "vcenter-uuid:shared-dvpg", VDNName: batch.Name + "-vdn",
 		}}}, nil
 	}}
 	rollbackCalls, executeCalls := 0, 0

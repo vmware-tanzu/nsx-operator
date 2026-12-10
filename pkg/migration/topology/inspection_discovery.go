@@ -147,7 +147,7 @@ func (d InspectionDiscoverer) discoverExecute(ctx context.Context, batch *api.Na
 				if err != nil {
 					return BatchSnapshot{}, err
 				}
-				claims = append(claims, ResourceIdentity{Kind: ResourceDVPG, Key: key, VDNName: network.Source.VDNName})
+				claims = append(claims, ResourceIdentity{ResourceType: ResourceDVPG, Key: key, VDNName: network.Source.VDNName})
 			}
 		}
 	}

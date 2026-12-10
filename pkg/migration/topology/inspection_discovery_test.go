@@ -46,7 +46,7 @@ func TestInspectionDiscovererClaims(t *testing.T) {
 	d := InspectionDiscoverer{Service: inspection.Service{Inventory: inventory, TargetInventory: testTarget{}}, Graph: testGraph{}}
 	snapshot, err := d.DiscoverBatch(context.Background(), batch)
 	require.NoError(t, err)
-	require.Equal(t, []ResourceIdentity{{Kind: ResourceDVPG, Key: "vc:dvpg", VDNName: "vdn"}}, snapshot.Resources)
+	require.Equal(t, []ResourceIdentity{{ResourceType: ResourceDVPG, Key: "vc:dvpg", VDNName: "vdn"}}, snapshot.Resources)
 	d.Service.TargetInventory = testTarget{targets: []inspection.TargetTopology{target}}
 	snapshot, err = d.DiscoverBatch(context.Background(), batch)
 	require.NoError(t, err)
