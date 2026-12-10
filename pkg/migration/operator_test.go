@@ -25,7 +25,9 @@ import (
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/controllers"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/infrastructure"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/inspection"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/transition"
+	migrationservice "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/migration"
 )
 
 func TestRegisterMigrationControllers(t *testing.T) {
@@ -365,4 +367,23 @@ func TestRegisteredIndependentCommits(t *testing.T) {
 			require.Equal(t, []string{"workflow-a", "workflow-b"}, w.deletes)
 		})
 	}
+}
+
+func TestSharedNSXServiceWiredToHandlers(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	service := migrationservice.NewService()
+	err := setupWithSharedNSX(testManager{client: c, reader: c}, &infrastructure.RuntimeEvaluateHandler{}, nil, service, func(r *controllers.Reconciler) error {
+		require.Same(t, service, r.Engine.WorkflowDeleter)
+		require.Same(t, service, r.Engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionCommit}].(*transition.NamespaceCommitHandler).Workflows)
+		evaluate := r.Engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionEvaluate}].(transition.EvaluateInputs)
+		require.Same(t, service, evaluate.Evaluator.(transition.NamespaceEvaluate).NSXService)
+		require.IsType(t, inspection.Service{}, evaluate.Evaluator.(transition.NamespaceEvaluate).NamingInspector)
+		if r.Stage == transition.Infrastructure {
+			require.Same(t, service, r.Infrastructure.Projects)
+		}
+		return nil
+	})
+	require.NoError(t, err)
 }

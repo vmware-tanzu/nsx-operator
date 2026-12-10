@@ -147,6 +147,7 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 	statusPatches := false
 	providerIntent := false
 	stagingVPCConfig := false
+	namespaceTransitionUpdate := false
 	for _, rule := range role.Rules {
 		if slices.Contains(rule.Resources, "supervisornamespaces") && slices.Contains(rule.Verbs, "patch") {
 			providerIntent = true
@@ -182,6 +183,9 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 		for _, resource := range rule.Resources {
 			if resource == "controlplanenetworktransitions" {
 				require.ElementsMatch(t, []string{"get", "list", "patch", "watch"}, rule.Verbs)
+			}
+			if resource == "namespacenetworktransitions" && slices.Contains(rule.Verbs, "update") {
+				namespaceTransitionUpdate = true
 			}
 			if resource == "controlplanenetworktransitions/status" {
 				statusPatches = true
@@ -221,6 +225,7 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 	require.True(t, statusPatches)
 	require.True(t, providerIntent)
 	require.True(t, stagingVPCConfig)
+	require.True(t, namespaceTransitionUpdate, "the namespace controller needs update to install its cleanup finalizer")
 }
 
 func TestBatchPreflightRBAC(t *testing.T) {

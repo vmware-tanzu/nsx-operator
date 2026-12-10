@@ -16,9 +16,8 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/topology"
 )
 
-// RuntimeTopologyDiscoverer constructs an authoritative source and target
-// topology view from Stage 1's persisted identity and the live authenticated
-// sessions. It performs no writes.
+// RuntimeTopologyDiscoverer builds an authoritative source and target topology
+// view from Stage 1's persisted identity and live authenticated sessions.
 type RuntimeTopologyDiscoverer struct {
 	Reader            client.Reader
 	Client            client.Client
@@ -75,8 +74,9 @@ func (d RuntimeTopologyDiscoverer) DiscoverBatch(ctx context.Context, batch *api
 		return topology.BatchSnapshot{}, fmt.Errorf("initialize live topology inspection: %w", err)
 	}
 	discoverer := topology.InspectionDiscoverer{
-		Service: service,
-		Graph:   topology.KubernetesSharedGraph{Reader: d.Reader},
+		Service:          service,
+		ComputeManagerID: source.NSXComputeManagerID,
+		Graph:            topology.KubernetesSharedGraph{Reader: d.Reader},
 	}
 	return discoverer.DiscoverBatch(ctx, batch)
 }

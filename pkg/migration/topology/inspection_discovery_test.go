@@ -43,10 +43,10 @@ func TestInspectionDiscovererClaims(t *testing.T) {
 	inventory := &testInventory{source: source}
 	target := inspection.TargetTopology{TGWID: "tgw", VPCID: "vpc", VPCReady: true, Attached: true, ZoneIDs: []string{"zone"}, VDSUUIDs: []string{"uuid"}, PortSettings: []inspection.ConvertedPortSetting{{PortGroupID: "dvpg", SwitchUUID: "uuid", PortSettingPath: "/setting", SubnetID: "subnet", DVCID: "dvc"}}}
 	batch := &api.NamespaceNetworkTransition{Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"member"}}}
-	d := InspectionDiscoverer{Service: inspection.Service{Inventory: inventory, TargetInventory: testTarget{}}, Graph: testGraph{}}
+	d := InspectionDiscoverer{Service: inspection.Service{Inventory: inventory, TargetInventory: testTarget{}}, Graph: testGraph{}, ComputeManagerID: "cm"}
 	snapshot, err := d.DiscoverBatch(context.Background(), batch)
 	require.NoError(t, err)
-	require.Equal(t, []ResourceIdentity{{Kind: ResourceDVPG, Key: "vc:dvpg", VDNName: "vdn"}}, snapshot.Resources)
+	require.Equal(t, []ResourceIdentity{{ResourceType: ResourceDVPG, Key: "vc:dvpg", VDNName: "vdn"}}, snapshot.Resources)
 	d.Service.TargetInventory = testTarget{targets: []inspection.TargetTopology{target}}
 	snapshot, err = d.DiscoverBatch(context.Background(), batch)
 	require.NoError(t, err)
@@ -57,7 +57,8 @@ func TestInspectionDiscovererClaims(t *testing.T) {
 	d.Graph = nil
 	snapshot, err = d.DiscoverBatch(context.Background(), batch)
 	require.NoError(t, err)
-	require.Empty(t, snapshot.Resources)
+	require.Equal(t, []ResourceIdentity{{ResourceType: ResourceVDN, Key: "vdn", VDNName: "vdn"}}, snapshot.Resources)
+	require.Equal(t, []SourceNetwork{{VDNName: "vdn", VDSRef: "cm:switch", DVPGRefs: []string{"cm:dvpg"}, ZoneIDs: []string{"zone"}, DHCPKnown: true, DHCPBacked: true, Namespaces: []string{"member"}}}, snapshot.SourceNetworks)
 	require.True(t, snapshot.Complete)
 	batch.Spec.Action = api.ActionRollback
 	_, err = d.DiscoverBatch(context.Background(), batch)

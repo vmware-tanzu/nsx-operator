@@ -41,6 +41,11 @@ type AuthenticatedClients struct {
 // NewAuthenticatedClients builds the migration clients from the operator's
 // existing vCenter/NSX configuration and service-account credential mounts.
 func NewAuthenticatedClients(ctx context.Context, operatorConfig *config.NSXOperatorConfig) (*AuthenticatedClients, error) {
+	return NewAuthenticatedClientsWithNSX(ctx, operatorConfig, nil)
+}
+
+// NewAuthenticatedClientsWithNSX reuses the operator-scoped NSX session.
+func NewAuthenticatedClientsWithNSX(ctx context.Context, operatorConfig *config.NSXOperatorConfig, shared *nsx.Client) (*AuthenticatedClients, error) {
 	if operatorConfig == nil || operatorConfig.VCConfig == nil || operatorConfig.NsxConfig == nil {
 		return nil, fmt.Errorf("vCenter and NSX operator configuration are required")
 	}
@@ -90,7 +95,10 @@ func NewAuthenticatedClients(ctx context.Context, operatorConfig *config.NSXOper
 	// instead of reusing a package-level cached provider.
 	migrationConfig := *operatorConfig
 	migrationConfig.LibMode = true
-	nsxClient, err := nsx.NewMigrationClient(&migrationConfig)
+	nsxClient := shared
+	if nsxClient == nil {
+		nsxClient, err = nsx.NewMigrationClient(&migrationConfig)
+	}
 	if err != nil {
 		cleanupCtx, cancel := cleanupContext(ctx)
 		_ = vcenterREST.Logout(cleanupCtx)

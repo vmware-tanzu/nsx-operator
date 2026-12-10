@@ -27,8 +27,9 @@ type SharedGraph interface {
 
 // InspectionDiscoverer adapts inspection to the live preflight contract.
 type InspectionDiscoverer struct {
-	Service inspection.Service
-	Graph   SharedGraph
+	Service          inspection.Service
+	Graph            SharedGraph
+	ComputeManagerID string
 }
 
 func (d InspectionDiscoverer) DiscoverBatch(ctx context.Context, batch *api.NamespaceNetworkTransition) (BatchSnapshot, error) {
@@ -39,6 +40,7 @@ func (d InspectionDiscoverer) DiscoverBatch(ctx context.Context, batch *api.Name
 		return BatchSnapshot{}, fmt.Errorf("live shared resource and consumer discovery is required for %s", batch.Spec.Action)
 	}
 	vdnSet := map[string]struct{}{}
+	membersByVDN := map[string][]string{}
 	for _, member := range batch.Spec.Namespaces {
 		vdns, err := d.Service.Inventory.NamespaceVDNs(ctx, []string{member})
 		if err != nil {
@@ -60,6 +62,7 @@ func (d InspectionDiscoverer) DiscoverBatch(ctx context.Context, batch *api.Name
 				return BatchSnapshot{}, fmt.Errorf("namespace %s has an empty source VDN", member)
 			}
 			vdnSet[vdn] = struct{}{}
+			membersByVDN[vdn] = append(membersByVDN[vdn], member)
 		}
 	}
 	vdns := make([]string, 0, len(vdnSet))
@@ -73,6 +76,7 @@ func (d InspectionDiscoverer) DiscoverBatch(ctx context.Context, batch *api.Name
 	// Evaluate's source preflight must let the handler report missing inputs.
 	// Rollback may have already removed a conversion and has no forward plan.
 	networks := make([]inspection.Network, 0, len(vdns))
+	snapshot := BatchSnapshot{Complete: true}
 	for _, vdn := range vdns {
 		source, err := d.Service.Inventory.Resolve(ctx, vdn)
 		if err != nil {
@@ -87,9 +91,34 @@ func (d InspectionDiscoverer) DiscoverBatch(ctx context.Context, batch *api.Name
 			}
 		}
 		networks = append(networks, inspection.Network{Source: source.Source})
+		if batch.Spec.Action == api.ActionEvaluate {
+			if d.ComputeManagerID == "" {
+				return BatchSnapshot{}, fmt.Errorf("NSX compute manager identity is required for source validation")
+			}
+			entry := SourceNetwork{VDNName: vdn, DHCPKnown: true, DHCPBacked: source.DHCP, Namespaces: membersByVDN[vdn]}
+			zones := map[string]struct{}{}
+			for _, backing := range source.Topologies {
+				vdsRef := d.ComputeManagerID + ":" + backing.SwitchID
+				if backing.SwitchID == "" || (entry.VDSRef != "" && entry.VDSRef != vdsRef) {
+					return BatchSnapshot{}, fmt.Errorf("VDN %s has missing or inconsistent source VDS identity", vdn)
+				}
+				entry.VDSRef = vdsRef
+				entry.DVPGRefs = append(entry.DVPGRefs, d.ComputeManagerID+":"+backing.PortGroupID)
+				for _, zone := range backing.ZoneIDs {
+					zones[zone] = struct{}{}
+				}
+			}
+			for zone := range zones {
+				entry.ZoneIDs = append(entry.ZoneIDs, zone)
+			}
+			sort.Strings(entry.ZoneIDs)
+			sort.Strings(entry.DVPGRefs)
+			snapshot.Resources = append(snapshot.Resources, ResourceIdentity{ResourceType: ResourceVDN, Key: vdn, VDNName: vdn})
+			snapshot.SourceNetworks = append(snapshot.SourceNetworks, entry)
+		}
 	}
 	if batch.Spec.Action == api.ActionEvaluate {
-		return BatchSnapshot{Complete: true}, nil
+		return snapshot, nil
 	}
 	return d.discoverShared(ctx, batch, networks, nil)
 }
@@ -156,7 +185,7 @@ func (d InspectionDiscoverer) discoverExecute(ctx context.Context, batch *api.Na
 				if err != nil {
 					return BatchSnapshot{}, err
 				}
-				claims = append(claims, ResourceIdentity{Kind: ResourceDVPG, Key: key, VDNName: network.Source.VDNName})
+				claims = append(claims, ResourceIdentity{ResourceType: ResourceDVPG, Key: key, VDNName: network.Source.VDNName})
 			}
 		}
 		for _, backing := range network.Source.Topologies {
@@ -168,7 +197,7 @@ func (d InspectionDiscoverer) discoverExecute(ctx context.Context, batch *api.Na
 				if err != nil {
 					return BatchSnapshot{}, err
 				}
-				claims = append(claims, ResourceIdentity{Kind: ResourceDVPG, Key: key, VDNName: network.Source.VDNName})
+				claims = append(claims, ResourceIdentity{ResourceType: ResourceDVPG, Key: key, VDNName: network.Source.VDNName})
 			}
 		}
 	}

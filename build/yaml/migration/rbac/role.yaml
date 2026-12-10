@@ -19,6 +19,8 @@ rules:
   - namespaces
   verbs:
   - get
+  - list
+  - watch
 - apiGroups:
   - ""
   resources:
@@ -31,23 +33,25 @@ rules:
   resources:
   - ipaddressallocations
   - subnetipreservations
+  - subnetports
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - crd.nsx.vmware.com
+  resources:
   - subnets
   - vpcnetworkconfigurations
   verbs:
   - get
-- apiGroups:
-  - ""
-  resources:
-  - namespaces
-  verbs:
-  - list
-  - watch
 - apiGroups:
   - iaas.vmware.com
   resources:
   - supervisornamespaces
   verbs:
   - get
+  - patch
 - apiGroups:
   - migration.network.vmware.com
   resources:
@@ -56,32 +60,6 @@ rules:
   - get
   - list
   - patch
-  - watch
-- apiGroups:
-  - migration.network.vmware.com
-  resources:
-  - networkresourcetransitions
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - crd.nsx.vmware.com
-  resources:
-  - subnetipreservations
-  - subnetports
-  - ipaddressallocations
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - netoperator.vmware.com
-  resources:
-  - vdnsubnetlinks
-  verbs:
-  - get
-  - list
   - watch
 - apiGroups:
   - migration.network.vmware.com
@@ -99,6 +77,15 @@ rules:
   verbs:
   - get
   - list
+  - update
+  - watch
+- apiGroups:
+  - migration.network.vmware.com
+  resources:
+  - networkresourcetransitions
+  verbs:
+  - get
+  - list
   - watch
 - apiGroups:
   - netoperator.vmware.com
@@ -108,21 +95,6 @@ rules:
   - create
   - delete
   - get
-  - list
-- apiGroups:
-  - iaas.vmware.com
-  resources:
-  - supervisornamespaces
-  verbs:
-  - get
-  - patch
-- apiGroups:
-  - netoperator.vmware.com
-  resources:
-  - ipaddressallocations
-  - networkinterfaces
-  - vdnsubnetlinks
-  verbs:
   - list
 - apiGroups:
   - netoperator.vmware.com
@@ -136,10 +108,15 @@ rules:
 - apiGroups:
   - netoperator.vmware.com
   resources:
-  - vdnsubnetlinks
+  - namespacenetworkconfigurations
+  - workloadnetworkconfigurations
   verbs:
-  - create
   - get
+- apiGroups:
+  - netoperator.vmware.com
+  resources:
+  - networkinterfaces
+  verbs:
   - list
 - apiGroups:
   - netoperator.vmware.com
@@ -158,15 +135,18 @@ rules:
 - apiGroups:
   - netoperator.vmware.com
   resources:
-  - namespacenetworkconfigurations
-  - workloadnetworkconfigurations
+  - vdnsubnetlinks
   verbs:
+  - create
   - get
+  - list
+  - watch
 - apiGroups:
   - vmoperator.vmware.com
   resources:
   - virtualmachines
   verbs:
+  - get
   - list
 ---
 apiVersion: rbac.authorization.k8s.io/v1

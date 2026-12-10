@@ -11,12 +11,13 @@ import (
 	"sort"
 
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
-	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/inspection"
@@ -103,7 +104,7 @@ func (g KubernetesSharedGraph) DiscoverShared(ctx context.Context, batch *api.Na
 			for _, backing := range network.Source.Topologies {
 				key, _ := inspection.DVPGIdentity(backing.VCenterUUID, backing.PortGroupID)
 				for _, name := range networkNames[network.Source.VDNName][namespace] {
-					consumers = append(consumers, ConsumerIdentity{Resource: ResourceIdentity{Kind: ResourceDVPG, Key: key, VDNName: network.Source.VDNName}, APIGroup: netop.GroupName, Kind: "Network", Namespace: namespace, NamespaceUID: namespaceUID[namespace], Name: name})
+					consumers = append(consumers, ConsumerIdentity{Resource: ResourceIdentity{ResourceType: ResourceDVPG, Key: key, VDNName: network.Source.VDNName}, APIGroup: netop.GroupName, Kind: "Network", Namespace: namespace, NamespaceUID: namespaceUID[namespace], Name: name})
 				}
 			}
 		}
@@ -153,12 +154,12 @@ func (g KubernetesSharedGraph) DiscoverShared(ctx context.Context, batch *api.Na
 		if owner.UID != vdnUIDs[vdn] {
 			return nil, nil, fmt.Errorf("VDNSubnetLink %s owner UID does not match live source VDN %s", link.GetName(), vdn)
 		}
-		resource := ResourceIdentity{Kind: ResourceVDNSubnetLink, Key: string(owner.UID), VDNName: vdn}
+		resource := ResourceIdentity{ResourceType: ResourceVDNSubnetLink, Key: string(owner.UID), VDNName: vdn}
 		if batch.Spec.Action == api.ActionRollback {
 			resourceSet[resource] = struct{}{}
 		}
 		for _, namespace := range byVDN[vdn] {
-			consumers = append(consumers, ConsumerIdentity{Resource: ResourceIdentity{Kind: ResourceVDN, Key: vdn, VDNName: vdn}, APIGroup: netop.GroupName, Kind: vdnSubnetLinkKind, Namespace: namespace, NamespaceUID: namespaceUID[namespace], Name: link.GetName()})
+			consumers = append(consumers, ConsumerIdentity{Resource: ResourceIdentity{ResourceType: ResourceVDN, Key: vdn, VDNName: vdn}, APIGroup: netop.GroupName, Kind: vdnSubnetLinkKind, Namespace: namespace, NamespaceUID: namespaceUID[namespace], Name: link.GetName()})
 		}
 		mappings, found, err := unstructured.NestedSlice(link.Object, "spec", "dvpgMappings")
 		if err != nil || !found {
@@ -182,10 +183,10 @@ func (g KubernetesSharedGraph) DiscoverShared(ctx context.Context, batch *api.Na
 					if backing.PortGroupID == id {
 						key, _ := inspection.DVPGIdentity(backing.VCenterUUID, id)
 						if batch.Spec.Action == api.ActionRollback {
-							resourceSet[ResourceIdentity{Kind: ResourceDVPG, Key: key, VDNName: vdn}] = struct{}{}
+							resourceSet[ResourceIdentity{ResourceType: ResourceDVPG, Key: key, VDNName: vdn}] = struct{}{}
 						}
 						for _, namespace := range byVDN[vdn] {
-							consumers = append(consumers, ConsumerIdentity{Resource: ResourceIdentity{Kind: ResourceDVPG, Key: key, VDNName: vdn}, APIGroup: netop.GroupName, Kind: vdnSubnetLinkKind, Namespace: namespace, NamespaceUID: namespaceUID[namespace], Name: link.GetName()})
+							consumers = append(consumers, ConsumerIdentity{Resource: ResourceIdentity{ResourceType: ResourceDVPG, Key: key, VDNName: vdn}, APIGroup: netop.GroupName, Kind: vdnSubnetLinkKind, Namespace: namespace, NamespaceUID: namespaceUID[namespace], Name: link.GetName()})
 						}
 					}
 				}
@@ -230,7 +231,7 @@ func (g KubernetesSharedGraph) DiscoverShared(ctx context.Context, batch *api.Na
 			}
 			for _, backing := range network.Source.Topologies {
 				key, _ := inspection.DVPGIdentity(backing.VCenterUUID, backing.PortGroupID)
-				consumers = append(consumers, ConsumerIdentity{Resource: ResourceIdentity{Kind: ResourceDVPG, Key: key, VDNName: network.Source.VDNName}, APIGroup: "crd.nsx.vmware.com", Kind: "SubnetIPReservation", Namespace: item.Namespace, NamespaceUID: namespaceUID[source.Namespace], Name: item.Name})
+				consumers = append(consumers, ConsumerIdentity{Resource: ResourceIdentity{ResourceType: ResourceDVPG, Key: key, VDNName: network.Source.VDNName}, APIGroup: "crd.nsx.vmware.com", Kind: "SubnetIPReservation", Namespace: item.Namespace, NamespaceUID: namespaceUID[source.Namespace], Name: item.Name})
 			}
 		}
 	}
@@ -240,8 +241,8 @@ func (g KubernetesSharedGraph) DiscoverShared(ctx context.Context, batch *api.Na
 		resources = append(resources, resource)
 	}
 	sort.Slice(resources, func(i, j int) bool {
-		if resources[i].Kind != resources[j].Kind {
-			return resources[i].Kind < resources[j].Kind
+		if resources[i].ResourceType != resources[j].ResourceType {
+			return resources[i].ResourceType < resources[j].ResourceType
 		}
 		return resources[i].Key < resources[j].Key
 	})

@@ -14,9 +14,10 @@ import (
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/controllers"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/infrastructure"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/inspection"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/topology"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/transition"
-	nsxmigration "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/migration"
+	migrationservice "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/migration"
 )
 
 // SetupWithManager registers both stages with input validation for Evaluate.
@@ -28,7 +29,15 @@ func SetupWithManager(mgr ctrl.Manager) error {
 // namespace preflight and action handlers. A nil discoverer intentionally
 // blocks namespace actions and emits an error until discovery is implemented.
 func SetupWithManagerAndTopologyDiscoverer(mgr ctrl.Manager, discoverer topology.Discoverer) error {
-	return setupWithTopologyDiscoverer(mgr, discoverer, func(r *controllers.Reconciler) error {
+	reader := mgr.GetAPIReader()
+	service := migrationservice.NewService()
+	engine := newEngine(reader, service)
+	engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionEvaluate}] = transition.EvaluateInputs{
+		Discovery: transition.NamespaceTopologyDHCPDiscovery{},
+		Preflight: transition.NamespaceWorkloadCompatibility{Reader: reader},
+		Evaluator: transition.NamespaceEvaluate{NSXService: service, NamingInspector: inspection.Service{}},
+	}
+	return registerControllersWithNSX(mgr.GetClient(), reader, engine, discoverer, service, func(r *controllers.Reconciler) error {
 		return r.SetupWithManager(mgr)
 	})
 }
@@ -36,16 +45,24 @@ func SetupWithManagerAndTopologyDiscoverer(mgr ctrl.Manager, discoverer topology
 // SetupWithEvaluateHandler registers the infrastructure Evaluate handler along
 // with the shared transition controllers.
 func SetupWithEvaluateHandler(mgr ctrl.Manager, evaluate transition.Handler) error {
+	if evaluate == nil {
+		return fmt.Errorf("infrastructure Evaluate handler is required")
+	}
 	return SetupWithEvaluateHandlerAndTopologyDiscoverer(mgr, evaluate, nil)
 }
 
-// SetupWithEvaluateHandlerAndTopologyDiscoverer registers the infrastructure
-// Evaluate handler and live topology discovery for namespace preflight.
 func SetupWithEvaluateHandlerAndTopologyDiscoverer(mgr ctrl.Manager, evaluate transition.Handler, discoverer topology.Discoverer) error {
 	if evaluate == nil {
 		return fmt.Errorf("infrastructure Evaluate handler is required")
 	}
-	return setupWithEvaluateAndTopology(mgr, evaluate, discoverer, func(r *controllers.Reconciler) error {
+	return SetupWithSharedNSX(mgr, evaluate, discoverer, migrationservice.NewService())
+}
+
+func SetupWithSharedNSX(mgr ctrl.Manager, evaluate transition.Handler, discoverer topology.Discoverer, service *migrationservice.Service) error {
+	if evaluate == nil || service == nil {
+		return fmt.Errorf("infrastructure Evaluate handler and NSX service are required")
+	}
+	return setupWithSharedNSX(mgr, evaluate, discoverer, service, func(r *controllers.Reconciler) error {
 		return r.SetupWithManager(mgr)
 	})
 }
@@ -59,15 +76,18 @@ func setupWithEvaluateHandler(mgr ctrl.Manager, evaluate transition.Handler, reg
 }
 
 func setupWithEvaluateAndTopology(mgr ctrl.Manager, evaluate transition.Handler, discoverer topology.Discoverer, register func(*controllers.Reconciler) error) error {
-	reader := mgr.GetAPIReader()
-	engine := newEngineWithEvaluate(reader, nsxmigration.NewService(), evaluate)
-	return registerControllers(mgr.GetClient(), reader, engine, discoverer, register)
+	return setupWithSharedNSX(mgr, evaluate, discoverer, migrationservice.NewService(), register)
 }
 
-func setupWithTopologyDiscoverer(mgr ctrl.Manager, discoverer topology.Discoverer, register func(*controllers.Reconciler) error) error {
+func setupWithSharedNSX(mgr ctrl.Manager, evaluate transition.Handler, discoverer topology.Discoverer, service *migrationservice.Service, register func(*controllers.Reconciler) error) error {
 	reader := mgr.GetAPIReader()
-	engine := newEngine(reader, nsxmigration.NewService())
-	return registerControllers(mgr.GetClient(), reader, engine, discoverer, register)
+	engine := newEngineWithEvaluate(reader, service, evaluate)
+	engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionEvaluate}] = transition.EvaluateInputs{
+		Discovery: transition.NamespaceTopologyDHCPDiscovery{},
+		Preflight: transition.NamespaceWorkloadCompatibility{Reader: reader},
+		Evaluator: transition.NamespaceEvaluate{NSXService: service, NamingInspector: inspection.Service{}},
+	}
+	return registerControllersWithNSX(mgr.GetClient(), reader, engine, discoverer, service, register)
 }
 
 func newEngine(reader client.Reader, workflows transition.WorkflowCleanup) *transition.Engine {
@@ -83,11 +103,15 @@ func newEngineWithEvaluate(reader client.Reader, workflows transition.WorkflowCl
 	if evaluate != nil {
 		handlers[transition.Key{Stage: transition.Infrastructure, Action: api.ActionEvaluate}] = evaluate
 	}
-	return &transition.Engine{Enabled: true, Handlers: handlers}
+	return &transition.Engine{Enabled: true, WorkflowDeleter: workflows, Handlers: handlers}
 }
 
 func registerControllers(c client.Client, reader client.Reader, engine *transition.Engine, discoverer topology.Discoverer, register func(*controllers.Reconciler) error) error {
-	starter := &infrastructure.Service{Readiness: &infrastructure.KubernetesReadiness{Reader: reader}, Projects: nsxmigration.NewService()}
+	return registerControllersWithNSX(c, reader, engine, discoverer, migrationservice.NewService(), register)
+}
+
+func registerControllersWithNSX(c client.Client, reader client.Reader, engine *transition.Engine, discoverer topology.Discoverer, service *migrationservice.Service, register func(*controllers.Reconciler) error) error {
+	starter := &infrastructure.Service{Readiness: &infrastructure.KubernetesReadiness{Reader: reader}, Projects: service}
 	for _, stage := range []transition.Stage{transition.Infrastructure, transition.Namespaces} {
 		r := &controllers.Reconciler{Client: c, APIReader: reader, Engine: engine, Stage: stage, TopologyDiscoverer: discoverer}
 		if stage == transition.Infrastructure {

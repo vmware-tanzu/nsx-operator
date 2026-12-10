@@ -72,6 +72,27 @@ func TestReadNamespaceBatchSnapshot(t *testing.T) {
 	}
 }
 
+func TestMalformedProviderErrorsIncludeFieldType(t *testing.T) {
+	supervisor := &unstructured.Unstructured{Object: map[string]interface{}{
+		"spec": map[string]interface{}{"networking": "not-a-map"},
+	}}
+	_, err := supervisorNamespaceProvider(supervisor, "tenant")
+	if err == nil || !strings.Contains(err.Error(), "invalid provider configuration") || !strings.Contains(err.Error(), "expected map[string]interface{}") {
+		t.Fatalf("supervisorNamespaceProvider() error = %v, want invalid provider configuration with underlying type error", err)
+	}
+
+	networkSettings := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "netoperator.vmware.com/v1alpha1", "kind": "NetworkSettings",
+		"metadata": map[string]interface{}{"name": "default", "namespace": "tenant"},
+		"provider": map[string]interface{}{"name": "vsphere-distributed"},
+	}}
+	c := fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithObjects(networkSettings).Build()
+	_, err = ReadNetworkSettingsProvider(context.Background(), c, "tenant")
+	if err == nil || !strings.Contains(err.Error(), "has invalid provider") || !strings.Contains(err.Error(), "expected string") {
+		t.Fatalf("ReadNetworkSettingsProvider() error = %v, want provider path with underlying type error", err)
+	}
+}
+
 func TestReadNamespaceBatchSnapshotRejectsInvalidBatchState(t *testing.T) {
 	ctx := context.Background()
 	tests := []struct {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -45,6 +46,7 @@ type Reconciler struct {
 }
 
 // +kubebuilder:rbac:groups=migration.network.vmware.com,resources=controlplanenetworktransitions;namespacenetworktransitions,verbs=get;list;watch
+// +kubebuilder:rbac:groups=migration.network.vmware.com,resources=namespacenetworktransitions,verbs=update
 // +kubebuilder:rbac:groups=migration.network.vmware.com,resources=networkresourcetransitions,verbs=get;list;watch
 // +kubebuilder:rbac:groups=crd.nsx.vmware.com,resources=subnetipreservations;subnetports;ipaddressallocations,verbs=get;list;watch
 // +kubebuilder:rbac:groups=netoperator.vmware.com,resources=vdnsubnetlinks,verbs=get;list;watch
@@ -62,6 +64,7 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=netoperator.vmware.com,resources=workloadnetworkconfigurations,verbs=get
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get
 // +kubebuilder:rbac:groups=iaas.vmware.com,resources=supervisornamespaces,verbs=get
+// +kubebuilder:rbac:groups=vmoperator.vmware.com,resources=virtualmachines,verbs=get;list
 
 // Reconcile persists observed status separately from desired state.
 func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Result, error) {
@@ -89,7 +92,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 		}
 	}
 	if !obj.GetDeletionTimestamp().IsZero() {
-		return ctrl.Result{}, nil
+		return r.finalizeNamespaceBatch(ctx, obj)
+	}
+	if r.Stage == transition.Namespaces && !slices.Contains(obj.GetFinalizers(), api.NamespaceWorkflowCleanupFinalizer) {
+		obj.SetFinalizers(append(obj.GetFinalizers(), api.NamespaceWorkflowCleanupFinalizer))
+		if err := r.Update(ctx, obj); err != nil {
+			return ctrl.Result{}, fmt.Errorf("adding namespace workflow cleanup finalizer: %w", err)
+		}
+		if err := r.reader().Get(ctx, key.NamespacedName, obj); err != nil {
+			return ctrl.Result{}, fmt.Errorf("reading namespace transition after adding cleanup finalizer: %w", err)
+		}
 	}
 	previous := obj.DeepCopyObject()
 	var status *api.TransitionStatus
@@ -364,6 +376,67 @@ func (r *Reconciler) namespaceRollbackBlock(ctx context.Context, current *api.Na
 func namespaceExecuteStarted(status *api.TransitionStatus, generation int64) bool {
 	return status != nil && status.LastAction == api.ActionExecute && status.ActionGeneration == generation &&
 		(status.ActionState == api.ActionStateRunning || status.ActionState == api.ActionStateFailed)
+}
+
+func (r *Reconciler) finalizeNamespaceBatch(ctx context.Context, obj client.Object) (ctrl.Result, error) {
+	if r.Stage != transition.Namespaces || !slices.Contains(obj.GetFinalizers(), api.NamespaceWorkflowCleanupFinalizer) {
+		return ctrl.Result{}, nil
+	}
+	batch, ok := obj.(*api.NamespaceNetworkTransition)
+	if !ok {
+		return ctrl.Result{}, fmt.Errorf("namespace workflow cleanup received %T", obj)
+	}
+	if batch.Status != nil {
+		status := &batch.Status.TransitionStatus
+		safeEmptyEvaluate := status.LastAction == "" && batch.Spec.Action == api.ActionEvaluate && status.IrreversibleAction == ""
+		safeFailedEvaluate := status.LastAction == api.ActionEvaluate && status.IrreversibleAction == "" &&
+			status.ActionState == api.ActionStateFailed &&
+			status.ActionGeneration == batch.Generation && status.ObservedGeneration == batch.Generation &&
+			(status.Phase == api.PhaseEvaluationFailed || status.Phase == api.PhaseFailed)
+		safeCompletion := status.ActionState == api.ActionStateSucceeded &&
+			status.ActionGeneration == batch.Generation && status.ObservedGeneration == batch.Generation &&
+			((status.LastAction == api.ActionCommit && status.IrreversibleAction == string(api.ActionCommit) && status.Phase == api.PhaseCommitted) ||
+				(status.LastAction == api.ActionRollback && status.IrreversibleAction == "" && status.Phase == api.PhaseRolledBack) ||
+				(status.LastAction == api.ActionEvaluate && status.IrreversibleAction == "" && status.Phase == api.PhaseEvaluated))
+		if !safeEmptyEvaluate && !safeFailedEvaluate && !safeCompletion {
+			return ctrl.Result{}, fmt.Errorf("refusing to remove namespace transition finalizer while action %q is incomplete", status.LastAction)
+		}
+		cleanupEvaluateWorkflows := safeEmptyEvaluate || safeFailedEvaluate ||
+			(status.LastAction == api.ActionEvaluate && safeCompletion)
+		if cleanupEvaluateWorkflows && len(status.NSXWorkflows) != 0 {
+			if r.Engine == nil || r.Engine.WorkflowDeleter == nil {
+				return ctrl.Result{}, fmt.Errorf("NSX workflow deletion is unavailable during namespace transition cleanup")
+			}
+			var cleanupErrors []error
+			for _, workflow := range status.NSXWorkflows {
+				if workflow.WorkflowID == "" {
+					cleanupErrors = append(cleanupErrors, fmt.Errorf("namespace transition records an empty NSX workflow ID for VDN %q", workflow.VDNName))
+					continue
+				}
+				if err := r.Engine.WorkflowDeleter.DeleteWorkflow(ctx, workflow.WorkflowID); err != nil {
+					cleanupErrors = append(cleanupErrors, fmt.Errorf("deleting NSX workflow %q for VDN %q: %w", workflow.WorkflowID, workflow.VDNName, err))
+				}
+			}
+			if err := errors.Join(cleanupErrors...); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+	}
+	obj.SetFinalizers(removeFinalizer(obj.GetFinalizers(), api.NamespaceWorkflowCleanupFinalizer))
+	if err := r.Update(ctx, obj); err != nil {
+		return ctrl.Result{}, fmt.Errorf("removing namespace workflow cleanup finalizer: %w", err)
+	}
+	return ctrl.Result{}, nil
+}
+
+func removeFinalizer(finalizers []string, target string) []string {
+	result := make([]string, 0, len(finalizers))
+	for _, finalizer := range finalizers {
+		if finalizer != target {
+			result = append(result, finalizer)
+		}
+	}
+	return result
 }
 
 func (r *Reconciler) reader() client.Reader {
