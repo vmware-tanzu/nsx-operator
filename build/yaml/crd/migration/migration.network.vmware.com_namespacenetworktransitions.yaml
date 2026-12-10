@@ -502,6 +502,13 @@ spec:
             x-kubernetes-validations:
             - message: Namespace irreversibleAction must be Commit
               rule: '!has(self.irreversibleAction) || self.irreversibleAction == ''Commit'''
+            - message: namespace workflow identities cannot change after the Commit
+                checkpoint
+              rule: '!(has(self.irreversibleAction) && self.irreversibleAction ==
+                ''Commit'') || ((!has(self.nsxWorkflows) || size(self.nsxWorkflows)
+                == 0) && (!has(oldSelf.nsxWorkflows) || size(oldSelf.nsxWorkflows)
+                == 0)) || (has(self.nsxWorkflows) && has(oldSelf.nsxWorkflows) &&
+                self.nsxWorkflows == oldSelf.nsxWorkflows)'
         required:
         - spec
         type: object

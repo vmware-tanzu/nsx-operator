@@ -259,3 +259,34 @@ func TestPolicyPathMustBeCanonical(t *testing.T) {
 	}
 	require.False(t, pathIsWithin(targetVPC, targetVPC))
 }
+
+func TestCheckConversionForCommitUsesLiveNSXState(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, desired, state, resourceState, wantError string
+	}{
+		{name: "ready", id: "workflow-a", desired: "CONVERSION", state: "SUCCESS", resourceState: "COMPLETED"},
+		{name: "different identity", id: "replacement", wantError: "unexpected workflow identity"},
+		{name: "plan only", id: "workflow-a", desired: "PLAN", state: "SUCCESS", wantError: "not a successful conversion"},
+		{name: "rollback started", id: "workflow-a", desired: "ROLLBACK_CONVERSION", state: "SUCCESS", wantError: "not a successful conversion"},
+		{name: "pending resource", id: "workflow-a", desired: "CONVERSION", state: "SUCCESS", resourceState: "PENDING", wantError: "resources are not complete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := sdkClient(t, func(w http.ResponseWriter, r *http.Request) {
+				require.Equal(t, http.MethodGet, r.Method)
+				w.Header().Set("Content-Type", "application/json")
+				require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+					"id": tc.id, "resource_type": "DvpgToSubnetWorkflow", "desired_state": tc.desired,
+					"workflow_state": map[string]any{"status": tc.state, "migration_status": map[string]any{
+						"nsx_object": []any{map[string]any{"state": tc.resourceState}},
+					}},
+				}))
+			})
+			err := client.CheckConversionForCommit(context.Background(), "workflow-a")
+			if tc.wantError == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantError)
+			}
+		})
+	}
+}

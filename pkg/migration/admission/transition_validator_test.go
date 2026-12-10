@@ -244,3 +244,36 @@ func TestNamespaceTransitionReadFailureReturnsUnavailable(t *testing.T) {
 		})
 	}
 }
+
+func TestIrreversibleTransitionSpecCannotChange(t *testing.T) {
+	for _, tc := range []struct {
+		name, resource, oldSpec, newSpec, action string
+	}{
+		{
+			name: "Commit namespace set reordered", resource: "namespacenetworktransitions", action: "Commit",
+			oldSpec: `{"action":"Commit","namespaces":["a","b"]}`,
+			newSpec: `{"action":"Commit","namespaces":["b","a"]}`,
+		},
+		{
+			name: "Finalize network list reordered", resource: "controlplanenetworktransitions", action: "Finalize",
+			oldSpec: `{"action":"Finalize","networkConfiguration":{"resourceNaming":{"networks":[{"vdnName":"a"},{"vdnName":"b"}]}}}`,
+			newSpec: `{"action":"Finalize","networkConfiguration":{"resourceNaming":{"networks":[{"vdnName":"b"},{"vdnName":"a"}]}}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			validator := TransitionValidator{}
+			req := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+				Operation: admissionv1.Update,
+				Resource:  metav1.GroupVersionResource{Group: api.GroupVersion.Group, Version: api.GroupVersion.Version, Resource: tc.resource},
+				OldObject: runtime.RawExtension{Raw: []byte(`{"spec":` + tc.oldSpec + `,"status":{"irreversibleAction":"` + tc.action + `"}}`)},
+				Object:    runtime.RawExtension{Raw: []byte(`{"spec":` + tc.newSpec + `}`)},
+			}}
+			result := validator.Handle(context.Background(), req)
+			require.False(t, result.Allowed)
+			require.Contains(t, result.Result.Message, "spec cannot change after an irreversible checkpoint")
+
+			req.Object.Raw = []byte(`{"metadata":{"labels":{"updated":"true"}},"spec":` + tc.oldSpec + `}`)
+			require.True(t, validator.Handle(context.Background(), req).Allowed)
+		})
+	}
+}
