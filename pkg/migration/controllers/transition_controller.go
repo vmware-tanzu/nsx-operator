@@ -6,13 +6,16 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -21,6 +24,7 @@ import (
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/infrastructure"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/topology"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/transition"
 )
 
@@ -35,10 +39,19 @@ type Reconciler struct {
 	Infrastructure *infrastructure.Service
 	// EvaluateResources reconciles preflight resources even if prerequisites fail.
 	EvaluateResources func(context.Context, *api.ControlPlaneNetworkTransition) (bool, error)
+	// TopologyDiscoverer must read the live VDN/DVPG and shared-consumer graph.
+	// Nil keeps namespace actions blocked until the owning discovery task wires it.
+	TopologyDiscoverer topology.Discoverer
 }
 
 // +kubebuilder:rbac:groups=migration.network.vmware.com,resources=controlplanenetworktransitions;namespacenetworktransitions,verbs=get;list;watch
+// +kubebuilder:rbac:groups=migration.network.vmware.com,resources=namespacenetworktransitions,verbs=update
 // +kubebuilder:rbac:groups=migration.network.vmware.com,resources=controlplanenetworktransitions/status;namespacenetworktransitions/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
+// +kubebuilder:rbac:groups=iaas.vmware.com,resources=supervisornamespaces,verbs=get
+// +kubebuilder:rbac:groups="",resources=configmaps,resourceNames=supervisor-properties,verbs=get,namespace=vmware-system-vks-public
+// +kubebuilder:rbac:groups=netoperator.vmware.com,resources=networksettings,verbs=get
+// +kubebuilder:rbac:groups=vmoperator.vmware.com,resources=virtualmachines,verbs=get;list
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;create;update,namespace=vmware-system-nsx
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=list,namespace=vmware-system-nsx
@@ -70,7 +83,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 		}
 	}
 	if !obj.GetDeletionTimestamp().IsZero() {
-		return ctrl.Result{}, nil
+		return r.finalizeNamespaceBatch(ctx, obj)
+	}
+	if r.Stage == transition.Namespaces && !slices.Contains(obj.GetFinalizers(), api.NamespaceWorkflowCleanupFinalizer) {
+		obj.SetFinalizers(append(obj.GetFinalizers(), api.NamespaceWorkflowCleanupFinalizer))
+		if err := r.Update(ctx, obj); err != nil {
+			return ctrl.Result{}, fmt.Errorf("adding namespace workflow cleanup finalizer: %w", err)
+		}
+		// Continue only after confirming the persisted object has the finalizer;
+		// any action dispatched below is then protected against deletion races.
+		if err := r.reader().Get(ctx, key.NamespacedName, obj); err != nil {
+			return ctrl.Result{}, fmt.Errorf("reading namespace transition after adding cleanup finalizer: %w", err)
+		}
 	}
 	previous := obj.DeepCopyObject()
 	var status *api.TransitionStatus
@@ -93,6 +117,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, nil
 	}
 	request := transition.Request{Stage: r.Stage, Object: obj, Action: action, Generation: obj.GetGeneration(), Status: status}
+	if r.Stage == transition.Namespaces {
+		request.NamespaceTopologyDiscoverer = r.TopologyDiscoverer
+	}
 	var result transition.Result
 	var reconcileErr error
 	blocked, err := r.dependencyBlock(ctx, action, status)
@@ -122,10 +149,49 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 		transition.Block(status, obj.GetGeneration(), string(blocked.Reason), blocked.Message)
 		result.RequeueAfter = 30 * time.Second
 	} else {
-		if err := r.checkCurrentRequest(ctx, request); err != nil {
-			return ctrl.Result{}, err
+		readyForDispatch := true
+		// Stage 2 actions read the immutable batch, provider state, and visible
+		// shared identities before dispatch. Recovery actions do not require a
+		// currently-ready Stage 1, but must classify the live provider state.
+		if r.Engine.Enabled && r.Stage == transition.Namespaces &&
+			(action == api.ActionEvaluate || action == api.ActionExecute || action == api.ActionRollback) {
+			batch := obj.(*api.NamespaceNetworkTransition)
+			var preflight preflightOutcome
+			var err error
+			if action == api.ActionRollback {
+				preflight, err = checkNamespaceRollbackPrerequisites(ctx, r.reader(), batch, r.TopologyDiscoverer)
+			} else {
+				preflight, err = checkNamespaceBatchPrerequisites(ctx, r.reader(), batch, r.TopologyDiscoverer)
+			}
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			request.Stage1Transition = preflight.stage1Transition
+			request.NamespaceNetworkStates = preflight.namespaceStates
+			request.NamespaceTopology = preflight.topologySnapshot
+			condition := metav1.Condition{
+				Type: api.ConditionBatchPreflight, Status: metav1.ConditionTrue,
+				Reason: preflight.reason, Message: preflight.message,
+				LastTransitionTime: metav1.Now(), ObservedGeneration: obj.GetGeneration(),
+			}
+			if !preflight.ready {
+				condition.Status = metav1.ConditionFalse
+				if status.Phase == api.PhaseExecuting || status.Phase == api.PhaseRollingBack {
+					meta.SetStatusCondition(&status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: preflight.reason, Message: preflight.message, ObservedGeneration: obj.GetGeneration()})
+				} else {
+					transition.Block(status, obj.GetGeneration(), preflight.reason, preflight.message)
+				}
+				result.RequeueAfter = namespacePreflightRequeue
+				readyForDispatch = false
+			}
+			meta.SetStatusCondition(&status.Conditions, condition)
 		}
-		if r.Engine.Enabled && r.Stage == transition.Namespaces && action == api.ActionExecute &&
+		if readyForDispatch {
+			if err := r.checkCurrentRequest(ctx, request); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		if readyForDispatch && r.Engine.Enabled && r.Stage == transition.Namespaces && action == api.ActionExecute &&
 			r.Engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionExecute}] != nil {
 			waiting, err := r.namespaceExecuteBlock(ctx, obj.(*api.NamespaceNetworkTransition), status)
 			if err != nil {
@@ -137,7 +203,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 			} else {
 				result, reconcileErr = r.Engine.Reconcile(ctx, request)
 			}
-		} else if r.Engine.Enabled && r.Stage == transition.Namespaces && action == api.ActionRollback &&
+		} else if readyForDispatch && r.Engine.Enabled && r.Stage == transition.Namespaces && action == api.ActionRollback &&
 			r.Engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionRollback}] != nil {
 			waiting, err := r.namespaceRollbackBlock(ctx, obj.(*api.NamespaceNetworkTransition))
 			if err != nil {
@@ -149,7 +215,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 			} else {
 				result, reconcileErr = r.Engine.Reconcile(ctx, request)
 			}
-		} else {
+		} else if readyForDispatch {
 			result, reconcileErr = r.Engine.Reconcile(ctx, request)
 		}
 	}
@@ -167,84 +233,102 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 	return ctrl.Result{RequeueAfter: result.RequeueAfter}, reconcileErr
 }
 
-// namespaceExecuteBlock closes the race in admission's list check. The reconcile
-// lock stays held through this live read, the Execute checkpoint, and its status
-// write, so simultaneous requests cannot both claim the namespace Execute slot.
-func (r *Reconciler) namespaceExecuteBlock(ctx context.Context, current *api.NamespaceNetworkTransition, status *api.TransitionStatus) (string, error) {
-	currentStarted := namespaceExecuteStarted(status, current.Generation)
-	var namespaces api.NamespaceNetworkTransitionList
-	if err := r.reader().List(ctx, &namespaces); err != nil {
-		return "", fmt.Errorf("listing NamespaceNetworkTransition objects to check Execute exclusivity: %w", err)
+// Mutation arbitration uses the same ordering at preflight and dispatch. Unknown
+// or completed states are not eligible for arbitration and remain protected.
+type mutationDecision int
+
+const (
+	mutationUnknown mutationDecision = iota
+	mutationProceed
+	mutationWait
+)
+
+type mutationState int
+
+const (
+	mutationStateUnknown mutationState = iota
+	mutationPendingExecute
+	mutationPendingRollback
+	mutationOwner
+)
+
+func namespaceMutationState(batch *api.NamespaceNetworkTransition) mutationState {
+	if batch == nil || batch.Status == nil {
+		return mutationStateUnknown
 	}
-	for i := range namespaces.Items {
-		other := &namespaces.Items[i]
+	status := &batch.Status.TransitionStatus
+	if (batch.Spec.Action == api.ActionExecute && namespaceExecuteStarted(status, batch.Generation)) ||
+		(batch.Spec.Action == api.ActionRollback && rollbackStarted(status, batch.Generation)) {
+		return mutationOwner
+	}
+	if isPendingNamespaceExecute(batch) {
+		return mutationPendingExecute
+	}
+	if isPendingNamespaceRollback(batch) {
+		return mutationPendingRollback
+	}
+	return mutationStateUnknown
+}
+
+func arbitrateNamespaceMutations(current, other *api.NamespaceNetworkTransition) mutationDecision {
+	a, b := namespaceMutationState(current), namespaceMutationState(other)
+	if a == mutationStateUnknown || b == mutationStateUnknown {
+		return mutationUnknown
+	}
+	if a == mutationOwner && b != mutationOwner {
+		return mutationProceed
+	}
+	if b == mutationOwner {
+		return mutationWait
+	}
+	// Recovery of a previous Execute takes precedence over a new Execute.
+	if a != b {
+		if a == mutationPendingRollback {
+			return mutationProceed
+		}
+		return mutationWait
+	}
+	// Same-priority pending requests use ascending name order: the smaller
+	// name wins at both preflight and the global execution gate.
+	if current.Name < other.Name {
+		return mutationProceed
+	}
+	return mutationWait
+}
+
+// The reconcile lock covers the live list, checkpoint and status update.
+// Unresolved batches retain the global execution slot until Commit or verified Rollback.
+func (r *Reconciler) namespaceMutationBlock(ctx context.Context, current *api.NamespaceNetworkTransition) (string, error) {
+	var batches api.NamespaceNetworkTransitionList
+	if err := r.reader().List(ctx, &batches); err != nil {
+		return "", fmt.Errorf("listing NamespaceNetworkTransition objects to check mutation exclusivity: %w", err)
+	}
+	for i := range batches.Items {
+		other := &batches.Items[i]
 		if other.Name == current.Name || !other.DeletionTimestamp.IsZero() {
 			continue
 		}
-		var otherStatus *api.TransitionStatus
-		if other.Status != nil {
-			otherStatus = &other.Status.TransitionStatus
-		}
-		if other.Spec.Action == api.ActionRollback && !completedRollback(otherStatus, other.Generation) {
-			// A pending Rollback must not strand an Execute that already owns the
-			// execution slot. The Rollback reconciler will wait for this Execute,
-			// then checkpoint and run Rollback.
-			if rollbackStarted(otherStatus, other.Generation) || !currentStarted {
-				return fmt.Sprintf("NamespaceNetworkTransition %q has an unfinished Rollback; %q must wait", other.Name, current.Name), nil
-			}
+		if !hasUnresolvedMutation(other) {
 			continue
 		}
-		if other.Spec.Action != api.ActionExecute {
-			continue
-		}
-		if namespaceExecuteStarted(otherStatus, other.Generation) {
-			return fmt.Sprintf("NamespaceNetworkTransition %q has an unfinished Execute; %q must wait", other.Name, current.Name), nil
-		}
-		if completedExecute(otherStatus, other.Generation) {
-			continue
-		}
-		// Both requests may have passed admission before either status checkpoint
-		// was written. Let exactly one stable name claim the slot.
-		if !currentStarted && canRequestExecute(otherStatus) && other.Name < current.Name {
-			return fmt.Sprintf("NamespaceNetworkTransition %q has priority under simultaneous Execute requests; %q must wait", other.Name, current.Name), nil
+		if arbitrateNamespaceMutations(current, other) != mutationProceed {
+			return fmt.Sprintf("NamespaceNetworkTransition %q has an unfinished %s; %q must wait", other.Name, other.Spec.Action, current.Name), nil
 		}
 	}
 	return "", nil
 }
 
-// namespaceRollbackBlock prevents Rollback from overlapping another batch's
-// active Execute. The shared reconcile lock ensures that one pending action
-// persists its checkpoint before another request is arbitrated.
+func (r *Reconciler) namespaceExecuteBlock(ctx context.Context, current *api.NamespaceNetworkTransition, status *api.TransitionStatus) (string, error) {
+	// Some callers supply the status separately from the object.
+	if status != nil && current.Status == nil {
+		current = current.DeepCopy()
+		current.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: *status}
+	}
+	return r.namespaceMutationBlock(ctx, current)
+}
+
 func (r *Reconciler) namespaceRollbackBlock(ctx context.Context, current *api.NamespaceNetworkTransition) (string, error) {
-	var namespaces api.NamespaceNetworkTransitionList
-	if err := r.reader().List(ctx, &namespaces); err != nil {
-		return "", fmt.Errorf("listing NamespaceNetworkTransition objects to check Rollback exclusivity: %w", err)
-	}
-	for i := range namespaces.Items {
-		other := &namespaces.Items[i]
-		if other.Name == current.Name || !other.DeletionTimestamp.IsZero() || other.Spec.Action != api.ActionExecute {
-			continue
-		}
-		var otherStatus *api.TransitionStatus
-		if other.Status != nil {
-			otherStatus = &other.Status.TransitionStatus
-		}
-		if namespaceExecuteStarted(otherStatus, other.Generation) {
-			return fmt.Sprintf("NamespaceNetworkTransition %q has an unfinished Execute; Rollback for %q must wait", other.Name, current.Name), nil
-		}
-	}
-	return "", nil
-}
-
-func canRequestExecute(status *api.TransitionStatus) bool {
-	if status == nil {
-		return false
-	}
-	if status.LastAction == api.ActionEvaluate && status.ActionState == api.ActionStateSucceeded {
-		return true
-	}
-	return status.LastAction == api.ActionExecute &&
-		(status.ActionState == api.ActionStateRunning || status.ActionState == api.ActionStateFailed || status.ActionState == api.ActionStateSucceeded)
+	return r.namespaceMutationBlock(ctx, current)
 }
 
 func namespaceExecuteStarted(status *api.TransitionStatus, generation int64) bool {
@@ -274,6 +358,74 @@ func terminalNamespaceExecutePhase(phase string) bool {
 	default:
 		return false
 	}
+}
+
+func (r *Reconciler) finalizeNamespaceBatch(ctx context.Context, obj client.Object) (ctrl.Result, error) {
+	if r.Stage != transition.Namespaces || !slices.Contains(obj.GetFinalizers(), api.NamespaceWorkflowCleanupFinalizer) {
+		return ctrl.Result{}, nil
+	}
+	batch, ok := obj.(*api.NamespaceNetworkTransition)
+	if !ok {
+		return ctrl.Result{}, fmt.Errorf("namespace workflow cleanup received %T", obj)
+	}
+	if batch.Status != nil {
+		status := &batch.Status.TransitionStatus
+		// A deletion timestamp can only be finalized after Evaluate has no
+		// irreversible effects, or after Commit/Rollback completed. Admission
+		// enforces this for normal deletes; retain the finalizer if admission was
+		// bypassed and the status shows an unsafe/incomplete action.
+		safeEmptyEvaluate := status.LastAction == "" && batch.Spec.Action == api.ActionEvaluate && status.IrreversibleAction == ""
+		safeFailedEvaluate := status.LastAction == api.ActionEvaluate && status.IrreversibleAction == "" &&
+			status.ActionState == api.ActionStateFailed &&
+			status.ActionGeneration == batch.Generation && status.ObservedGeneration == batch.Generation &&
+			(status.Phase == api.PhaseEvaluationFailed || status.Phase == api.PhaseFailed)
+		safeCompletion := status.ActionState == api.ActionStateSucceeded &&
+			status.ActionGeneration == batch.Generation && status.ObservedGeneration == batch.Generation &&
+			((status.LastAction == api.ActionCommit && status.IrreversibleAction == string(api.ActionCommit) && status.Phase == api.PhaseCommitted) ||
+				(status.LastAction == api.ActionRollback && status.IrreversibleAction == "" && status.Phase == api.PhaseRolledBack) ||
+				(status.LastAction == api.ActionEvaluate && status.IrreversibleAction == "" && status.Phase == api.PhaseEvaluated))
+		if !safeEmptyEvaluate && !safeFailedEvaluate && !safeCompletion {
+			return ctrl.Result{}, fmt.Errorf("refusing to remove namespace transition finalizer while action %q is incomplete", status.LastAction)
+		}
+		// Evaluate owns source-only validation workflows until Execute starts.
+		// Commit deletes them through its irreversible handler. Rollback retains
+		// recorded identities because later handlers may share their ownership.
+		cleanupEvaluateWorkflows := safeEmptyEvaluate || safeFailedEvaluate ||
+			(status.LastAction == api.ActionEvaluate && safeCompletion)
+		if cleanupEvaluateWorkflows && len(status.NSXWorkflows) != 0 {
+			if r.Engine == nil || r.Engine.WorkflowDeleter == nil {
+				return ctrl.Result{}, fmt.Errorf("NSX workflow deletion is unavailable during namespace transition cleanup")
+			}
+			var cleanupErrors []error
+			for _, workflow := range status.NSXWorkflows {
+				if workflow.WorkflowID == "" {
+					cleanupErrors = append(cleanupErrors, fmt.Errorf("namespace transition records an empty NSX workflow ID for VDN %q", workflow.VDNName))
+					continue
+				}
+				if err := r.Engine.WorkflowDeleter.DeleteWorkflow(ctx, workflow.WorkflowID); err != nil {
+					cleanupErrors = append(cleanupErrors, fmt.Errorf("deleting NSX workflow %q for VDN %q: %w", workflow.WorkflowID, workflow.VDNName, err))
+				}
+			}
+			if err := errors.Join(cleanupErrors...); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+	}
+	obj.SetFinalizers(removeFinalizer(obj.GetFinalizers(), api.NamespaceWorkflowCleanupFinalizer))
+	if err := r.Update(ctx, obj); err != nil {
+		return ctrl.Result{}, fmt.Errorf("removing namespace workflow cleanup finalizer: %w", err)
+	}
+	return ctrl.Result{}, nil
+}
+
+func removeFinalizer(finalizers []string, target string) []string {
+	result := make([]string, 0, len(finalizers))
+	for _, finalizer := range finalizers {
+		if finalizer != target {
+			result = append(result, finalizer)
+		}
+	}
+	return result
 }
 
 func (r *Reconciler) reader() client.Reader {
@@ -421,7 +573,7 @@ func (r *Reconciler) infrastructureReady(ctx context.Context) (bool, error) {
 }
 
 // transitionEvents ignores controller-owned status updates. Checkpoints and
-// progress use explicit requeues; errors retain the work queue's retry backoff.
+// progress use explicit requeues; retriable errors retain the work queue's retry backoff.
 // Metadata updates still wake input waits and lifecycle reconciliation.
 func transitionEvents() predicate.Predicate {
 	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {

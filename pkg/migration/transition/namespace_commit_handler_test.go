@@ -35,6 +35,7 @@ func TestValidateCommitWorkflowIDs(t *testing.T) {
 		name      string
 		workflows []api.NSXWorkflowStatus
 		wantError string
+		wantIDs   []string
 	}{
 		{
 			name:      "no recorded workflows",
@@ -52,12 +53,12 @@ func TestValidateCommitWorkflowIDs(t *testing.T) {
 			wantError: "incomplete workflow identity",
 		},
 		{
-			name: "duplicate workflow ID",
+			name: "shared workflow ID",
 			workflows: []api.NSXWorkflowStatus{
 				{VDNName: "vdn-a", WorkflowID: "workflow-a"},
 				{VDNName: "vdn-b", WorkflowID: "workflow-a"},
 			},
-			wantError: "duplicate workflow ID",
+			wantIDs: []string{"workflow-a"},
 		},
 		{
 			name: "too many workflows",
@@ -76,8 +77,13 @@ func TestValidateCommitWorkflowIDs(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := validateCommitWorkflowIDs(test.workflows)
-			require.ErrorContains(t, err, test.wantError)
+			ids, err := validateCommitWorkflowIDs(test.workflows)
+			if test.wantError != "" {
+				require.ErrorContains(t, err, test.wantError)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, test.wantIDs, ids)
+			}
 		})
 	}
 }
