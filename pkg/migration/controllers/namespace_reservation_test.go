@@ -13,7 +13,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -30,6 +32,11 @@ func TestNamespaceControllerBlocksUnstagedWorkloadBeforeHandoff(t *testing.T) {
 	for _, add := range []func(*runtime.Scheme) error{api.AddToScheme, vpc.AddToScheme, netop.AddToScheme, vmapi.AddToScheme, corev1.AddToScheme} {
 		require.NoError(t, add(scheme))
 	}
+	for _, version := range []string{"v1alpha1", "v1alpha2"} {
+		gv := schema.GroupVersion{Group: "iaas.vmware.com", Version: version}
+		scheme.AddKnownTypeWithName(gv.WithKind("SupervisorNamespace"), &unstructured.Unstructured{})
+		scheme.AddKnownTypeWithName(gv.WithKind("SupervisorNamespaceList"), &unstructured.UnstructuredList{})
+	}
 	infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 1},
 		Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
 			LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, Phase: api.PhaseInfraTransitionComplete,
@@ -41,9 +48,13 @@ func TestNamespaceControllerBlocksUnstagedWorkloadBeforeHandoff(t *testing.T) {
 			LastAction: api.ActionEvaluate, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, Phase: api.PhaseEvaluated,
 		}}}
 	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "tenant-uid"}}
+	supervisorNamespace := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace",
+		"metadata": map[string]any{"name": "tenant", "uid": "supervisor-namespace-uid"},
+	}}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "tenant", UID: "pod-uid"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.10"}}
-	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, batch).WithObjects(infra, batch, namespace, pod).Build()
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, batch).WithObjects(infra, batch, namespace, supervisorNamespace, pod).Build()
 	handoffs := 0
 	handler := transition.NamespaceExecuteHandler{
 		Staging: reservation.StagingObserver{Reader: kube},
