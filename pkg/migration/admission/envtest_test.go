@@ -100,8 +100,8 @@ func TestTransitionValidatorOnAPIServer(t *testing.T) {
 			require.ErrorContains(t, c.Create(ctx, initialExecute), "must start with Evaluate")
 			require.NoError(t, c.Create(ctx, obj))
 			if stage == "namespaces" {
-				require.ErrorContains(t, c.Delete(ctx, namespace), "remains uncommitted")
-				require.ErrorContains(t, c.Delete(ctx, supervisorNamespace), "remains uncommitted")
+				require.ErrorContains(t, c.Delete(ctx, namespace), "is referenced by migration transition")
+				require.ErrorContains(t, c.Delete(ctx, supervisorNamespace), "is referenced by migration transition")
 			}
 			snapshot := func() client.Object {
 				v := obj.DeepCopyObject().(client.Object)
@@ -417,6 +417,7 @@ func TestTransitionValidatorOnAPIServer(t *testing.T) {
 				namespace.Status.TransitionStatus = api.TransitionStatus{
 					LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded,
 					ActionGeneration: current.GetGeneration(), ObservedGeneration: current.GetGeneration(), Phase: api.PhaseCompleted,
+					NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "vdn-a", WorkflowID: "workflow-a"}},
 				}
 				require.NoError(t, c.Status().Update(ctx, namespace))
 				current = snapshot()
@@ -424,14 +425,25 @@ func TestTransitionValidatorOnAPIServer(t *testing.T) {
 				require.NoError(t, c.Update(ctx, current), "a current successful Execute permits Commit")
 				current = snapshot()
 				namespace = current.(*api.NamespaceNetworkTransition)
+				changedAtPONR := namespace.DeepCopy()
+				changedAtPONR.Status.NSXWorkflows[0].WorkflowID = "workflow-b"
+				changedAtPONR.Status.IrreversibleAction = string(api.ActionCommit)
+				require.ErrorContains(t, c.Status().Update(ctx, changedAtPONR), "workflow identities cannot change")
 				namespace.Status.TransitionStatus = api.TransitionStatus{
 					LastAction: api.ActionCommit, ActionState: api.ActionStateRunning,
 					ActionGeneration: current.GetGeneration(), ObservedGeneration: current.GetGeneration(),
 					Phase: "Committing", IrreversibleAction: string(api.ActionCommit),
+					NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "vdn-a", WorkflowID: "workflow-a"}},
 				}
 				require.NoError(t, c.Status().Update(ctx, namespace), "the controller persists PONR before workflow deletion")
-				require.ErrorContains(t, c.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "test-ns"}}), "remains uncommitted")
-				require.ErrorContains(t, c.Delete(ctx, supervisorNamespace), "remains uncommitted")
+				changedAfterPONR := snapshot().(*api.NamespaceNetworkTransition)
+				changedAfterPONR.Status.NSXWorkflows[0].WorkflowID = "workflow-b"
+				require.ErrorContains(t, c.Status().Update(ctx, changedAfterPONR), "workflow identities cannot change")
+				clearedAfterPONR := snapshot().(*api.NamespaceNetworkTransition)
+				clearedAfterPONR.Status.NSXWorkflows = nil
+				require.ErrorContains(t, c.Status().Update(ctx, clearedAfterPONR), "workflow identities cannot change")
+				require.ErrorContains(t, c.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "test-ns"}}), "is referenced by migration transition")
+				require.ErrorContains(t, c.Delete(ctx, supervisorNamespace), "is referenced by migration transition")
 				for _, action := range []api.Action{api.ActionRollback, api.ActionEvaluate, api.ActionExecute} {
 					reset := snapshot()
 					setAction(reset, action)
@@ -537,7 +549,7 @@ func TestGeneratedSupervisorNamespaceNameIsPinned(t *testing.T) {
 	err = c.Create(ctx, newNamespace("pinned-"))
 	require.Error(t, err)
 	require.True(t, apierrors.IsForbidden(err), "expected admission denial, got %v", err)
-	require.ErrorContains(t, err, "remains uncommitted")
+	require.ErrorContains(t, err, "is referenced by migration transition")
 	select {
 	case name := <-observed:
 		require.NotEmpty(t, name)
