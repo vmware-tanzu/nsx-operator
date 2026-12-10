@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/logger"
@@ -16,9 +17,10 @@ import (
 )
 
 var (
-	log              = logger.Log
-	ResourceTypeNode = servicecommon.ResourceTypeNode
-	MarkedForDelete  = true
+	log                = logger.Log
+	ResourceTypeNode   = servicecommon.ResourceTypeNode
+	MarkedForDelete    = true
+	errHostInvalidated = errors.New("host invalidated during inventory read")
 )
 
 // Allow a burst of first-time lookups to reuse a complete NSX read. Once a
@@ -29,12 +31,15 @@ type NodeService struct {
 	servicecommon.Service
 	NodeStore *NodeStore
 	stopChan  chan struct{}
-	// Order full reads and invalidations. Cache hits never take this lock.
+	// Serialize full inventory reads. Cache hits and deletions only need mu.
 	refreshMu sync.Mutex
 	// Protect publication and promotion from the last complete inventory.
 	mu           sync.RWMutex
 	unreferenced map[string]*model.HostTransportNode
 	reuseUntil   time.Time
+	// Hostnames deleted since the current inventory read began. Skip their
+	// records when publishing that read to either cache.
+	invalidatedDuringRead sets.Set[string]
 	// Keep the last entry for hosts whose identity could not be established,
 	// but require rediscovery before returning them to a caller.
 	invalidHosts map[string]error
@@ -126,13 +131,14 @@ func validateNode(node *model.HostTransportNode) error {
 	return nil
 }
 
-// The caller holds refreshMu. Take mu only after the final page arrives, so
-// cached hosts remain available during the NSX requests.
-func (service *NodeService) refreshLocked(requestedName string) error {
+// The caller holds refreshMu. Do not hold mu while fetching pages from NSX.
+func (service *NodeService) refreshLocked(requestedName string) (*model.HostTransportNode, error) {
+	service.mu.Lock()
+	invalidated := sets.New[string]()
+	service.invalidatedDuringRead = invalidated
+	service.mu.Unlock()
+
 	nodes, err := service.listNodes()
-	if err != nil {
-		return err
-	}
 	byName := make(map[string][]*model.HostTransportNode)
 	idCount := make(map[string]int)
 	var unnamed bool
@@ -154,6 +160,10 @@ func (service *NodeService) refreshLocked(requestedName string) error {
 
 	service.mu.Lock()
 	defer service.mu.Unlock()
+	service.invalidatedDuringRead = nil
+	if err != nil {
+		return nil, err
+	}
 	tracked := service.NodeStore.ListIndexFuncValues(servicecommon.IndexKeyNodeName)
 	if requestedName != "" {
 		tracked.Insert(requestedName)
@@ -165,8 +175,12 @@ func (service *NodeService) refreshLocked(requestedName string) error {
 	items := make([]interface{}, 0, len(tracked))
 	unreferenced := make(map[string]*model.HostTransportNode)
 	invalid := make(map[string]error)
+	var requested *model.HostTransportNode
 	var refreshErrors []error
 	for name := range names {
+		if invalidated.Has(name) {
+			continue
+		}
 		matches := byName[name]
 		var problem error
 		switch len(matches) {
@@ -182,6 +196,9 @@ func (service *NodeService) refreshLocked(requestedName string) error {
 				problem = fmt.Errorf("ambiguous unique ID %s for host %s", *node.UniqueId, name)
 			} else if tracked.Has(name) {
 				items = append(items, node)
+				if name == requestedName {
+					requested = node
+				}
 			} else {
 				unreferenced[name] = node
 			}
@@ -201,21 +218,25 @@ func (service *NodeService) refreshLocked(requestedName string) error {
 		}
 	}
 	if err := service.NodeStore.Replace(items, ""); err != nil {
-		return fmt.Errorf("failed to replace transport node cache: %w", err)
+		return nil, fmt.Errorf("failed to replace transport node cache: %w", err)
 	}
 	service.invalidHosts = invalid
 	service.unreferenced = unreferenced
 	service.reuseUntil = time.Now().Add(inventoryReuseWindow)
 	if requestedName != "" {
-		return invalid[requestedName]
+		if invalidated.Has(requestedName) {
+			return nil, fmt.Errorf("%s: %w", requestedName, errHostInvalidated)
+		}
+		return requested, invalid[requestedName]
 	}
-	return errors.Join(refreshErrors...)
+	return nil, errors.Join(refreshErrors...)
 }
 
 func (service *NodeService) syncAllNodes() error {
 	service.refreshMu.Lock()
 	defer service.refreshMu.Unlock()
-	return service.refreshLocked("")
+	_, err := service.refreshLocked("")
+	return err
 }
 
 // Claim a verified host from the last complete read on its first reference.
@@ -266,26 +287,24 @@ func (service *NodeService) ResolveNodeByName(nodeName string) (*model.HostTrans
 	if node, err := service.resolveCached(name); node != nil || err != nil {
 		return node, err
 	}
-	if err := service.refreshLocked(name); err != nil {
-		return nil, err
-	}
-	return service.resolveCached(name)
+	return service.refreshLocked(name)
 }
 
 // InvalidateHost drops the cached identity when its Kubernetes Node is deleted.
 // A later Pod or SubnetPort reference can rediscover the host from NSX.
 func (service *NodeService) InvalidateHost(nodeName string) error {
-	service.refreshMu.Lock()
-	defer service.refreshMu.Unlock()
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	name := strings.ToLower(nodeName)
+	if service.invalidatedDuringRead != nil {
+		service.invalidatedDuringRead.Insert(name)
+	}
+	delete(service.unreferenced, name)
 	for _, node := range service.NodeStore.GetByIndex(servicecommon.IndexKeyNodeName, name) {
 		if err := service.NodeStore.Delete(node); err != nil {
 			return fmt.Errorf("failed to invalidate transport node %s: %w", nodeName, err)
 		}
 	}
 	delete(service.invalidHosts, name)
-	delete(service.unreferenced, name)
 	return nil
 }

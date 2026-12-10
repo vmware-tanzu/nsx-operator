@@ -1,6 +1,7 @@
 package node
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -19,21 +20,21 @@ type inventoryBackend struct {
 	pages      map[string]model.HostTransportNodeListResult
 	errs       map[string]error
 	calls      []string
-	beforeList func()
+	beforeList func(string)
 }
 
 func (b *inventoryBackend) List(site, point string, cursor, _ *string, _ *bool, _, _, _ *string, _ *int64, _ *bool, _, _ *string) (model.HostTransportNodeListResult, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.beforeList != nil {
-		b.beforeList()
-	}
 	if site != "default" || point != "default" {
 		return model.HostTransportNodeListResult{}, fmt.Errorf("unexpected inventory scope %s/%s", site, point)
 	}
 	key := ""
 	if cursor != nil {
 		key = *cursor
+	}
+	if b.beforeList != nil {
+		b.beforeList(key)
 	}
 	b.calls = append(b.calls, key)
 	return b.pages[key], b.errs[key]
@@ -94,7 +95,7 @@ func TestDiscoveryCacheHitDuringInventoryRead(t *testing.T) {
 	_, err := s.ResolveNodeByName("cached")
 	require.NoError(t, err)
 	started, resume := make(chan struct{}), make(chan struct{})
-	b.beforeList = func() {
+	b.beforeList = func(string) {
 		close(started)
 		<-resume
 	}
@@ -120,6 +121,79 @@ func TestDiscoveryCacheHitDuringInventoryRead(t *testing.T) {
 		require.Equal(t, "old-id", *node.UniqueId)
 	case <-time.After(2 * time.Second):
 		t.Fatal("a cache hit waited for the NSX inventory request")
+	}
+}
+
+func TestNodeDeletionDuringInventoryRead(t *testing.T) {
+	for _, tc := range []struct{ name, first, lookup string }{
+		{"workload-cache", "esx-a", "esx-b"},
+		{"reusable-inventory", "unrelated", "esx-b"},
+		{"requested-host", "unrelated", "esx-a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, b := discoveryFixture()
+			old := inventoryHost("esx-a", "old-a")
+			hosts := []model.HostTransportNode{inventoryHost("unrelated", "u")}
+			if tc.lookup != "esx-a" {
+				hosts = append(hosts, old)
+			}
+			b.pages[""] = model.HostTransportNodeListResult{Results: hosts}
+			_, err := s.ResolveNodeByName(tc.first)
+			require.NoError(t, err)
+
+			// The first page still contains the old host. Pause on the second
+			// page while esx-a is replaced and its Node is invalidated.
+			b.pages[""] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{old}, Cursor: servicecommon.String("next")}
+			b.pages["next"] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{inventoryHost("esx-b", "id-b")}}
+			paused, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			b.beforeList = func(cursor string) {
+				if cursor == "next" {
+					close(paused)
+					<-resume
+					b.pages[""] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{inventoryHost("esx-a", "replacement-a")}}
+				}
+			}
+			readDone := make(chan error, 1)
+			go func() {
+				node, err := s.ResolveNodeByName(tc.lookup)
+				if err == nil && (node == nil || *node.UniqueId != "id-b") {
+					err = fmt.Errorf("unexpected result for %s: %v", tc.lookup, node)
+				}
+				readDone <- err
+			}()
+			select {
+			case <-paused:
+			case <-time.After(2 * time.Second):
+				t.Fatal("lookup did not request the second inventory page")
+			}
+			deleted := make(chan error, 1)
+			go func() { deleted <- s.InvalidateHost("ESX-A") }()
+			select {
+			case err := <-deleted:
+				require.NoError(t, err)
+			case <-time.After(2 * time.Second):
+				t.Fatal("Node invalidation waited for the NSX request")
+			}
+			require.Empty(t, s.GetNodeByName("esx-a"))
+			// Check both the workload cache and the reusable inventory before
+			// allowing the stale page to reach the cache publication step.
+			got, err := s.resolveCached("esx-a")
+			require.NoError(t, err)
+			require.Nil(t, got)
+			release()
+			if tc.lookup == "esx-a" {
+				require.ErrorIs(t, <-readDone, errHostInvalidated)
+			} else {
+				require.NoError(t, <-readDone)
+			}
+			got, err = s.ResolveNodeByName("esx-a")
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			require.Equal(t, "replacement-a", *got.UniqueId)
+			require.Equal(t, []string{"", "", "next", ""}, b.calls)
+		})
 	}
 }
 
@@ -288,6 +362,10 @@ func TestDiscoveryConcurrentRefreshLookupAndDeletion(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			n, err := s.ResolveNodeByName("HOST")
+			if errors.Is(err, errHostInvalidated) && n == nil {
+				// A deletion overlapped discovery; a fresh lookup may retry.
+				return
+			}
 			if err == nil && (n == nil || *n.UniqueId != "id" || n.MarkedForDelete != nil) {
 				err = fmt.Errorf("invalid host snapshot: %v", n)
 			}
