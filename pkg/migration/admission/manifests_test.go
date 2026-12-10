@@ -105,8 +105,8 @@ func TestWorkloadWebhookFiltersOnlyLoadBalancerServices(t *testing.T) {
 	require.NoError(t, err)
 	var config admissionv1.ValidatingWebhookConfiguration
 	require.NoError(t, yaml.Unmarshal(data, &config))
-	require.Len(t, config.Webhooks, 3)
-	var serviceHook, workloadHook, virtualMachineHook *admissionv1.ValidatingWebhook
+	require.Len(t, config.Webhooks, 4)
+	var serviceHook, workloadHook, virtualMachineHook, networkInterfaceHook *admissionv1.ValidatingWebhook
 	for i := range config.Webhooks {
 		hook := &config.Webhooks[i]
 		switch hook.Name {
@@ -116,11 +116,18 @@ func TestWorkloadWebhookFiltersOnlyLoadBalancerServices(t *testing.T) {
 			workloadHook = hook
 		case "virtualmachine-cutover.migration.network.vmware.com":
 			virtualMachineHook = hook
+		case "networkinterface-cutover.migration.network.vmware.com":
+			networkInterfaceHook = hook
 		}
 	}
 	require.NotNil(t, serviceHook)
 	require.NotNil(t, workloadHook)
 	require.NotNil(t, virtualMachineHook)
+	require.NotNil(t, networkInterfaceHook)
+	require.Equal(t, []string{"netoperator.vmware.com"}, networkInterfaceHook.Rules[0].APIGroups)
+	require.Equal(t, []string{"*"}, networkInterfaceHook.Rules[0].APIVersions)
+	require.ElementsMatch(t, []string{"networkinterfaces", "networkinterfaces/status"}, networkInterfaceHook.Rules[0].Resources)
+	require.Equal(t, admissionv1.Fail, *networkInterfaceHook.FailurePolicy)
 	require.Equal(t, []string{"services"}, serviceHook.Rules[0].Resources)
 	require.Len(t, serviceHook.MatchConditions, 1)
 	require.Contains(t, serviceHook.MatchConditions[0].Expression, "object != null")

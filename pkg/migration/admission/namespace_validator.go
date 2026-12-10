@@ -71,9 +71,8 @@ func (v NamespaceLifecycleValidator) Handle(ctx context.Context, req admission.R
 	if name == "" && oldObject != nil {
 		name = oldObject.GetName()
 	}
-	// A generated name cannot be matched against a transition's explicit namespace
-	// list before the API server assigns the final name. Continue with cluster-wide
-	// Stage 1/provider checks for this new object.
+	// Validating admission normally receives the generated name. Keep accepting a
+	// name-less generateName request for compatibility with direct callers.
 	hasGeneratedName := req.Operation == admissionv1.Create && object != nil && object.GetGenerateName() != ""
 	if name == "" && !hasGeneratedName {
 		return admission.Errored(http.StatusBadRequest, fmt.Errorf("SupervisorNamespace name is required"))
@@ -94,7 +93,7 @@ func (v NamespaceLifecycleValidator) Handle(ctx context.Context, req admission.R
 	}
 
 	var protectedBy *namespaceProtection
-	if name != "" {
+	if req.Operation == admissionv1.Update && name != "" {
 		var err error
 		protectedBy, err = v.protectingTransition(ctx, name)
 		if err != nil {
@@ -102,9 +101,6 @@ func (v NamespaceLifecycleValidator) Handle(ctx context.Context, req admission.R
 		}
 	}
 	if protectedBy != nil {
-		if req.Operation == admissionv1.Create {
-			return admission.Denied(fmt.Sprintf("SupervisorNamespace %q is protected by unresolved migration transition %s", name, protectedBy.name))
-		}
 		if req.UserInfo.Username != v.ControllerUser || v.ControllerUser == "" || !protectedBy.controllerMayChange ||
 			oldObject.GetUID() == "" || oldObject.GetUID() != object.GetUID() ||
 			!oldObject.GetDeletionTimestamp().IsZero() || !object.GetDeletionTimestamp().IsZero() ||

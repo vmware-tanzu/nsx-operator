@@ -60,7 +60,11 @@ type ExpectedVMUpdate struct {
 }
 
 func (v WorkloadCutoverValidator) Handle(ctx context.Context, req admission.Request) admission.Response {
-	if req.SubResource != "" || (req.Operation != admissionv1.Create && req.Operation != admissionv1.Update && req.Operation != admissionv1.Delete) {
+	isNetworkInterfaceStatus := req.Resource.Group == "netoperator.vmware.com" && req.Resource.Resource == "networkinterfaces" && req.SubResource == "status"
+	if req.SubResource != "" && !isNetworkInterfaceStatus {
+		return admission.Allowed("not a workload mutation")
+	}
+	if req.Operation != admissionv1.Create && req.Operation != admissionv1.Update && req.Operation != admissionv1.Delete {
 		return admission.Allowed("not a workload mutation")
 	}
 	resource, relevant := workloadResource(req)
@@ -89,6 +93,10 @@ func (v WorkloadCutoverValidator) Handle(ctx context.Context, req admission.Requ
 	if protection == nil {
 		return admission.Allowed("namespace is outside unresolved migration scope")
 	}
+	if resource == "networkinterfaces" && allowNetworkInterfaceUpdate(req, protection, oldObject, newObject) {
+		return admission.Allowed("checkpoint-authorized NetworkInterface update")
+	}
+
 	if req.Operation == admissionv1.Update && protection.controllerMayChange &&
 		resource == "virtualmachines" && req.UserInfo.Username == NetOperatorControllerUser && oldObject.GetUID() != "" &&
 		oldObject.GetUID() == newObject.GetUID() {
@@ -104,6 +112,21 @@ func (v WorkloadCutoverValidator) Handle(ctx context.Context, req admission.Requ
 		}
 	}
 	return admission.Denied(fmt.Sprintf("%s mutation in namespace %q is blocked by unresolved migration transition %s", resource, req.Namespace, protection.name))
+}
+
+// allowNetworkInterfaceUpdate authorizes a Net Operator update for the
+// checkpointed transition and the same live NetworkInterface identity.
+func allowNetworkInterfaceUpdate(req admission.Request, protection *namespaceProtection, oldObject, newObject *unstructured.Unstructured) bool {
+	if req.Operation != admissionv1.Update || protection == nil || !protection.controllerMayChange || req.UserInfo.Username != NetOperatorControllerUser || oldObject == nil || newObject == nil {
+		return false
+	}
+	if oldObject.GetUID() == "" || oldObject.GetUID() != newObject.GetUID() ||
+		oldObject.GetName() != req.Name || newObject.GetName() != req.Name ||
+		oldObject.GetNamespace() != req.Namespace || newObject.GetNamespace() != req.Namespace ||
+		!oldObject.GetDeletionTimestamp().IsZero() || !newObject.GetDeletionTimestamp().IsZero() {
+		return false
+	}
+	return allowNetworkInterfaceFields(oldObject, newObject, req.SubResource)
 }
 
 // Only the Net Operator VM update described here has a field-level exception.
@@ -162,12 +185,22 @@ func onlyAllowedWorkloadFieldsChanged(username, resource, version string, oldObj
 	return reflect.DeepEqual(oldValue, newValue)
 }
 
+// allowNetworkInterfaceFields is a placeholder until the Net Operator cutover
+// field whitelist and target identity contract are defined. Identity, UID, and
+// the active migration checkpoint are checked by the caller; field values are
+// intentionally not restricted here yet.
+func allowNetworkInterfaceFields(_, _ *unstructured.Unstructured, _ string) bool {
+	return true
+}
+
 func workloadResource(req admission.Request) (resource string, relevant bool) {
 	switch {
 	case req.Resource.Group == "" && req.Resource.Version == "v1" && req.Resource.Resource == "pods":
 		return "pods", true
 	case req.Resource.Group == "" && req.Resource.Version == "v1" && req.Resource.Resource == "services":
 		return "services", true
+	case req.Resource.Group == "netoperator.vmware.com" && req.Resource.Resource == "networkinterfaces":
+		return "networkinterfaces", true
 	case req.Resource.Group == "vmoperator.vmware.com" && req.Resource.Resource == "virtualmachines":
 		return "virtualmachines", true
 	default:

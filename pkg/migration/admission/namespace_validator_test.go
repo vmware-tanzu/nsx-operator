@@ -609,3 +609,29 @@ type listErrorReader struct {
 func (r listErrorReader) List(context.Context, client.ObjectList, ...client.ListOption) error {
 	return r.err
 }
+
+type countingNamespaceReader struct {
+	client.Reader
+	lists int
+}
+
+func (r *countingNamespaceReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	r.lists++
+	return r.Reader.List(ctx, list, opts...)
+}
+func TestSupervisorNamespaceCreateUsesSingleTransitionList(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch"}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"pinned"}}}
+	reader := &countingNamespaceReader{Reader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch).Build()}
+	validator := NamespaceLifecycleValidator{Reader: reader}
+	request := supervisorNamespaceRequest(admissionv1.Create, `{"metadata":{"name":"ordinary"}}`, "")
+	request.Name = "ordinary"
+	require.True(t, validator.Handle(context.Background(), request).Allowed)
+	require.Equal(t, 1, reader.lists)
+	reader.lists = 0
+	request = supervisorNamespaceRequest(admissionv1.Create, `{"metadata":{"name":"pinned"}}`, "")
+	request.Name = "pinned"
+	require.False(t, validator.Handle(context.Background(), request).Allowed)
+	require.Equal(t, 1, reader.lists)
+}

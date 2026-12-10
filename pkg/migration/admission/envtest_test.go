@@ -5,6 +5,7 @@ package admission
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -475,4 +476,76 @@ func TestTransitionValidatorOnAPIServer(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestGeneratedSupervisorNamespaceNameIsPinned exercises the real API server
+// and validating webhook. The webhook installs a real transition for the
+// generated name immediately before the validator reads it, reproducing the
+// pinned-but-absent state without depending on a random suffix collision.
+func TestGeneratedSupervisorNamespaceNameIsPinned(t *testing.T) {
+	assets := os.Getenv("KUBEBUILDER_ASSETS")
+	if assets == "" {
+		t.Skip("KUBEBUILDER_ASSETS with Kubernetes 1.33 is required")
+	}
+	abs := func(path string) string { p, err := filepath.Abs(path); require.NoError(t, err); return p }
+	env := &envtest.Environment{BinaryAssetsDirectory: assets, CRDDirectoryPaths: []string{
+		abs("../../../build/yaml/crd/migration/migration.network.vmware.com_controlplanenetworktransitions.yaml"),
+		abs("../../../build/yaml/crd/migration/migration.network.vmware.com_namespacenetworktransitions.yaml"),
+		abs("testdata/supervisornamespace.yaml"),
+	}, WebhookInstallOptions: envtest.WebhookInstallOptions{Paths: []string{abs("../../../build/yaml/migration/admission/namespace-webhook.yaml")}}}
+	cfg, err := env.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, env.Stop()) })
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	server := webhook.NewServer(webhook.Options{Host: env.WebhookInstallOptions.LocalServingHost, Port: env.WebhookInstallOptions.LocalServingPort, CertDir: env.WebhookInstallOptions.LocalServingCertDir})
+	validator := NamespaceLifecycleValidator{Reader: c}
+	observed := make(chan string, 1)
+	server.Register(NamespaceValidationPath, &webhookadmission.Webhook{Handler: webhookadmission.HandlerFunc(func(ctx context.Context, req webhookadmission.Request) webhookadmission.Response {
+		if req.Operation == "CREATE" && req.Resource.Resource == "supervisornamespaces" {
+			var object unstructured.Unstructured
+			if err := json.Unmarshal(req.Object.Raw, &object.Object); err != nil {
+				return webhookadmission.Errored(400, err)
+			}
+			if object.GetGenerateName() == "pinned-" {
+				name := req.Name
+				if name == "" {
+					name = object.GetName()
+				}
+				observed <- name
+				if name != "" {
+					batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "pin-generated"}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionEvaluate, SourceMode: "VSPHERE_VDS", TargetMode: "NSX_VPC"}, Namespaces: []string{name}}}
+					if err := c.Create(ctx, batch); err != nil {
+						return webhookadmission.Errored(500, err)
+					}
+				}
+			}
+		}
+		return validator.Handle(ctx, req)
+	})})
+	done := make(chan error, 1)
+	go func() { done <- server.Start(ctx) }()
+	t.Cleanup(func() { cancel(); require.NoError(t, <-done) })
+	require.Eventually(t, func() bool { return server.StartedChecker()(nil) == nil }, 10*time.Second, 50*time.Millisecond)
+	newNamespace := func(prefix string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace", "metadata": map[string]interface{}{"generateName": prefix}}}
+	}
+	err = c.Create(ctx, newNamespace("pinned-"))
+	require.Error(t, err)
+	require.True(t, apierrors.IsForbidden(err), "expected admission denial, got %v", err)
+	require.ErrorContains(t, err, "remains uncommitted")
+	select {
+	case name := <-observed:
+		require.NotEmpty(t, name)
+		require.Contains(t, name, "pinned-")
+	case <-time.After(5 * time.Second):
+		t.Fatal("validating webhook did not observe the generated name")
+	}
+	allowed := newNamespace("free-")
+	require.NoError(t, c.Create(ctx, allowed))
+	require.NotEmpty(t, allowed.GetName())
 }
