@@ -149,7 +149,7 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 		pod, err := common.GetPodForSubnetPort(ctx, reader, subnetPort)
 		if err != nil {
-			r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to get owner Pod", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
+			r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to get owner Pod", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
 			return common.ResultNormal, err
 		}
 		if pod != nil && (common.PodIsDeleted(pod) || !pod.DeletionTimestamp.IsZero()) {
@@ -201,12 +201,12 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			if reusePort, ok := subnetPort.Annotations[servicecommon.AnnotationReusePort]; ok {
 				oldNs, oldName, parseErr := util.ParseReusePortAnnotation(reusePort)
 				if parseErr != nil {
-					r.StatusUpdater.UpdateFail(ctx, subnetPort, parseErr, "Invalid reuse-port annotation", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
+					r.StatusUpdater.UpdateFail(ctx, subnetPort, parseErr, "Invalid reuse-port annotation", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
 					return common.ResultNormal, parseErr
 				}
 				if oldNs == subnetPort.Namespace && oldName == subnetPort.Name {
 					err := fmt.Errorf("reuse-port cannot reference the same SubnetPort")
-					r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Invalid reuse-port source", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
+					r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Invalid reuse-port source", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
 					return common.ResultNormal, err
 				}
 				if existingSubnetPort != nil {
@@ -220,12 +220,12 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 								"SubnetPort", req.NamespacedName, "reusePort", reusePort)
 						} else {
 							err = fmt.Errorf("reused port %s not found", reusePort)
-							r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Reused port not found", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
+							r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Reused port not found", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
 							return common.ResultRequeue, err
 						}
 					} else {
 						if err := r.validateReuseSource(ctx, types.NamespacedName{Namespace: oldNs, Name: oldName}, existingPorts); err != nil {
-							r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Invalid reuse-port source", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
+							r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Invalid reuse-port source", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
 							return common.ResultRequeue, err
 						}
 						reusedPort = existingPorts[0]
@@ -264,11 +264,11 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			}
 			if isParentResourceTerminating {
 				err = errors.New("parent resource is terminating, SubnetPort cannot be created")
-				r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
+				r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
 				return common.ResultNormal, err
 			}
 			if err != nil {
-				r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to get NSX resource path from Subnet", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
+				r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to get NSX resource path from Subnet", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
 				return common.ResultRequeue, err
 			}
 			if !isExisting {
@@ -297,14 +297,14 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			var errResolve error
 			contextID, errResolve = r.resolvePodTransportNode(subnetPort, pod, req.NamespacedName)
 			if errResolve != nil {
-				r.StatusUpdater.UpdateFail(ctx, subnetPort, errResolve, "Failed to resolve Pod's transport node", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
+				r.StatusUpdater.UpdateFail(ctx, subnetPort, errResolve, "Failed to resolve Pod's transport node", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
 				return common.ResultNormal, errResolve
 			}
 		} else {
 			var getVMErr error
 			vm, nicName, getVMErr = r.getVirtualMachine(ctx, subnetPort, r.restoreMode)
 			if getVMErr != nil {
-				r.StatusUpdater.UpdateFail(ctx, subnetPort, getVMErr, "Failed to get labels from VirtualMachine", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
+				r.StatusUpdater.UpdateFail(ctx, subnetPort, getVMErr, "Failed to get labels from VirtualMachine", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
 				return common.ResultRequeue, getVMErr
 			}
 			if vm != nil {
@@ -317,12 +317,12 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 						if r.vksVMWebhookFailed {
 							log.Error(nil, "VirtualMachine admission webhook is not ready for cluster VM", "Namespace", subnetPort.Namespace, "SubnetPort", subnetPort.Name, "VM", vm.Name)
 							err := fmt.Errorf("VirtualMachine admission webhook is not ready")
-							r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "VirtualMachine admission webhook is not ready", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
+							r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "VirtualMachine admission webhook is not ready", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
 							return common.ResultRequeue, err
 						}
 						if err := r.checkVMWebhookReady(ctx, vm, nicName); err != nil {
 							r.vksVMWebhookFailed = true
-							r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "VirtualMachine admission webhook is not ready", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
+							r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "VirtualMachine admission webhook is not ready", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
 							return common.ResultRequeue, err
 						}
 					}
@@ -353,7 +353,7 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			} else {
 				log.Warn("Failed to get Subnet by path due to an error other than not found, skipping deleting SubnetPort", "path", nsxSubnetPath, "err", err)
 			}
-			r.StatusUpdater.UpdateFail(ctx, subnetPort, err, fmt.Sprintf("Failed to get Subnet by path: %s", nsxSubnetPath), setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
+			r.StatusUpdater.UpdateFail(ctx, subnetPort, err, fmt.Sprintf("Failed to get Subnet by path: %s", nsxSubnetPath), r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
 			return common.ResultRequeue, err
 		}
 		isPublicSubnet := nsxSubnet != nil && nsxSubnet.AccessMode != nil && strings.EqualFold(*nsxSubnet.AccessMode, model.VpcSubnet_ACCESS_MODE_PUBLIC)
@@ -386,7 +386,7 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			raDeactivated, dnsResolverIPs, err = r.VPCService.GetSubnetPortVPCConfigByVPCPath(nsxSubnetPath)
 			if err != nil {
 				log.Error(err, "Failed to get VPC configuration (RA mode and DNS resolver IPs) for SubnetPort", "SubnetPort", subnetPort, "nsxSubnetPath", nsxSubnetPath)
-				r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to get VPC configuration (RA mode and DNS resolver IPs) for SubnetPort", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
+				r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to get VPC configuration (RA mode and DNS resolver IPs) for SubnetPort", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
 				return common.ResultNormal, err
 			}
 		}
@@ -497,7 +497,7 @@ func (r *SubnetPortReconciler) reconcileSubnetPort(
 			ab = r.SubnetPortService.GetAddressBindingBySubnetPort(subnetPort)
 			err = r.IpAddressAllocationService.CreateIPAddressAllocationForAddressBinding(ab, subnetPort, r.restoreMode)
 			if err != nil {
-				r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to create NSX IPAddressAllocation for AddressBinding restore", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
+				r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to create NSX IPAddressAllocation for AddressBinding restore", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
 				return common.ResultRequeue, err
 			}
 		}
@@ -513,7 +513,7 @@ func (r *SubnetPortReconciler) reconcileSubnetPort(
 	}
 
 	if err != nil {
-		r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
+		r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
 		if nsxutil.IsRealizeStateError(err) {
 			return common.ResultRequeueAfter60sec, nil
 		}
@@ -524,7 +524,7 @@ func (r *SubnetPortReconciler) reconcileSubnetPort(
 	if isSegmentTracking && subnetPort.Status.NetworkInterfaceConfig.LogicalSwitchUUID == "" {
 		switchID, err := r.SubnetPortService.GetSegmentLogicalSwitchID(segmentPath)
 		if err != nil {
-			r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to get segment logical switch ID", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
+			r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to get segment logical switch ID", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
 			return common.ResultRequeue, err
 		}
 		subnetPort.Status.NetworkInterfaceConfig.LogicalSwitchUUID = switchID
@@ -537,7 +537,7 @@ func (r *SubnetPortReconciler) reconcileSubnetPort(
 				err = r.IpAddressAllocationService.DeleteIPAddressAllocationForAddressBinding(subnetPort)
 				if err != nil {
 					log.Error(err, "Failed to cleanup possible NSX IPAddressAllocation", "SubnetPort", subnetPort)
-					r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
+					r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
 					return common.ResultRequeue, err
 				}
 			}
@@ -550,7 +550,7 @@ func (r *SubnetPortReconciler) reconcileSubnetPort(
 				// since mixed-mode Subnets can realize the DHCP family first.
 				if !realizedBindingsCoverStaticFamilies(nsxPortState.RealizedBindings, subnetPort.Spec.StaticIPAllocationType) {
 					err = errors.New("IP and MAC are missing for SubnetPort")
-					r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "IP and MAC are missing for SubnetPort", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
+					r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "IP and MAC are missing for SubnetPort", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
 					return common.ResultNormal, err
 				}
 			}
@@ -584,7 +584,13 @@ func (r *SubnetPortReconciler) reconcileSubnetPort(
 		subnetPort.Status.Conditions = nil
 	}
 
-	r.StatusUpdater.UpdateSuccess(ctx, subnetPort, setReadyStatusTrue, r.SubnetPortService, isPublicSubnet)
+	statusFn := setReadyStatusTrue
+	if r.restoreMode && r.APIReader != nil {
+		statusFn = func(c client.Client, ctx context.Context, obj client.Object, transitionTime metav1.Time, args ...interface{}) {
+			setReadyStatusTrue(restoreStatusClient{Client: c, reader: r.APIReader}, ctx, obj, transitionTime, args...)
+		}
+	}
+	r.StatusUpdater.UpdateSuccess(ctx, subnetPort, statusFn, r.SubnetPortService, isPublicSubnet)
 	if isSegmentTracking {
 		// SegmentPort restore preserves the original VIF without restore annotations.
 		return common.ResultNormal, nil
@@ -658,7 +664,7 @@ func (r *SubnetPortReconciler) handleVMAnnotationsIfInRestoreMode(
 	if r.restoreMode && pod != nil {
 		// Status updates log errors internally. Do not finish restore until the
 		// CR durably describes the port, including when restore_vif is enabled.
-		if err := r.checkRestoreStatusPersisted(ctx, reader, req.NamespacedName, &subnetPort.Status); err != nil {
+		if err := r.checkRestoreStatusPersisted(ctx, reader, req.NamespacedName, subnetPort.UID, &subnetPort.Status); err != nil {
 			return common.ResultNormal, err
 		}
 	}
@@ -736,10 +742,13 @@ func (r *SubnetPortReconciler) resolvePodTransportNode(subnetPort *v1alpha1.Subn
 	return *node.UniqueId, nil
 }
 
-func (r *SubnetPortReconciler) checkRestoreStatusPersisted(ctx context.Context, reader client.Reader, spKey types.NamespacedName, currentStatus *v1alpha1.SubnetPortStatus) error {
+func (r *SubnetPortReconciler) checkRestoreStatusPersisted(ctx context.Context, reader client.Reader, spKey types.NamespacedName, expectedUID types.UID, currentStatus *v1alpha1.SubnetPortStatus) error {
 	persisted := &v1alpha1.SubnetPort{}
 	if err := reader.Get(ctx, spKey, persisted); err != nil {
 		return err
+	}
+	if persisted.UID != expectedUID {
+		return fmt.Errorf("Pod SubnetPort %s was replaced during restore", spKey)
 	}
 	if persisted.Status.Attachment.ID == "" || persisted.Status.Attachment != currentStatus.Attachment ||
 		!reflect.DeepEqual(persisted.Status.NetworkInterfaceConfig, currentStatus.NetworkInterfaceConfig) ||
@@ -794,14 +803,14 @@ func (r *SubnetPortReconciler) updateSubnetPortIPType(ctx context.Context, subne
 	} else if subnetPort.Spec.StaticIPAllocationType != v1alpha1.StaticIPAllocationTypeNone {
 		// User-set StaticIPAllocationType must be a subset of InterfaceIPType.
 		if err := validateStaticIPSubsetOfInterface(subnetPort.Spec.StaticIPAllocationType, subnetPort.Spec.InterfaceIPType); err != nil {
-			r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "SubnetPort spec is invalid", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
+			r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "SubnetPort spec is invalid", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
 			return err
 		}
 	}
 	if specChanged {
 		err := r.Client.Update(ctx, subnetPort)
 		if err != nil {
-			r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to update SubnetPort InterfaceIPType or StaticIPAllocationType", setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
+			r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to update SubnetPort InterfaceIPType or StaticIPAllocationType", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
 			return err
 		}
 	}
@@ -1872,6 +1881,18 @@ func (r *SubnetPortReconciler) CollectGarbage(ctx context.Context) error {
 	return nil
 }
 
+type restoreStatusClient struct {
+	client.Client
+	reader client.Reader
+}
+
+func (c restoreStatusClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*v1alpha1.SubnetPort); ok {
+		return c.reader.Get(ctx, key, obj, opts...)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
 func setReadyStatusTrue(client client.Client, ctx context.Context, obj client.Object, transitionTime metav1.Time, args ...interface{}) {
 	if len(args) != 2 {
 		log.Error(nil, "SubnetPortService and isPublicSubnet are needed when updating SubnetPort status")
@@ -1896,6 +1917,13 @@ func setSubnetPortReadyStatusTrue(client client.Client, ctx context.Context, obj
 		},
 	}
 	updateSubnetPortStatusConditions(client, ctx, subnetPort, newConditions)
+}
+
+func (r *SubnetPortReconciler) setSubnetPortReadyStatusFalse(c client.Client, ctx context.Context, obj client.Object, transitionTime metav1.Time, err error, args ...interface{}) {
+	if r.restoreMode && r.APIReader != nil {
+		c = restoreStatusClient{Client: c, reader: r.APIReader}
+	}
+	setSubnetPortReadyStatusFalse(c, ctx, obj, transitionTime, err, args...)
 }
 
 func setSubnetPortReadyStatusFalse(client client.Client, ctx context.Context, obj client.Object, transitionTime metav1.Time, err error, args ...interface{}) {
@@ -1929,12 +1957,20 @@ func setSubnetPortReadyStatusFalse(client client.Client, ctx context.Context, ob
 
 func updateSubnetPortStatusConditions(client client.Client, ctx context.Context, subnetPort *v1alpha1.SubnetPort, newConditions []v1alpha1.Condition) {
 	retry.OnError(util.K8sClientRetry, func(err error) bool {
+		if apierrors.IsNotFound(err) {
+			log.Debug("SubnetPort no longer exists, skip status update", "Namespace", subnetPort.Namespace, "SubnetPort", subnetPort.Name)
+			return false
+		}
 		log.Error(err, "Failed to update SubnetPort Status, will retry", "Namespace", subnetPort.Namespace, "SubnetPort", subnetPort.Name)
 		return err != nil
 	}, func() error {
 		latestSubnetPort := &v1alpha1.SubnetPort{}
 		if err := client.Get(ctx, types.NamespacedName{Namespace: subnetPort.Namespace, Name: subnetPort.Name}, latestSubnetPort); err != nil {
 			return err
+		}
+		if latestSubnetPort.UID != subnetPort.UID {
+			log.Debug("SubnetPort was replaced, skip status update", "Namespace", subnetPort.Namespace, "SubnetPort", subnetPort.Name)
+			return nil
 		}
 		// subnetPort might be cleared to indicate a change in other fields in status, keep it to make sure
 		// the status is updated when conditions are unchanged while other fields are changed.

@@ -129,6 +129,7 @@ type NetworkInfoReconciler struct {
 	Recorder            record.EventRecorder
 	queue               workqueue.TypedRateLimitingInterface[reconcile.Request]
 	dnsZoneRefreshQueue workqueue.TypedRateLimitingInterface[string]
+	vpcStatusQueue      workqueue.TypedRateLimitingInterface[string]
 	// Serializes DNS snapshots and NetworkInfo writes across reconciles, polls and callbacks.
 	dnsZoneSyncMu sync.Mutex
 	StatusUpdater common.StatusUpdater
@@ -683,6 +684,11 @@ func primaryLBIP(ips []string) string {
 }
 
 func (r *NetworkInfoReconciler) setupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.VPCNetworkConfiguration{}, managedVPCPathIndex, managedVPCStatusPaths); err != nil {
+		return err
+	}
+	configHandler := NewVPCNetworkConfigurationHandler(mgr.GetClient(), r.Service, r.IPBlocksInfoService)
+	configHandler.onNewVPCPath = r.enqueueMissingVPCPath
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.NetworkInfo{}).
 		WithEventFilter(common.VPCNamespacePredicate(r.Client)).
@@ -696,11 +702,7 @@ func (r *NetworkInfoReconciler) setupWithManager(mgr ctrl.Manager) error {
 			// For modified network config, currently only support appending ips to private ip blocks,
 			// and modifying the pre-created subnets.
 			&v1alpha1.VPCNetworkConfiguration{},
-			NewVPCNetworkConfigurationHandler(
-				mgr.GetClient(),
-				r.Service,
-				r.IPBlocksInfoService,
-			),
+			configHandler,
 			builder.WithPredicates(VPCNetworkConfigurationPredicate)).
 		Watches(
 			&v1alpha1.SubnetSet{},
@@ -711,14 +713,18 @@ func (r *NetworkInfoReconciler) setupWithManager(mgr ctrl.Manager) error {
 
 // Start setup manager and launch GC
 func (r *NetworkInfoReconciler) Start(mgr ctrl.Manager) error {
-	err := r.setupWithManager(mgr)
-	if err != nil {
+	r.vpcStatusQueue = workqueue.NewTypedRateLimitingQueue(workqueue.NewTypedItemExponentialFailureRateLimiter[string](time.Second, 30*time.Second))
+	if err := r.setupWithManager(mgr); err != nil {
+		r.vpcStatusQueue.ShutDown()
 		return err
 	}
 
 	// Start a goroutine to periodically sync the pre-created VPC's private IPs to NetworkInfo CR if used.
 	go wait.UntilWithContext(context.Background(), r.syncPreCreatedVpcs, preVPCSyncInterval)
 
+	if err := mgr.Add(manager.RunnableFunc(r.runVPCStatusQueue)); err != nil {
+		return err
+	}
 	if r.DNSRecordService != nil {
 		r.dnsZoneRefreshQueue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
 		r.DNSRecordService.SetDNSZoneChangeHandler(r.dnsZoneRefreshQueue.Add)
@@ -977,17 +983,19 @@ func (r *NetworkInfoReconciler) listNamespaceCRsNameIDSet(ctx context.Context) (
 // 3. loop all the NSX VPC to get its namespace, check if the namespace still exist
 // 4. if ns do not exist anymore, delete the NSX VPC resource
 // it implements the interface GarbageCollector method.
-func (r *NetworkInfoReconciler) CollectGarbage(ctx context.Context) error {
+func (r *NetworkInfoReconciler) CollectGarbage(ctx context.Context) (err error) {
 	startTime := time.Now()
 	defer func() {
+		if err != nil {
+			log.Error(err, "VPC garbage collection failed")
+		}
 		log.Info("VPC garbage collection completed", "duration(ms)", time.Since(startTime).Milliseconds())
 	}()
 
 	// read all NSX VPC from VPC store
 	nsxVPCList := r.Service.ListVPC()
 	if len(nsxVPCList) == 0 {
-		log.Info("No NSX VPCs found in the store, skipping garbage collection")
-		return nil
+		return r.recoverMissingVPCStatuses(ctx, nsxVPCList)
 	}
 
 	_, idSet, err := r.listNamespaceCRsNameIDSet(ctx)
@@ -1006,7 +1014,7 @@ func (r *NetworkInfoReconciler) CollectGarbage(ctx context.Context) error {
 		log.Info("Garbage collecting NSX VPC object", "VPC", nsxVPC.Id, "Namespace", nsxVPCNamespaceName)
 		r.StatusUpdater.IncreaseDeleteTotal()
 
-		if err = r.Service.DeleteVPC(*nsxVPC.Path); err != nil {
+		if err = r.deleteVPC(ctx, *nsxVPC.Path); err != nil {
 			log.Error(err, "Failed to delete NSX VPC", "VPC", nsxVPC.Id, "Namespace", nsxVPCNamespaceName)
 			r.StatusUpdater.IncreaseDeleteFailTotal()
 			errList = append(errList, err)
@@ -1016,8 +1024,11 @@ func (r *NetworkInfoReconciler) CollectGarbage(ctx context.Context) error {
 		r.StatusUpdater.IncreaseDeleteSuccessTotal()
 		log.Info("Successfully deleted NSX VPC", "VPC", nsxVPC.Id)
 	}
+	if err := r.recoverMissingVPCStatuses(ctx, nsxVPCList); err != nil {
+		errList = append(errList, err)
+	}
 	if len(errList) > 0 {
-		return fmt.Errorf("errors found in NetworkInfo garbage collection: %s", errList)
+		return fmt.Errorf("errors found in NetworkInfo garbage collection: %w", errors.Join(errList...))
 	}
 	return nil
 }
@@ -1057,36 +1068,29 @@ func (r *NetworkInfoReconciler) deleteVPCs(ctx context.Context, staleVPCs []*mod
 			log.Error(nil, "VPC path is nil, skipping", "VPC", nsxVPC)
 			continue
 		}
-		if err := r.Service.DeleteVPC(*nsxVPC.Path); err != nil {
+		if err := r.deleteVPC(ctx, *nsxVPC.Path); err != nil {
 			log.Error(err, "Failed to delete VPC in NSX", "VPC", nsxVPC.Path)
 			deleteErrs = append(deleteErrs, fmt.Errorf("failed to delete VPC %s: %w", *nsxVPC.Path, err))
 		}
 	}
 	if len(deleteErrs) > 0 {
-		return fmt.Errorf("multiple errors occurred while deleting VPCs: %v", deleteErrs)
-	}
-	// Update the VPCNetworkConfiguration Status
-	vpcNetConfig, err := r.Service.GetVPCNetworkConfigByNamespace(ns)
-	if err != nil {
-		log.Error(err, "Failed to get VPCNetworkConfig", "Namespace", ns)
-		return nil
-	}
-	if vpcNetConfig != nil {
-		updateVPCNetworkConfigurationStatusWithAliveVPCs(ctx, r.Client, vpcNetConfig.Name, r.listVPCsByNetworkConfigName)
+		return fmt.Errorf("multiple errors occurred while deleting VPCs: %w", errors.Join(deleteErrs...))
 	}
 	return nil
 }
 
-func (r *NetworkInfoReconciler) listVPCsByNetworkConfigName(ncName string) ([]*model.Vpc, error) {
-	aliveVPCs := make([]*model.Vpc, 0)
-	namespacesUsingNC, err := r.Service.GetNamespacesByNetworkconfigName(ncName)
-	if err != nil {
-		return aliveVPCs, err
+func (r *NetworkInfoReconciler) deleteVPC(ctx context.Context, path string) error {
+	if err := r.Service.DeleteVPC(path); err != nil {
+		return err
 	}
-	for _, namespace := range namespacesUsingNC {
-		aliveVPCs = append(aliveVPCs, r.Service.GetVPCsByNamespace(namespace)...)
+	if err := r.pruneVPCStatusPath(ctx, path, false); err != nil {
+		if r.vpcStatusQueue == nil { // Restore runs synchronously without controller workers.
+			return err
+		}
+		log.Error(err, "Queuing VPC status cleanup after successful deletion", "VPC", path)
+		r.vpcStatusQueue.Add(path)
 	}
-	return aliveVPCs, nil
+	return nil
 }
 
 func (r *NetworkInfoReconciler) syncPreCreatedVpcs(ctx context.Context) {

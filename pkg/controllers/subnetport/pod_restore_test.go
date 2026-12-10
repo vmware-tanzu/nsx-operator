@@ -11,6 +11,7 @@ import (
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	nsxsubnets "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/vpcs/subnets"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -81,6 +82,13 @@ func (podRestoreNodeService) GetNodeByName(string) []*model.HostTransportNode {
 // Model informer lag for SubnetPort lists, while writes and the APIReader see
 // the real objects. Restore must not rely on a new CR appearing in the cache.
 type podRestoreCachedClient struct{ client.Client }
+
+func (c podRestoreCachedClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*v1alpha1.SubnetPort); ok {
+		return apierrors.NewNotFound(v1.Resource("subnetports"), key.Name)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
 
 func (c podRestoreCachedClient) List(ctx context.Context, list client.ObjectList, options ...client.ListOption) error {
 	if ports, ok := list.(*v1alpha1.SubnetPortList); ok {
@@ -393,4 +401,53 @@ func TestReconcileRestoreModeSkipsIncompletePod(t *testing.T) {
 			require.Empty(t, backend.ports)
 		})
 	}
+}
+
+func TestRestoreFailureStatusWithStaleCache(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+	port := &v1alpha1.SubnetPort{ObjectMeta: metav1.ObjectMeta{Name: "port", Namespace: "ns"}}
+	api := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.SubnetPort{}).WithObjects(port).Build()
+	cached := podRestoreCachedClient{Client: api}
+	r := &SubnetPortReconciler{APIReader: api, restoreMode: true}
+
+	r.setSubnetPortReadyStatusFalse(cached, ctx, port, metav1.Now(), fmt.Errorf("restore failed"), (*serviceport.SubnetPortService)(nil), true, false)
+
+	actual := &v1alpha1.SubnetPort{}
+	require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(port), actual))
+	require.Len(t, actual.Status.Conditions, 1)
+	require.Equal(t, v1.ConditionFalse, actual.Status.Conditions[0].Status)
+	require.Equal(t, "SubnetPortNotReady", actual.Status.Conditions[0].Reason)
+}
+
+func TestRestoreStatusRejectsReplacement(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+	original := &v1alpha1.SubnetPort{ObjectMeta: metav1.ObjectMeta{Name: "port", Namespace: "ns", UID: "original"}}
+	original.Status.Attachment.ID = "attachment"
+	replacement := &v1alpha1.SubnetPort{ObjectMeta: metav1.ObjectMeta{Name: "port", Namespace: "ns", UID: "replacement"}}
+	api := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.SubnetPort{}).WithObjects(replacement).Build()
+	r := &SubnetPortReconciler{APIReader: api, restoreMode: true}
+
+	for _, update := range []struct {
+		name string
+		run  func()
+	}{
+		{"success", func() {
+			setSubnetPortReadyStatusTrue(restoreStatusClient{Client: api, reader: api}, ctx, original, metav1.Now())
+		}},
+		{"failure", func() {
+			r.setSubnetPortReadyStatusFalse(api, ctx, original, metav1.Now(), fmt.Errorf("restore failed"), (*serviceport.SubnetPortService)(nil), true, false)
+		}},
+	} {
+		t.Run(update.name, func(t *testing.T) {
+			update.run()
+			actual := &v1alpha1.SubnetPort{}
+			require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(original), actual))
+			require.Equal(t, replacement.Status, actual.Status)
+		})
+	}
+	require.ErrorContains(t, r.checkRestoreStatusPersisted(ctx, api, client.ObjectKeyFromObject(original), original.UID, &original.Status), "was replaced")
 }

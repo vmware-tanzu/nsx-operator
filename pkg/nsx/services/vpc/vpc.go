@@ -268,8 +268,10 @@ func (s *VPCService) DeleteVPC(path string) error {
 		log.Info("VPC not found in vpc store, skip cleaning VPC store", "VPC", pathInfo.VPCID)
 		return nil
 	}
-	vpc.MarkedForDelete = &MarkedForDelete
-	if err := s.VpcStore.Apply(vpc); err != nil {
+	// GC and NetworkInfo reconciliation can still be reading the cached object.
+	deleted := *vpc
+	deleted.MarkedForDelete = &MarkedForDelete
+	if err := s.VpcStore.Apply(&deleted); err != nil {
 		return err
 	}
 
