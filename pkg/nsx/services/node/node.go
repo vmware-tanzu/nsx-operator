@@ -21,13 +21,20 @@ var (
 	MarkedForDelete  = true
 )
 
+// Allow a burst of first-time lookups to reuse a complete NSX read. Once a
+// workload references a host, NodeStore owns it until refresh or invalidation.
+const inventoryReuseWindow = 30 * time.Second
+
 type NodeService struct {
 	servicecommon.Service
 	NodeStore *NodeStore
 	stopChan  chan struct{}
-	// Serialize inventory requests and cache publication, so an older refresh
-	// cannot overwrite a concurrent discovery or deletion.
-	mu sync.RWMutex
+	// Order full reads and invalidations. Cache hits never take this lock.
+	refreshMu sync.Mutex
+	// Protect publication and promotion from the last complete inventory.
+	mu           sync.RWMutex
+	unreferenced map[string]*model.HostTransportNode
+	reuseUntil   time.Time
 	// Keep the last entry for hosts whose identity could not be established,
 	// but require rediscovery before returning them to a caller.
 	invalidHosts map[string]error
@@ -119,9 +126,8 @@ func validateNode(node *model.HostTransportNode) error {
 	return nil
 }
 
-// refreshLocked retains only requested/cached hosts, never the entire inventory.
-// NSX owns their lifetime: only a complete, valid inventory can infer removal.
-// The caller holds mu across both the query and the atomic cache replacement.
+// The caller holds refreshMu. Take mu only after the final page arrives, so
+// cached hosts remain available during the NSX requests.
 func (service *NodeService) refreshLocked(requestedName string) error {
 	nodes, err := service.listNodes()
 	if err != nil {
@@ -146,11 +152,18 @@ func (service *NodeService) refreshLocked(requestedName string) error {
 		byName[name] = append(byName[name], node)
 	}
 
-	names := service.NodeStore.ListIndexFuncValues(servicecommon.IndexKeyNodeName)
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	tracked := service.NodeStore.ListIndexFuncValues(servicecommon.IndexKeyNodeName)
 	if requestedName != "" {
-		names.Insert(requestedName)
+		tracked.Insert(requestedName)
 	}
-	items := make([]interface{}, 0, len(names))
+	names := tracked.Clone()
+	for name := range byName {
+		names.Insert(name)
+	}
+	items := make([]interface{}, 0, len(tracked))
+	unreferenced := make(map[string]*model.HostTransportNode)
 	invalid := make(map[string]error)
 	var refreshErrors []error
 	for name := range names {
@@ -167,13 +180,15 @@ func (service *NodeService) refreshLocked(requestedName string) error {
 				problem = fmt.Errorf("host %s: %w", name, err)
 			} else if idCount[*node.UniqueId] != 1 {
 				problem = fmt.Errorf("ambiguous unique ID %s for host %s", *node.UniqueId, name)
-			} else {
+			} else if tracked.Has(name) {
 				items = append(items, node)
+			} else {
+				unreferenced[name] = node
 			}
 		default:
 			problem = fmt.Errorf("ambiguous hostname %s: %d transport nodes match", name, len(matches))
 		}
-		if problem != nil {
+		if problem != nil && tracked.Has(name) {
 			invalid[name] = problem
 			refreshErrors = append(refreshErrors, problem)
 			for _, old := range service.NodeStore.GetByIndex(servicecommon.IndexKeyNodeName, name) {
@@ -189,6 +204,8 @@ func (service *NodeService) refreshLocked(requestedName string) error {
 		return fmt.Errorf("failed to replace transport node cache: %w", err)
 	}
 	service.invalidHosts = invalid
+	service.unreferenced = unreferenced
+	service.reuseUntil = time.Now().Add(inventoryReuseWindow)
 	if requestedName != "" {
 		return invalid[requestedName]
 	}
@@ -196,9 +213,29 @@ func (service *NodeService) refreshLocked(requestedName string) error {
 }
 
 func (service *NodeService) syncAllNodes() error {
+	service.refreshMu.Lock()
+	defer service.refreshMu.Unlock()
+	return service.refreshLocked("")
+}
+
+// Claim a verified host from the last complete read on its first reference.
+// Missing or ambiguous hosts always fall through to a fresh inventory read.
+func (service *NodeService) resolveCached(name string) (*model.HostTransportNode, error) {
 	service.mu.Lock()
 	defer service.mu.Unlock()
-	return service.refreshLocked("")
+	cached := service.NodeStore.GetByIndex(servicecommon.IndexKeyNodeName, name)
+	if service.invalidHosts[name] == nil && len(cached) == 1 && validateNode(cached[0]) == nil {
+		return cached[0], nil
+	}
+	node := service.unreferenced[name]
+	if node == nil || !time.Now().Before(service.reuseUntil) {
+		return nil, nil
+	}
+	if err := service.NodeStore.Add(node); err != nil {
+		return nil, err
+	}
+	delete(service.unreferenced, name)
+	return node, nil
 }
 
 // GetNodeByName is a cache-only view. Consumers that need discovery use
@@ -219,26 +256,27 @@ func (service *NodeService) ResolveNodeByName(nodeName string) (*model.HostTrans
 	if strings.TrimSpace(nodeName) == "" {
 		return nil, fmt.Errorf("transport node hostname is empty")
 	}
-	service.mu.Lock()
-	defer service.mu.Unlock()
 	name := strings.ToLower(nodeName)
-	cached := service.NodeStore.GetByIndex(servicecommon.IndexKeyNodeName, name)
-	if service.invalidHosts[name] == nil && len(cached) == 1 && validateNode(cached[0]) == nil {
-		return cached[0], nil
+	if node, err := service.resolveCached(name); node != nil || err != nil {
+		return node, err
+	}
+	service.refreshMu.Lock()
+	defer service.refreshMu.Unlock()
+	// Another lookup may have published all pages while we waited.
+	if node, err := service.resolveCached(name); node != nil || err != nil {
+		return node, err
 	}
 	if err := service.refreshLocked(name); err != nil {
 		return nil, err
 	}
-	cached = service.NodeStore.GetByIndex(servicecommon.IndexKeyNodeName, name)
-	if len(cached) == 0 {
-		return nil, nil
-	}
-	return cached[0], nil
+	return service.resolveCached(name)
 }
 
 // InvalidateHost drops the cached identity when its Kubernetes Node is deleted.
 // A later Pod or SubnetPort reference can rediscover the host from NSX.
 func (service *NodeService) InvalidateHost(nodeName string) error {
+	service.refreshMu.Lock()
+	defer service.refreshMu.Unlock()
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	name := strings.ToLower(nodeName)
@@ -248,5 +286,6 @@ func (service *NodeService) InvalidateHost(nodeName string) error {
 		}
 	}
 	delete(service.invalidHosts, name)
+	delete(service.unreferenced, name)
 	return nil
 }

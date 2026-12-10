@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/sites/enforcement_points"
@@ -14,15 +15,19 @@ import (
 
 type inventoryBackend struct {
 	enforcement_points.HostTransportNodesClient
-	mu    sync.Mutex
-	pages map[string]model.HostTransportNodeListResult
-	errs  map[string]error
-	calls []string
+	mu         sync.Mutex
+	pages      map[string]model.HostTransportNodeListResult
+	errs       map[string]error
+	calls      []string
+	beforeList func()
 }
 
 func (b *inventoryBackend) List(site, point string, cursor, _ *string, _ *bool, _, _, _ *string, _ *int64, _ *bool, _, _ *string) (model.HostTransportNodeListResult, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.beforeList != nil {
+		b.beforeList()
+	}
 	if site != "default" || point != "default" {
 		return model.HostTransportNodeListResult{}, fmt.Errorf("unexpected inventory scope %s/%s", site, point)
 	}
@@ -43,6 +48,79 @@ func discoveryFixture() (*NodeService, *inventoryBackend) {
 	b := &inventoryBackend{pages: map[string]model.HostTransportNodeListResult{}, errs: map[string]error{}}
 	s.NSXClient.HostTransPortNodesClient = b
 	return s, b
+}
+
+func TestDiscoverySharesInventoryAcrossColdHosts(t *testing.T) {
+	s, b := discoveryFixture()
+	b.pages[""] = model.HostTransportNodeListResult{Cursor: servicecommon.String("next"), Results: []model.HostTransportNode{inventoryHost("a", "id-a")}}
+	b.pages["next"] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{inventoryHost("b", "id-b"), inventoryHost("c", "id-c")}}
+	for _, name := range []string{"a", "b", "c"} {
+		require.Empty(t, s.GetNodeByName(name), "unreferenced hosts must stay out of NodeStore")
+		node, err := s.ResolveNodeByName(name)
+		require.NoError(t, err)
+		require.NotNil(t, node)
+		require.Equal(t, "id-"+name, *node.UniqueId)
+	}
+	require.Equal(t, []string{"", "next"}, b.calls)
+}
+
+func TestDiscoveryRechecksExpiredOrInvalidatedHost(t *testing.T) {
+	for _, reason := range []string{"expired", "invalidated"} {
+		t.Run(reason, func(t *testing.T) {
+			s, b := discoveryFixture()
+			b.pages[""] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{
+				inventoryHost("first", "first-id"), inventoryHost("next", "old-id"),
+			}}
+			_, err := s.ResolveNodeByName("first")
+			require.NoError(t, err)
+			if reason == "expired" {
+				s.reuseUntil = time.Now().Add(-time.Second)
+			} else {
+				require.NoError(t, s.InvalidateHost("NEXT"))
+			}
+			b.pages[""] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{inventoryHost("next", "new-id")}}
+			host, err := s.ResolveNodeByName("next")
+			require.NoError(t, err)
+			require.NotNil(t, host)
+			require.Equal(t, "new-id", *host.UniqueId)
+			require.Len(t, b.calls, 2)
+		})
+	}
+}
+
+func TestDiscoveryCacheHitDuringInventoryRead(t *testing.T) {
+	s, b := discoveryFixture()
+	b.pages[""] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{inventoryHost("cached", "old-id")}}
+	_, err := s.ResolveNodeByName("cached")
+	require.NoError(t, err)
+	started, resume := make(chan struct{}), make(chan struct{})
+	b.beforeList = func() {
+		close(started)
+		<-resume
+	}
+	b.pages[""] = model.HostTransportNodeListResult{Results: []model.HostTransportNode{inventoryHost("cached", "old-id"), inventoryHost("new", "new-id")}}
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.ResolveNodeByName("new")
+		done <- err
+	}()
+	defer func() {
+		close(resume)
+		require.NoError(t, <-done)
+	}()
+	<-started
+	hit := make(chan *model.HostTransportNode, 1)
+	go func() {
+		node, _ := s.ResolveNodeByName("cached")
+		hit <- node
+	}()
+	select {
+	case node := <-hit:
+		require.NotNil(t, node)
+		require.Equal(t, "old-id", *node.UniqueId)
+	case <-time.After(2 * time.Second):
+		t.Fatal("a cache hit waited for the NSX inventory request")
+	}
 }
 
 func TestDiscoveryColdHostPaginationAndLifecycle(t *testing.T) {

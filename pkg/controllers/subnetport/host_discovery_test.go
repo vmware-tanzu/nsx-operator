@@ -274,6 +274,7 @@ func TestRestoreWithoutHostHintThenBind(t *testing.T) {
 	require.NoError(t, f.api.Create(ctx, status))
 	n := &nodecontroller.NodeReconciler{Client: f.api, Service: f.nodes}
 	require.NoError(t, util.ProcessRestore([]util.ReconcilerProvider{n, f.r}, f.api))
+	require.Zero(t, f.inventory.calls, "restore without a host hint must not query the NSX host inventory")
 	before := f.port(t)
 	require.Empty(t, ptr.Deref(before.Attachment.ContextId, ""))
 	require.Equal(t, "saved-attachment", *before.Attachment.Id)
@@ -293,6 +294,7 @@ func TestRestoreWithoutHostHintThenBind(t *testing.T) {
 	require.NoError(t, f.api.Update(ctx, f.sp))
 	_, err := f.r.Reconcile(ctx, req)
 	require.NoError(t, err)
+	require.Equal(t, 2, f.inventory.calls, "the first host hint triggers a lookup across both pages")
 	after := f.port(t)
 	require.Equal(t, "first-id", *after.Attachment.ContextId)
 	require.Equal(t, before.Id, after.Id)
