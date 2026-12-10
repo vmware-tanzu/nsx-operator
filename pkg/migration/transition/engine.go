@@ -60,6 +60,14 @@ type Result struct {
 	RequeueAfter time.Duration
 }
 
+type terminalFailure struct{ error }
+
+// TerminalFailure records a failed action without automatically retrying it.
+// A subsequent resource update can trigger a new attempt.
+func TerminalFailure(err error) error {
+	return terminalFailure{err}
+}
+
 // Handler performs one resumable action. It must use stable external identifiers
 // and tolerate replay after a crash or status update conflict.
 // Returned errors are published in status and must not contain credentials or tokens.
@@ -212,6 +220,9 @@ func (e *Engine) Reconcile(ctx context.Context, req Request) (Result, error) {
 			commitCondition(req, metav1.ConditionFalse, "CommitFailed", "Namespace commit failed; resume Commit from its recorded workflow identities")
 		}
 		condition(req.Status, req.Generation, metav1.ConditionFalse, "ActionFailed", failureMessage(req.Action, err))
+		if _, terminal := err.(terminalFailure); terminal {
+			return Result{}, nil
+		}
 		return Result{}, fmt.Errorf("reconciling %s %s: %w", req.Stage, req.Action, err)
 	}
 	switch result.Outcome {

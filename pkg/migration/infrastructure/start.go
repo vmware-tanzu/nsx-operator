@@ -96,12 +96,18 @@ func (s *Service) resolveProject(ctx context.Context, obj *api.ControlPlaneNetwo
 		return Project{}, err
 	}
 	path := "/orgs/default/projects/" + id
-	if s.Readiness == nil || s.Projects == nil {
+	if s.Projects == nil {
 		return Project{}, issue("PrerequisiteServiceUnavailable", "Infrastructure prerequisite services are not configured")
 	}
-	resume := obj.Status != nil && (obj.Status.LastAction == api.ActionExecute || obj.Status.LastAction == api.ActionFinalize)
-	if err = s.Readiness.Check(ctx, resume, path); err != nil {
-		return Project{}, err
+	// Evaluate inspects the VDS source before the platform registers its VPC provider.
+	if obj.Spec.Action != api.ActionEvaluate {
+		if s.Readiness == nil {
+			return Project{}, issue("PrerequisiteServiceUnavailable", "Infrastructure prerequisite services are not configured")
+		}
+		resume := obj.Status != nil && (obj.Status.LastAction == api.ActionExecute || obj.Status.LastAction == api.ActionFinalize)
+		if err := s.Readiness.Check(ctx, resume, path); err != nil {
+			return Project{}, err
+		}
 	}
 	project, err := s.Projects.GetProject(ctx, id)
 	if err != nil {
@@ -147,6 +153,9 @@ func report(obj *api.ControlPlaneNetworkTransition, project Project, err error) 
 		}
 	} else {
 		obj.Status.TargetNSXProjectPath = project.Path
+		if obj.Spec.Action == api.ActionEvaluate {
+			condition.Message = "The pre-existing NSX Project is resolved for Evaluate"
+		}
 	}
 	meta.SetStatusCondition(&obj.Status.Conditions, condition)
 }

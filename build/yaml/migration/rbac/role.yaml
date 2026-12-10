@@ -14,13 +14,20 @@ rules:
   - create
   - patch
 - apiGroups:
-  - migration.network.vmware.com
+  - ""
   resources:
-  - controlplanenetworktransitions
-  - namespacenetworktransitions
+  - namespaces
   verbs:
   - get
   - list
+- apiGroups:
+  - migration.network.vmware.com
+  resources:
+  - controlplanenetworktransitions
+  verbs:
+  - get
+  - list
+  - patch
   - watch
 - apiGroups:
   - migration.network.vmware.com
@@ -31,6 +38,23 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - migration.network.vmware.com
+  resources:
+  - namespacenetworktransitions
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - netoperator.vmware.com
+  resources:
+  - ipaddressallocations
+  verbs:
+  - create
+  - delete
+  - get
+  - list
 - apiGroups:
   - netoperator.vmware.com
   resources:
@@ -53,6 +77,14 @@ metadata:
   name: supervisor-network-migration-operator
   namespace: vmware-system-nsx
 rules:
+- apiGroups:
+  - ""
+  resourceNames:
+  - nsx-ncp-config
+  resources:
+  - configmaps
+  verbs:
+  - get
 - apiGroups:
   - ""
   resources:
