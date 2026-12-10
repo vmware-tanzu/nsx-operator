@@ -43,6 +43,12 @@ rules:
   - list
   - watch
 - apiGroups:
+  - iaas.vmware.com
+  resources:
+  - supervisornamespaces
+  verbs:
+  - get
+- apiGroups:
   - migration.network.vmware.com
   resources:
   - controlplanenetworktransitions
@@ -143,6 +149,12 @@ rules:
   - networksettings
   verbs:
   - get
+- apiGroups:
+  - netoperator.vmware.com
+  resources:
+  - networksettings
+  verbs:
+  - list
 - apiGroups:
   - netoperator.vmware.com
   resources:

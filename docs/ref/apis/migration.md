@@ -384,6 +384,7 @@ _Appears in:_
 
 
 NamespaceNetworkTransitionStatus contains aggregate and per-Namespace progress.
+After its irreversible Commit checkpoint is set, nsxWorkflows is frozen and serves as the durable workflow cleanup manifest for retries.
 
 
 
