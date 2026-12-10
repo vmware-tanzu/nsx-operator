@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
@@ -41,12 +42,29 @@ const (
 // system namespaces with unresolved infrastructure Execute. Reads use the
 // direct API reader so protection is not based on a stale manager cache.
 type WorkloadCutoverValidator struct {
-	Reader          client.Reader
-	ControllerUsers []string
+	Reader client.Reader
+	// ExpectedVMUpdate resolves the VM state authorized by trusted migration
+	// state. Implementations receive object identity only, never the incoming
+	// object, so they cannot use the requested values as their own expectation.
+	// Version identifies the representation used in the admission request.
+	// A nil resolver or nil result fails closed.
+	ExpectedVMUpdate func(ctx context.Context, namespace, name string, uid types.UID, transition, version string) (*ExpectedVMUpdate, error)
+}
+
+// ExpectedVMUpdate contains the only VM fields Net Operator may change during
+// a protected migration update. NetworkInterfaces must be supplied from
+// trusted transition state; a nil slice means no trusted expectation exists.
+type ExpectedVMUpdate struct {
+	NetworkInterfaces    []interface{}
+	TransitionAnnotation *string
 }
 
 func (v WorkloadCutoverValidator) Handle(ctx context.Context, req admission.Request) admission.Response {
-	if req.SubResource != "" || (req.Operation != admissionv1.Create && req.Operation != admissionv1.Update && req.Operation != admissionv1.Delete) {
+	isNetworkInterfaceStatus := req.Resource.Group == "netoperator.vmware.com" && req.Resource.Resource == "networkinterfaces" && req.SubResource == "status"
+	if req.SubResource != "" && !isNetworkInterfaceStatus {
+		return admission.Allowed("not a workload mutation")
+	}
+	if req.Operation != admissionv1.Create && req.Operation != admissionv1.Update && req.Operation != admissionv1.Delete {
 		return admission.Allowed("not a workload mutation")
 	}
 	resource, relevant := workloadResource(req)
@@ -75,24 +93,104 @@ func (v WorkloadCutoverValidator) Handle(ctx context.Context, req admission.Requ
 	if protection == nil {
 		return admission.Allowed("namespace is outside unresolved migration scope")
 	}
-	if req.Operation == admissionv1.Update &&
-		oldObject != nil && newObject != nil && oldObject.GetUID() != "" && oldObject.GetUID() == newObject.GetUID() &&
-		protection.controllerMayChange && v.isConfiguredController(req.UserInfo.Username) {
-		return admission.Allowed("configured controller may update workloads in this transition namespace")
+	if resource == "networkinterfaces" && allowNetworkInterfaceUpdate(req, protection, oldObject, newObject) {
+		return admission.Allowed("checkpoint-authorized NetworkInterface update")
+	}
+
+	if req.Operation == admissionv1.Update && protection.controllerMayChange &&
+		resource == "virtualmachines" && req.UserInfo.Username == NetOperatorControllerUser && oldObject.GetUID() != "" &&
+		oldObject.GetUID() == newObject.GetUID() {
+		if v.ExpectedVMUpdate == nil {
+			return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("expected VM migration update resolver is not configured for transition %s", protection.name))
+		}
+		expected, err := v.ExpectedVMUpdate(ctx, req.Namespace, oldObject.GetName(), oldObject.GetUID(), protection.name, req.Resource.Version)
+		if err != nil {
+			return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("resolving expected VM migration update: %w", err))
+		}
+		if expected != nil && onlyAllowedWorkloadFieldsChanged(req.UserInfo.Username, resource, req.Resource.Version, oldObject, newObject, expected) {
+			return admission.Allowed("checkpoint-authorized controller workload update")
+		}
 	}
 	return admission.Denied(fmt.Sprintf("%s mutation in namespace %q is blocked by unresolved migration transition %s", resource, req.Namespace, protection.name))
 }
 
-func (v WorkloadCutoverValidator) isConfiguredController(username string) bool {
-	if username == "" {
+// allowNetworkInterfaceUpdate authorizes a Net Operator update for the
+// checkpointed transition and the same live NetworkInterface identity.
+func allowNetworkInterfaceUpdate(req admission.Request, protection *namespaceProtection, oldObject, newObject *unstructured.Unstructured) bool {
+	if req.Operation != admissionv1.Update || protection == nil || !protection.controllerMayChange || req.UserInfo.Username != NetOperatorControllerUser || oldObject == nil || newObject == nil {
 		return false
 	}
-	for _, user := range v.ControllerUsers {
-		if user != "" && username == user {
-			return true
+	if oldObject.GetUID() == "" || oldObject.GetUID() != newObject.GetUID() ||
+		oldObject.GetName() != req.Name || newObject.GetName() != req.Name ||
+		oldObject.GetNamespace() != req.Namespace || newObject.GetNamespace() != req.Namespace ||
+		!oldObject.GetDeletionTimestamp().IsZero() || !newObject.GetDeletionTimestamp().IsZero() {
+		return false
+	}
+	return allowNetworkInterfaceFields(oldObject, newObject, req.SubResource)
+}
+
+// Only the Net Operator VM update described here has a field-level exception.
+// Other workload-controller writes remain denied until their exact fields and
+// values are sourced from trusted migration state.
+func onlyAllowedWorkloadFieldsChanged(username, resource, version string, oldObject, newObject *unstructured.Unstructured, expected *ExpectedVMUpdate) bool {
+	if username != NetOperatorControllerUser || resource != "virtualmachines" {
+		return false
+	}
+	if expected == nil || expected.NetworkInterfaces == nil {
+		return false
+	}
+	var interfacePath []string
+	switch version {
+	case "v1alpha1":
+		interfacePath = []string{"spec", "networkInterfaces"}
+	case "v1alpha2", "v1alpha3", "v1alpha4", "v1alpha5", "v1alpha6":
+		interfacePath = []string{"spec", "network", "interfaces"}
+	default:
+		return false
+	}
+	interfaces, found, err := unstructured.NestedSlice(newObject.Object, interfacePath...)
+	if err != nil || !found || !reflect.DeepEqual(interfaces, expected.NetworkInterfaces) {
+		return false
+	}
+	value, found, err := unstructured.NestedString(newObject.Object, "metadata", "annotations", "migration.vmoperator.vmware.com/in-transition")
+	if err != nil {
+		return false
+	}
+	if expected.TransitionAnnotation == nil {
+		if found {
+			return false
+		}
+	} else if !found || value != *expected.TransitionAnnotation {
+		return false
+	}
+
+	oldValue, newValue := oldObject.DeepCopy().Object, newObject.DeepCopy().Object
+	for _, object := range []map[string]interface{}{oldValue, newValue} {
+		// Normalize API server bookkeeping; the allowlist below already compares
+		// requested network interfaces with trusted migration state.
+		unstructured.RemoveNestedField(object, "metadata", "generation")
+		unstructured.RemoveNestedField(object, "metadata", "managedFields")
+		unstructured.RemoveNestedField(object, "metadata", "annotations", "migration.vmoperator.vmware.com/in-transition")
+		// Removing the only annotation can leave an empty map on one side.
+		if annotations, found, _ := unstructured.NestedMap(object, "metadata", "annotations"); found && len(annotations) == 0 {
+			unstructured.RemoveNestedField(object, "metadata", "annotations")
+		}
+		unstructured.RemoveNestedField(object, interfacePath...)
+		if len(interfacePath) == 3 {
+			if network, found, _ := unstructured.NestedMap(object, "spec", "network"); found && len(network) == 0 {
+				unstructured.RemoveNestedField(object, "spec", "network")
+			}
 		}
 	}
-	return false
+	return reflect.DeepEqual(oldValue, newValue)
+}
+
+// allowNetworkInterfaceFields is a placeholder until the Net Operator cutover
+// field whitelist and target identity contract are defined. Identity, UID, and
+// the active migration checkpoint are checked by the caller; field values are
+// intentionally not restricted here yet.
+func allowNetworkInterfaceFields(_, _ *unstructured.Unstructured, _ string) bool {
+	return true
 }
 
 func workloadResource(req admission.Request) (resource string, relevant bool) {
@@ -101,6 +199,8 @@ func workloadResource(req admission.Request) (resource string, relevant bool) {
 		return "pods", true
 	case req.Resource.Group == "" && req.Resource.Version == "v1" && req.Resource.Resource == "services":
 		return "services", true
+	case req.Resource.Group == "netoperator.vmware.com" && req.Resource.Resource == "networkinterfaces":
+		return "networkinterfaces", true
 	case req.Resource.Group == "vmoperator.vmware.com" && req.Resource.Resource == "virtualmachines":
 		return "virtualmachines", true
 	default:
@@ -183,6 +283,16 @@ func findControlPlaneWorkloadProtection(ctx context.Context, reader client.Reade
 	}, nil
 }
 
+func controlPlaneControllerMayChange(transition *api.ControlPlaneNetworkTransition) bool {
+	if transition == nil || transition.Status == nil || transition.Spec.Action != api.ActionExecute {
+		return false
+	}
+	status := transition.Status
+	return status.ActionGeneration > 0 && status.ActionGeneration == transition.Generation &&
+		status.ObservedGeneration == transition.Generation && status.LastAction == api.ActionExecute &&
+		(status.ActionState == api.ActionStateRunning || status.ActionState == api.ActionStateFailed)
+}
+
 func controlPlaneTransitionProtectsWorkloads(transition *api.ControlPlaneNetworkTransition) bool {
 	if transition == nil {
 		return false
@@ -205,16 +315,6 @@ func controlPlaneTransitionProtectsWorkloads(transition *api.ControlPlaneNetwork
 	return transition.Spec.Action == api.ActionExecute || (status != nil && status.LastAction == api.ActionExecute)
 }
 
-func controlPlaneControllerMayChange(transition *api.ControlPlaneNetworkTransition) bool {
-	if transition == nil || transition.Spec.Action != api.ActionExecute || transition.Status == nil ||
-		transition.Status.ActionGeneration != transition.Generation || transition.Status.ObservedGeneration != transition.Generation {
-		return false
-	}
-	status := &transition.Status.TransitionStatus
-	return status.LastAction == api.ActionExecute &&
-		(status.ActionState == api.ActionStateRunning || status.ActionState == api.ActionStateFailed)
-}
-
 func isControlPlaneSystemNamespace(ctx context.Context, reader client.Reader, namespace string) (bool, error) {
 	if namespace == "kube-system" {
 		return true, nil
@@ -234,6 +334,10 @@ func isControlPlaneSystemNamespace(ctx context.Context, reader client.Reader, na
 }
 
 func findNamespaceProtection(ctx context.Context, reader client.Reader, namespace string) (*namespaceProtection, error) {
+	return findNamespaceProtectionFor(ctx, reader, namespace, namespaceTransitionProtects)
+}
+
+func findNamespaceProtectionFor(ctx context.Context, reader client.Reader, namespace string, protects func(*api.NamespaceNetworkTransition) bool) (*namespaceProtection, error) {
 	transitions := &api.NamespaceNetworkTransitionList{}
 	if err := reader.List(ctx, transitions); err != nil {
 		return nil, err
@@ -241,16 +345,17 @@ func findNamespaceProtection(ctx context.Context, reader client.Reader, namespac
 	var found *namespaceProtection
 	for i := range transitions.Items {
 		transition := &transitions.Items[i]
-		if !containsNamespace(transition.Spec.Namespaces, namespace) || !namespaceTransitionProtects(transition) {
+		if !containsNamespace(transition.Spec.Namespaces, namespace) || !protects(transition) {
 			continue
 		}
 		if found != nil {
 			return nil, fmt.Errorf("namespace %q is covered by multiple unresolved transitions %s and %s", namespace, found.transition.Name, transition.Name)
 		}
+		transitionCopy := transition.DeepCopy()
 		found = &namespaceProtection{
 			name:                transition.Name,
 			controllerMayChange: namespaceControllerMayChange(transition),
-			transition:          transition.DeepCopy(),
+			transition:          transitionCopy,
 		}
 	}
 	return found, nil

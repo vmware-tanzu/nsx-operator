@@ -7,6 +7,7 @@ package admission
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -18,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/namespaces"
 )
 
 const TransitionValidationPath = "/validate-migration-transition"
@@ -45,6 +47,7 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 	isNamespace := false
 	hasAcceptedSNATAllocation := false
 	rollbackComplete := false
+	var namespaceNames []string
 	switch req.Resource.Resource {
 	case "controlplanenetworktransitions":
 		var oldObj, newObj api.ControlPlaneNetworkTransition
@@ -63,6 +66,7 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 			return admission.Errored(http.StatusBadRequest, err)
 		}
 		oldAction, newAction, oldGeneration, currentUID = oldObj.Spec.Action, newObj.Spec.Action, oldObj.Generation, oldObj.UID
+		namespaceNames = newObj.Spec.Namespaces
 		if oldObj.Status != nil {
 			status = &oldObj.Status.TransitionStatus
 			rollbackComplete = oldObj.Status.RollbackComplete
@@ -115,6 +119,14 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 		if newAction != api.ActionEvaluate {
 			return admission.Denied("A transition must start with Evaluate")
 		}
+		if isNamespace && len(namespaceNames) != 0 {
+			if v.Reader == nil {
+				return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("namespace lifecycle reader is not configured"))
+			}
+			if response := validateNamespaceMembers(ctx, v.Reader, namespaceNames); response != nil {
+				return *response
+			}
+		}
 		return admission.Allowed("new transition starts with Evaluate")
 	}
 	// Status-only updates and unchanged actions must remain recoverable even
@@ -133,6 +145,11 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 			return admission.Errored(http.StatusBadRequest, fmt.Errorf("the existing migration transition has no UID"))
 		}
 		if isNamespace {
+			if len(namespaceNames) != 0 {
+				if response := validateNamespaceMembers(ctx, v.Reader, namespaceNames); response != nil {
+					return *response
+				}
+			}
 			complete, err := stageOneComplete(ctx, v.Reader)
 			if err != nil {
 				return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("checking Stage 1 migration completion: %w", err))
@@ -281,6 +298,19 @@ func decodeObjects(req admission.Request, oldObj, newObj any) error {
 		if err := json.Unmarshal(req.Object.Raw, newObj); err != nil {
 			return fmt.Errorf("invalid new object: %w", err)
 		}
+	}
+	return nil
+}
+
+func validateNamespaceMembers(ctx context.Context, reader client.Reader, names []string) *admission.Response {
+	if err := namespaces.Validate(ctx, reader, names); err != nil {
+		var unavailable *namespaces.UnavailableError
+		if errors.As(err, &unavailable) {
+			response := admission.Denied(fmt.Sprintf("Namespace batch members are unavailable: %v", err))
+			return &response
+		}
+		response := admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("validating namespace batch members: %w", err))
+		return &response
 	}
 	return nil
 }
