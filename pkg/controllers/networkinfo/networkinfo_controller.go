@@ -238,43 +238,59 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	retryWithSystemVPC := false
 	var systemNSCondition *corev1.NamespaceCondition
 
+	lbProvider, err := r.Service.GetLBProvider()
+	if err != nil {
+		log.Error(err, "Failed to get LB Provider")
+		return common.ResultNormal, err
+	}
+	networkStack, err := r.Service.GetNetworkStackFromNC(nc)
+	if err != nil {
+		r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "Failed to get Network Stack", setNetworkInfoVPCStatusWithError, nil)
+		setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCGetExtIPBlockError.getNSNetworkCondition(err))
+		return common.ResultRequeueAfter10sec, nil
+	}
+	allowWithoutServiceGateway := lbProvider == vpc.AVILB && networkStack == v1alpha1.VLANBackedVPC
+
 	gatewayConnectionReady, _ := getGatewayConnectionStatus(systemVpcNetCfg)
 	serviceClusterReady, _ := getServiceClusterStatus(systemVpcNetCfg)
 
 	if !gatewayConnectionReady && !serviceClusterReady {
 		// Retry after 60s if the gateway connection is not ready in system VPC.
-		if ncName != commonservice.SystemVPCNetworkConfigurationName {
+		if ncName != commonservice.SystemVPCNetworkConfigurationName && !allowWithoutServiceGateway {
 			log.Info("Skipping reconciliation due to unready system gateway connection and service cluster", "NetworkInfo", req.NamespacedName)
 			setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCConnectionNotReady.getNSNetworkCondition())
 			return common.ResultRequeueAfter60sec, nil
 		}
 
-		// Re-check the gateway connection and service cluster readiness in system VPC on NSX.
-		connectionStatus, err := r.Service.ValidateConnectionStatus(nc, nc.Spec.VPCConnectivityProfile)
+		// Check the connection status from NSX for the system VPC configuration.
+		connectionStatus, err := r.Service.ValidateConnectionStatus(systemVpcNetCfg, systemVpcNetCfg.Spec.VPCConnectivityProfile, allowWithoutServiceGateway)
 		if err != nil {
 			log.Error(err, "Failed to get the connection status")
-			r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, fmt.Sprintf("Failed to validate the edge and gateway connection, Project: %s", nc.Spec.NSXProject), setNetworkInfoVPCStatusWithError, nil)
+			r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, fmt.Sprintf("Failed to validate the edge and gateway connection, Project: %s", systemVpcNetCfg.Spec.NSXProject), setNetworkInfoVPCStatusWithError, nil)
 			setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCGwConnectionGetError.getNSNetworkCondition(err))
 			return common.ResultRequeueAfter10sec, err
 		}
 		log.Info("Got the connection status", "status", connectionStatus)
-		setVPCNetworkConfigurationStatusWithGatewayConnection(ctx, r.Client, systemVpcNetCfg, connectionStatus)
-		gatewayConnectionReady = connectionStatus.GatewayConnectionReady
-		serviceClusterReady = connectionStatus.ServiceClusterReady
+		if ncName != commonservice.SystemVPCNetworkConfigurationName {
+			if !connectionStatus.DistributedConnectionReady {
+				setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCConnectionNotReady.getNSNetworkCondition())
+				return common.ResultRequeueAfter60sec, nil
+			}
+		} else {
+			setVPCNetworkConfigurationStatusWithGatewayConnection(ctx, r.Client, systemVpcNetCfg, connectionStatus)
+			gatewayConnectionReady = connectionStatus.GatewayConnectionReady
+			serviceClusterReady = connectionStatus.ServiceClusterReady
 
-		// Retry after 60s if the gateway connection is still not ready in system VPC.
-		if !connectionStatus.GatewayConnectionReady && !connectionStatus.ServiceClusterReady {
-			log.Info("Requeue NetworkInfo CR because VPCNetworkConfiguration system is not ready", "connectionStatus", connectionStatus, "req", req)
-			retryWithSystemVPC = true
-			systemNSCondition = nsMsgVPCConnectionNotReady.getNSNetworkCondition()
+			// Retry after 60s if the gateway connection is still not ready in system VPC.
+			if !connectionStatus.GatewayConnectionReady && !connectionStatus.ServiceClusterReady &&
+				(!allowWithoutServiceGateway || !connectionStatus.DistributedConnectionReady) {
+				log.Info("Requeue NetworkInfo CR because VPCNetworkConfiguration system is not ready", "connectionStatus", connectionStatus, "req", req)
+				retryWithSystemVPC = true
+				systemNSCondition = nsMsgVPCConnectionNotReady.getNSNetworkCondition()
+			}
 		}
 	}
 
-	lbProvider, err := r.Service.GetLBProvider()
-	if err != nil {
-		log.Error(err, "Failed to get LB Provider")
-		return common.ResultRequeue, nil
-	}
 	createdVpc, err := r.Service.CreateOrUpdateVPC(ctx, networkInfoCR, nc, lbProvider, serviceClusterReady, r.restoreMode)
 	if err != nil {
 		r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "Failed to create or update VPC", setNetworkInfoVPCStatusWithError, nil)
@@ -320,14 +336,6 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	snatIP, aviSubnetPath, aviSECIDR, nsxLBSNATIP, lbIP := "", "", "", "", ""
-	var networkStack v1alpha1.NetworkStackType
-	networkStack, err = r.Service.GetNetworkStackFromNC(nc)
-	if err != nil {
-		r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "Failed to get Network Stack", setNetworkInfoVPCStatusWithError, nil)
-		setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCGetExtIPBlockError.getNSNetworkCondition(err))
-		return common.ResultRequeueAfter10sec, err
-	}
-
 	// Only process vpcConnectivityProfile-dependent logic if path exists
 	if len(vpcConnectivityProfilePath) > 0 {
 		vpcConnectivityProfile, err := r.Service.GetVpcConnectivityProfile(nc, vpcConnectivityProfilePath)
@@ -451,7 +459,7 @@ func (r *NetworkInfoReconciler) getNSXLBSNATIP(nc *v1alpha1.VPCNetworkConfigurat
 	// Precreated VPC uses different connectivity profile from system VPC
 	// Need to check the profile separately
 	if vpc.IsPreCreatedVPC(nc) {
-		connectionStatus, err := r.Service.ValidateConnectionStatus(nc, vpcConnectivityProfilePath)
+		connectionStatus, err := r.Service.ValidateConnectionStatus(nc, vpcConnectivityProfilePath, false)
 		if err != nil {
 			return "", err
 		}
