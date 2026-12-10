@@ -20,9 +20,8 @@ import (
 )
 
 const (
-	sourceKind      = "VSphereDistributedNetwork"
-	linkKind        = "VDNSubnetLink"
-	sourceNameField = "spec.sourceVDN.name"
+	sourceKind = "VSphereDistributedNetwork"
+	linkKind   = "VDNSubnetLink"
 )
 
 var (
@@ -169,21 +168,33 @@ func (p Publisher) findLink(ctx context.Context, mapping Mapping) (*unstructured
 	desired := linkForSource(mapping)
 	var links unstructured.UnstructuredList
 	links.SetGroupVersionKind(netop.SchemeGroupVersion.WithKind(linkKind + "List"))
-	if err := p.Reader.List(ctx, &links, client.MatchingFields{sourceNameField: mapping.SourceName}); err != nil {
+	// Custom-resource fields are not selectable by default on the API server.
+	// List broadly and verify source ownership from the returned objects.
+	if err := p.Reader.List(ctx, &links); err != nil {
 		return nil, fmt.Errorf("listing VDNSubnetLinks for %s: %w", mapping.SourceName, err)
 	}
 	owner := desired.GetOwnerReferences()[0]
 	var current *unstructured.Unstructured
+	terminating := false
 	for i := range links.Items {
 		link := &links.Items[i]
 		owned := hasOwner(link, owner)
 		if !owned && link.GetName() != desired.GetName() {
 			continue
 		}
-		if !owned || current != nil || !matchesMapping(link, mapping) {
+		if !owned || current != nil || terminating || !matchesMappingContents(link, mapping) {
 			return nil, fmt.Errorf("VDNSubnetLink %s conflicts with the mapping for VDN %s", link.GetName(), mapping.SourceName)
 		}
+		if !link.GetDeletionTimestamp().IsZero() {
+			// Wait for deletion to finish. Create will report AlreadyExists until
+			// the terminating object disappears, after which a retry can publish.
+			terminating = true
+			continue
+		}
 		current = link
+	}
+	if terminating {
+		return nil, nil
 	}
 	if current != nil {
 		return current, nil
@@ -209,9 +220,13 @@ func hasOwner(link *unstructured.Unstructured, owner metav1.OwnerReference) bool
 }
 
 func matchesMapping(link *unstructured.Unstructured, mapping Mapping) bool {
+	return link.GetDeletionTimestamp().IsZero() && matchesMappingContents(link, mapping)
+}
+
+func matchesMappingContents(link *unstructured.Unstructured, mapping Mapping) bool {
 	sourceName, _, _ := unstructured.NestedString(link.Object, "spec", "sourceVDN", "name")
 	path, _, _ := unstructured.NestedString(link.Object, "spec", "subnetPath")
-	if !link.GetDeletionTimestamp().IsZero() || sourceName != mapping.SourceName || path != mapping.SubnetPath {
+	if sourceName != mapping.SourceName || path != mapping.SubnetPath {
 		return false
 	}
 	actual := mappedPortSettings(link)

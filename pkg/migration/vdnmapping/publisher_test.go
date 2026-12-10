@@ -43,12 +43,27 @@ func testPublisher(t *testing.T, objects ...client.Object) (Publisher, client.Cl
 	}, "spec", "networking", "vpcNetworkConfig"))
 	link := &unstructured.Unstructured{}
 	link.SetGroupVersionKind(netop.SchemeGroupVersion.WithKind(linkKind))
-	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append(objects, namespace)...).
-		WithIndex(link, sourceNameField, func(obj client.Object) []string {
-			name, _, _ := unstructured.NestedString(obj.(*unstructured.Unstructured).Object, "spec", "sourceVDN", "name")
-			return []string{name}
-		}).Build()
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append(objects, namespace, link)...).Build()
 	return Publisher{Reader: kube, Writer: kube}, kube, namespace
+}
+
+func TestPublisherWaitsForTerminatingOwnedLink(t *testing.T) {
+	ctx := context.Background()
+	source := testSourceVDN(t, "source-vdn", "vdn-source-uid", "dvportgroup-1")
+	mapping := Mapping{SourceName: source.GetName(), SourceUID: source.GetUID(), SubnetPath: targetPath,
+		PortSettings: map[string]string{"dvportgroup-1": targetPath + "/port-settings/first"}}
+	link, err := newLink(mapping)
+	require.NoError(t, err)
+	deletionTime := metav1.Now()
+	link.SetDeletionTimestamp(&deletionTime)
+	link.SetFinalizers([]string{"test.finalizer"})
+	subnet := &vpc.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "staging", Namespace: StagingNamespace,
+		Annotations: map[string]string{nsx.AnnotationAssociatedResource: "workload:target:vlan-120"}},
+		Status: vpc.SubnetStatus{Shared: true, Conditions: []vpc.Condition{{Type: vpc.Ready, Status: corev1.ConditionTrue}}}}
+	publisher, _, _ := testPublisher(t, source, subnet, link)
+	actual, err := publisher.Reconcile(ctx, mapping)
+	require.NoError(t, err)
+	require.Nil(t, actual)
 }
 
 func testSourceVDN(t *testing.T, name string, uid types.UID, dvpgs ...string) *unstructured.Unstructured {
