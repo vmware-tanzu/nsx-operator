@@ -87,7 +87,10 @@ type NamespaceResourceNaming struct {
 }
 
 // NamespaceNetworkTransitionStatus contains aggregate and per-Namespace progress.
+// After its irreversible Commit checkpoint is set, nsxWorkflows is frozen and
+// serves as the durable workflow cleanup manifest for retries.
 // +kubebuilder:validation:XValidation:rule="!has(self.irreversibleAction) || self.irreversibleAction == 'Commit'",message="Namespace irreversibleAction must be Commit"
+// +kubebuilder:validation:XValidation:rule="!(has(self.irreversibleAction) && self.irreversibleAction == 'Commit') || ((!has(self.nsxWorkflows) || size(self.nsxWorkflows) == 0) && (!has(oldSelf.nsxWorkflows) || size(oldSelf.nsxWorkflows) == 0)) || (has(self.nsxWorkflows) && has(oldSelf.nsxWorkflows) && self.nsxWorkflows == oldSelf.nsxWorkflows)",message="namespace workflow identities cannot change after the Commit checkpoint"
 type NamespaceNetworkTransitionStatus struct {
 	TransitionStatus `json:",inline"`
 	// RollbackComplete records that a successful Rollback fully restored the batch.

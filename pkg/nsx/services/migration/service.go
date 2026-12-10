@@ -13,6 +13,7 @@ import (
 	vapierrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/config"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/nsxworkflow"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
 )
 
@@ -24,6 +25,25 @@ type Service struct {
 	client     *nsx.Client
 	loadConfig func() (*config.NSXOperatorConfig, error)
 	newClient  func(*config.NSXOperatorConfig) (*nsx.Client, error)
+}
+
+// CheckWorkflowForCommit checks the live workflow. The caller decides whether
+// absence is valid based on the persisted deletion intent.
+func (s *Service) CheckWorkflowForCommit(ctx context.Context, workflowID string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	client, err := s.Client()
+	if err != nil {
+		return false, err
+	}
+	if err := nsxworkflow.NewClient(client).CheckConversionForCommit(ctx, workflowID); err != nil {
+		if isWorkflowNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // NewService defers reading configuration and contacting NSX until a handler needs it.
@@ -76,11 +96,16 @@ func (s *Service) DeleteWorkflow(ctx context.Context, workflowID string) error {
 		return fmt.Errorf("NSX workflow client is unavailable")
 	}
 	if err := client.WorkflowsClient.Delete(workflowID); err != nil {
-		var notFound *vapierrors.NotFound
-		if errors.As(err, &notFound) {
+		if isWorkflowNotFound(err) {
 			return nil
 		}
 		return fmt.Errorf("deleting NSX workflow %q: %w", workflowID, err)
 	}
 	return nil
+}
+
+func isWorkflowNotFound(err error) bool {
+	var value vapierrors.NotFound
+	var pointer *vapierrors.NotFound
+	return errors.As(err, &value) || errors.As(err, &pointer)
 }

@@ -154,6 +154,12 @@ func (e *Engine) Reconcile(ctx context.Context, req Request) (Result, error) {
 		Block(req.Status, req.Generation, "InvalidAction", "Requested action is not supported by this transition kind")
 		return Result{}, nil
 	}
+	if req.Status.IrreversibleAction != "" && (req.Status.LastAction != req.Action || req.Status.ActionGeneration != req.Generation) {
+		message := "The requested action or generation differs from the persisted irreversible checkpoint"
+		Block(req.Status, req.Generation, "IrreversibleCheckpointMismatch", message)
+		commitCondition(req, metav1.ConditionFalse, "IrreversibleCheckpointMismatch", message)
+		return Result{}, nil
+	}
 	if req.Status.ActionState == api.ActionStateSucceeded && req.Status.ActionGeneration == req.Generation && req.Status.LastAction == req.Action {
 		req.Status.Phase = completedPhase(req.Stage, req.Action)
 		commitCondition(req, metav1.ConditionTrue, "CommitCompleted", "Namespace migration commit completed")
@@ -299,7 +305,9 @@ func failureMessage(action api.Action, err error) string {
 // Block records a current prerequisite failure while preserving the last action and its execution state.
 func Block(status *api.TransitionStatus, generation int64, reason, message string) {
 	observeGeneration(status, generation)
-	status.Phase = "Blocked"
+	if status.IrreversibleAction == "" {
+		status.Phase = "Blocked"
+	}
 	condition(status, generation, metav1.ConditionFalse, reason, message)
 }
 

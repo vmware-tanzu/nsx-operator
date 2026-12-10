@@ -50,6 +50,19 @@ func (v NamespaceLifecycleValidator) Handle(ctx context.Context, req admission.R
 	if v.Reader == nil {
 		return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("namespace lifecycle reader is not configured"))
 	}
+	// Delete admission requests identify the object in metadata.name and may
+	// omit OldObject in direct callers. Check the migration guard before decoding
+	// the optional old object.
+	if req.Operation == admissionv1.Delete && req.Name != "" {
+		protection, err := findNamespaceProtectionFor(ctx, v.Reader, req.Name, namespaceLifecycleProtection)
+		if err != nil {
+			return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("checking namespace lifecycle protection: %w", err))
+		}
+		if protection != nil {
+			return admission.Denied(fmt.Sprintf("namespace %q is referenced by migration transition %s", req.Name, protection.name))
+		}
+		return admission.Allowed("namespace is outside uncommitted migration scope")
+	}
 	var object, oldObject *unstructured.Unstructured
 	if req.Operation == admissionv1.Create || req.Operation == admissionv1.Update {
 		object = &unstructured.Unstructured{}
@@ -79,12 +92,12 @@ func (v NamespaceLifecycleValidator) Handle(ctx context.Context, req admission.R
 	}
 	if req.Operation == admissionv1.Create || req.Operation == admissionv1.Delete {
 		if name != "" {
-			protection, err := findNamespaceProtectionFor(ctx, v.Reader, name, namespaceTransitionPinsNamespace)
+			protection, err := findNamespaceProtectionFor(ctx, v.Reader, name, namespaceLifecycleProtection)
 			if err != nil {
 				return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("checking namespace lifecycle protection: %w", err))
 			}
 			if protection != nil {
-				return admission.Denied(fmt.Sprintf("namespace %q cannot be created or deleted while transition %s remains uncommitted", name, protection.name))
+				return admission.Denied(fmt.Sprintf("namespace %q is referenced by migration transition %s", name, protection.name))
 			}
 		}
 		if isNamespace || req.Operation == admissionv1.Delete {
@@ -230,6 +243,26 @@ func namespaceTransitionPinsNamespace(batch *api.NamespaceNetworkTransition) boo
 		!currentSuccessfulCheckpoint(&batch.Status.TransitionStatus, batch.Generation, api.ActionCommit) ||
 		batch.Status.ObservedGeneration != batch.Generation || batch.Status.Phase != api.PhaseCommitted ||
 		batch.Status.IrreversibleAction != string(api.ActionCommit))
+}
+
+func namespaceLifecycleProtection(batch *api.NamespaceNetworkTransition) bool {
+	return namespaceTransitionPinsNamespace(batch) && !namespaceLifecycleReleased(batch)
+}
+
+func namespaceLifecycleReleased(transition *api.NamespaceNetworkTransition) bool {
+	status := transition.Status
+	if status == nil || !currentSuccessfulCheckpoint(&status.TransitionStatus, transition.Generation, transition.Spec.Action) ||
+		status.ObservedGeneration != transition.Generation {
+		return false
+	}
+	switch transition.Spec.Action {
+	case api.ActionCommit:
+		return status.Phase == api.PhaseCommitted && status.IrreversibleAction == string(api.ActionCommit)
+	case api.ActionRollback:
+		return status.Phase == api.PhaseRolledBack && status.RollbackComplete && status.IrreversibleAction == ""
+	default:
+		return false
+	}
 }
 
 func namespaceControllerMayChange(transition *api.NamespaceNetworkTransition) bool {

@@ -46,11 +46,11 @@ func setupWithEvaluateHandler(mgr ctrl.Manager, evaluate transition.Handler, reg
 	return registerControllers(mgr.GetClient(), reader, engine, register)
 }
 
-func newEngine(reader client.Reader, workflows transition.WorkflowDeleter) *transition.Engine {
+func newEngine(reader client.Reader, workflows transition.WorkflowCleanup) *transition.Engine {
 	return newEngineWithEvaluate(reader, workflows, nil)
 }
 
-func newEngineWithEvaluate(reader client.Reader, workflows transition.WorkflowDeleter, evaluate transition.Handler) *transition.Engine {
+func newEngineWithEvaluate(reader client.Reader, workflows transition.WorkflowCleanup, evaluate transition.Handler) *transition.Engine {
 	handlers := map[transition.Key]transition.Handler{
 		{Stage: transition.Infrastructure, Action: api.ActionEvaluate}: transition.EvaluateInputs{},
 		{Stage: transition.Namespaces, Action: api.ActionEvaluate}:     transition.EvaluateInputs{},
