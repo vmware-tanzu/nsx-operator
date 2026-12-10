@@ -163,6 +163,7 @@ func TestPodReconciler_Reconcile(t *testing.T) {
 			prepareFunc: func(t *testing.T, r *PodReconciler) *gomonkey.Patches {
 				k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Do(func(_ context.Context, _ client.ObjectKey, obj client.Object, option ...client.GetOption) error {
 					podCR := obj.(*v1.Pod)
+					podCR.Annotations = map[string]string{servicecommon.AnnotationPodNodeType: servicecommon.PodNodeTypeVirtualNode}
 					podCR.Spec.NodeName = "node-1"
 					return nil
 				})
@@ -244,6 +245,7 @@ func TestPodReconciler_Reconcile(t *testing.T) {
 			name: "CreateSubnetPortSuccess",
 			prepareFunc: func(t *testing.T, r *PodReconciler) *gomonkey.Patches {
 				k8sClient.EXPECT().Status().Return(fakewriter).AnyTimes()
+				r.SubnetPortService.NSXConfig.K8sConfig.PodV2 = servicecommon.Bool(true)
 				k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Do(func(_ context.Context, _ client.ObjectKey, obj client.Object, option ...client.GetOption) error {
 					podCR := obj.(*v1.Pod)
 					podCR.Spec.NodeName = "node-1"
@@ -255,7 +257,8 @@ func TestPodReconciler_Reconcile(t *testing.T) {
 					})
 				patches.ApplyFunc(common.GetNodeByName,
 					func(_ servicecommon.NodeServiceReader, nodeName string) (*model.HostTransportNode, error) {
-						return &model.HostTransportNode{UniqueId: servicecommon.String("node-1")}, nil
+						assert.Equal(t, "node-1", nodeName)
+						return &model.HostTransportNode{UniqueId: servicecommon.String("physical-id")}, nil
 					})
 				patches.ApplyFunc(common.IsSharedSubnetPath, func(ctx context.Context, client client.Client, path string, ns string) (bool, error) {
 					return false, nil
@@ -266,6 +269,8 @@ func TestPodReconciler_Reconcile(t *testing.T) {
 					})
 				patches.ApplyFunc((*subnetport.SubnetPortService).CreateOrUpdateSubnetPort,
 					func(s *subnetport.SubnetPortService, obj interface{}, nsxSubnet *model.VpcSubnet, contextID string, tags *map[string]string, isVmSubnetPort bool, restoreMode bool, interfaceIPType v1alpha1.IPAddressType, _ string) (*model.SegmentPortState, error) {
+						assert.IsType(t, &v1.Pod{}, obj)
+						assert.Equal(t, "physical-id", contextID)
 						return &model.SegmentPortState{
 							RealizedBindings: []model.AddressBindingEntry{
 								{
@@ -366,6 +371,7 @@ func TestPodReconciler_Reconcile(t *testing.T) {
 			prepareFunc: func(t *testing.T, r *PodReconciler) *gomonkey.Patches {
 				k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Do(func(_ context.Context, _ client.ObjectKey, obj client.Object, option ...client.GetOption) error {
 					podCR := obj.(*v1.Pod)
+					podCR.Annotations = map[string]string{servicecommon.AnnotationPodNodeType: servicecommon.PodNodeTypeVirtualNode}
 					podCR.Spec.NodeName = "node-1"
 					podCR.ObjectMeta.Name = "pod-1"
 					podCR.ObjectMeta.Namespace = "ns-1"
@@ -397,6 +403,7 @@ func TestPodReconciler_Reconcile(t *testing.T) {
 			prepareFunc: func(t *testing.T, r *PodReconciler) *gomonkey.Patches {
 				k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Do(func(_ context.Context, _ client.ObjectKey, obj client.Object, option ...client.GetOption) error {
 					podCR := obj.(*v1.Pod)
+					podCR.Annotations = map[string]string{servicecommon.AnnotationPodNodeType: servicecommon.PodNodeTypeVirtualNode}
 					podCR.Spec.NodeName = "node-1"
 					podCR.ObjectMeta.Name = "pod-1"
 					podCR.ObjectMeta.Namespace = "ns-1"
@@ -422,6 +429,7 @@ func TestPodReconciler_Reconcile(t *testing.T) {
 			prepareFunc: func(t *testing.T, r *PodReconciler) *gomonkey.Patches {
 				k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Do(func(_ context.Context, _ client.ObjectKey, obj client.Object, option ...client.GetOption) error {
 					podCR := obj.(*v1.Pod)
+					podCR.Annotations = map[string]string{servicecommon.AnnotationPodNodeType: servicecommon.PodNodeTypeVirtualNode}
 					podCR.Spec.NodeName = "node-1"
 					podCR.ObjectMeta.Name = "pod-1"
 					podCR.ObjectMeta.Namespace = "ns-1"
@@ -448,6 +456,7 @@ func TestPodReconciler_Reconcile(t *testing.T) {
 			prepareFunc: func(t *testing.T, r *PodReconciler) *gomonkey.Patches {
 				k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Do(func(_ context.Context, _ client.ObjectKey, obj client.Object, option ...client.GetOption) error {
 					podCR := obj.(*v1.Pod)
+					podCR.Annotations = map[string]string{servicecommon.AnnotationPodNodeType: servicecommon.PodNodeTypeVirtualNode}
 					podCR.Spec.NodeName = "node-1"
 					podCR.ObjectMeta.Name = "pod-1"
 					podCR.ObjectMeta.Namespace = "ns-1"
@@ -469,6 +478,7 @@ func TestPodReconciler_Reconcile(t *testing.T) {
 			prepareFunc: func(t *testing.T, r *PodReconciler) *gomonkey.Patches {
 				k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Do(func(_ context.Context, _ client.ObjectKey, obj client.Object, option ...client.GetOption) error {
 					podCR := obj.(*v1.Pod)
+					podCR.Annotations = map[string]string{servicecommon.AnnotationPodNodeType: servicecommon.PodNodeTypeVirtualNode}
 					podCR.Spec.NodeName = "node-1"
 					podCR.ObjectMeta.Name = "pod-1"
 					podCR.ObjectMeta.Namespace = "ns-1"
@@ -1388,7 +1398,7 @@ func TestPodReconciler_Reconcile_TerminatingPod(t *testing.T) {
 	assert.False(t, getSubnetPathCalled, "GetSubnetPathForPod should not be called for terminating pod")
 }
 
-func TestPodReconciler_shouldSkipStatefulSetSubnetPortDeletion(t *testing.T) {
+func TestPodReconciler_shouldSkipPodPortDeletion(t *testing.T) {
 	now := metav1.Now()
 	stsName := "web"
 	stsUID := "sts-uid-123"
@@ -1530,7 +1540,7 @@ func TestPodReconciler_shouldSkipStatefulSetSubnetPortDeletion(t *testing.T) {
 				})
 			defer patches.Reset()
 
-			got, err := r.shouldSkipStatefulSetSubnetPortDeletion(context.TODO(), ns, tt.subnetPort)
+			got, err := r.shouldSkipPodPortDeletion(context.TODO(), ns, tt.subnetPort)
 			if tt.expectErr {
 				assert.NotNil(t, err)
 			} else {

@@ -723,7 +723,7 @@ func (r *SubnetPortReconciler) handleVMAnnotationsIfInRestoreMode(
 
 func (r *SubnetPortReconciler) resolvePodTransportNode(subnetPort *v1alpha1.SubnetPort, pod *v1.Pod, spKey types.NamespacedName) (string, error) {
 	nodeName := pod.Spec.NodeName
-	if pod.Annotations[servicecommon.AnnotationPodNodeType] == servicecommon.PodNodeTypeVirtualNode {
+	if common.IsVirtualNodePod(pod) {
 		// Virtual Node names do not identify ESX hosts. The host annotation can
 		// supply context_id after the port and its network status are ready.
 		nodeName = subnetPort.Annotations[servicecommon.AnnotationESXHostName]
@@ -1631,7 +1631,7 @@ func (r *SubnetPortReconciler) getRestoreList() ([]types.NamespacedName, error) 
 				}
 				return restoreList, err
 			}
-			if common.PodIsDeleted(pod) || !pod.DeletionTimestamp.IsZero() {
+			if !common.IsVirtualNodePod(pod) || common.PodIsDeleted(pod) || !pod.DeletionTimestamp.IsZero() {
 				continue
 			}
 

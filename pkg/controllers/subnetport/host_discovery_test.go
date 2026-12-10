@@ -110,7 +110,7 @@ func newHostDiscoveryFixture(t *testing.T) *hostDiscoveryFixture {
 	// cache, controllers, port construction/Patch and restore remain real.
 	patches := gomonkey.ApplyFunc((*nsx.Client).NSXCheckVersion, func(*nsx.Client, int) bool { return true })
 	patches.ApplyFunc((*serviceport.SubnetPortService).CheckSubnetPortState, func(s *serviceport.SubnetPortService, obj interface{}, _ string) (*model.SegmentPortState, error) {
-		port, err := s.SubnetPortStore.GetVpcSubnetPortByUID(obj.(*v1alpha1.SubnetPort).UID)
+		port, err := s.SubnetPortStore.GetVpcSubnetPortByUID(obj.(client.Object).GetUID())
 		require.NoError(t, err)
 		require.NotNil(t, port)
 		return &model.SegmentPortState{Attachment: &model.SegmentPortAttachmentState{Id: port.Attachment.Id}, RealizedBindings: []model.AddressBindingEntry{{Binding: &model.PacketAddressClassifier{IpAddress: servicecommon.String("10.0.0.10"), MacAddress: servicecommon.String("02:50:56:00:00:01")}}}}, nil
@@ -257,6 +257,41 @@ func TestHostDiscoveryProcessRestorePreservesTimestampOnFailure(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestRestoreMixedPodPortOwners(t *testing.T) {
+	f := newHostDiscoveryFixture(t)
+	ctx := context.Background()
+	physical := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "physical", Namespace: f.pod.Namespace, UID: "12345678-1234-1234-1234-123456789abc",
+			Annotations: map[string]string{servicecommon.AnnotationPodMAC: "02:50:56:00:00:02", servicecommon.AnnotationAttachment: "physical-vif"}},
+		Spec:   v1.PodSpec{NodeName: "physical-host"},
+		Status: v1.PodStatus{Phase: v1.PodRunning, PodIP: "10.0.0.11", PodIPs: []v1.PodIP{{IP: "10.0.0.11"}}},
+	}
+	require.NoError(t, f.api.Create(ctx, physical))
+	f.inventory.hosts = append(f.inventory.hosts, discoveredHost(physical.Spec.NodeName, "physical-id"))
+	p := &podcontroller.PodReconciler{Client: f.api, Scheme: f.r.Scheme, SubnetPortService: f.r.SubnetPortService,
+		SubnetService: f.r.SubnetService, NodeServiceReader: f.nodes, Recorder: fakeRecorder{}}
+	p.StatusUpdater = common.NewStatusUpdater(f.api, p.SubnetPortService.NSXConfig, p.Recorder, "Pod", "SubnetPort", "Pod")
+
+	require.NoError(t, p.RestoreReconcile())
+	direct := f.port(t)
+	require.Equal(t, "physical-id", *direct.Attachment.ContextId)
+	require.Equal(t, "physical-vif", *direct.Attachment.Id)
+	require.Equal(t, "10.0.0.11", *direct.AddressBindings[0].IpAddress)
+	require.Equal(t, "02:50:56:00:00:02", *direct.AddressBindings[0].MacAddress)
+	require.NoError(t, f.r.RestoreReconcile())
+	require.Len(t, f.ports.ports, 2)
+	crs := &v1alpha1.SubnetPortList{}
+	require.NoError(t, f.api.List(ctx, crs))
+	require.Len(t, crs.Items, 1)
+	require.Equal(t, f.pod.UID, crs.Items[0].OwnerReferences[0].UID)
+	virtual, err := p.SubnetPortService.SubnetPortStore.GetVpcSubnetPortByUID(crs.Items[0].UID)
+	require.NoError(t, err)
+	require.NotNil(t, virtual)
+	require.Equal(t, "first-id", *virtual.Attachment.ContextId)
+	require.Equal(t, "saved-attachment", *virtual.Attachment.Id)
+	require.Equal(t, "10.0.0.10", *virtual.AddressBindings[0].IpAddress)
 }
 
 func TestRestoreWithoutHostHintThenBind(t *testing.T) {

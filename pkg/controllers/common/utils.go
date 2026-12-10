@@ -828,6 +828,11 @@ func IsTepLessMode(k8sClient k8sclient.Client, ctx context.Context, ns string) (
 	return false, nil
 }
 
+// IsVirtualNodePod checks the node type published on the Pod before its first reconcile.
+func IsVirtualNodePod(pod *v1.Pod) bool {
+	return pod.Annotations[servicecommon.AnnotationPodNodeType] == servicecommon.PodNodeTypeVirtualNode
+}
+
 // PodIsDeleted reports whether the Pod has reached a terminal phase (Succeeded / Failed).
 func PodIsDeleted(pod *v1.Pod) bool {
 	if pod == nil {
