@@ -269,6 +269,10 @@ func startServiceController(mgr manager.Manager, nsxClient *nsx.Client) {
 
 		// Create controllers which only supports VPC
 		subnetSetReconcile = subnetset.NewSubnetSetReconciler(reconcilerMgr, subnetService, subnetPortService, vpcService, subnetBindingService)
+		subnetPortReconcile := subnetport.NewSubnetPortReconciler(reconcilerMgr, subnetPortService, subnetService, vpcService, ipAddressAllocationService, nodeService)
+		if restoreMode {
+			subnetPortReconcile.EnableRestoreMode()
+		}
 		reconcilerList = append(
 			reconcilerList,
 			networkinfocontroller.NewNetworkInfoReconciler(reconcilerMgr, vpcService, ipblocksInfoService, dnsRecordService),
@@ -281,7 +285,7 @@ func startServiceController(mgr manager.Manager, nsxClient *nsx.Client) {
 			ipaddressallocation.NewIPAddressAllocationReconciler(reconcilerMgr, ipAddressAllocationService, vpcService),
 			// Pod V2 restore creates missing SubnetPort CRs before their NSX ports are restored.
 			pod.NewPodReconciler(reconcilerMgr, subnetPortService, subnetService, vpcService, nodeService),
-			subnetport.NewSubnetPortReconciler(reconcilerMgr, subnetPortService, subnetService, vpcService, ipAddressAllocationService, nodeService),
+			subnetPortReconcile,
 			// Reconcile ServiceEndpoint before VPCEndpoint, which depends on it.
 			serviceendpoint.NewServiceEndpointReconciler(reconcilerMgr, serviceEndpointService, vpcEndpointService),
 			vpcendpoint.NewVPCEndpointReconciler(reconcilerMgr, vpcEndpointService),

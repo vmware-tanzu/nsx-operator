@@ -30,6 +30,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1563,6 +1564,11 @@ func (r *SubnetPortReconciler) podMapFunc(ctx context.Context, pod client.Object
 	return requests
 }
 
+// EnableRestoreMode enables restore-specific cleanup before RestoreReconcile runs.
+func (r *SubnetPortReconciler) EnableRestoreMode() {
+	r.restoreMode = true
+}
+
 func (r *SubnetPortReconciler) RestoreReconcile() error {
 	restoreList, err := r.getRestoreList()
 	if err != nil {
@@ -1854,9 +1860,18 @@ func (r *SubnetPortReconciler) CollectGarbage(ctx context.Context) error {
 			r.StatusUpdater.IncreaseDeleteSuccessTotal()
 		}
 	}
-	addressBindingUIDSet, err := r.getAddressBindingCRUIDSet(ctx)
+	addressBindings, err := r.getAddressBindingList(ctx, nil)
 	if err != nil {
 		return err
+	}
+	// NSX rejects deletion of allocations still referenced by a port. Clear
+	// stale bindings on surviving ports before deleting their allocations.
+	if err := r.reconcileStaleExternalAddressBindings(ctx, subnetPortList.Items, addressBindings.Items); err != nil {
+		return errors.Join(append(errList, err)...)
+	}
+	addressBindingUIDSet := sets.New[string]()
+	for _, ab := range addressBindings.Items {
+		addressBindingUIDSet.Insert(string(ab.UID))
 	}
 
 	nsxIPAddressAllocationList := r.IpAddressAllocationService.ListIPAddressAllocationWithAddressBinding()
@@ -1874,7 +1889,7 @@ func (r *SubnetPortReconciler) CollectGarbage(ctx context.Context) error {
 		}
 	}
 
-	r.collectAddressBindingGarbage(ctx, nil, nil)
+	r.updateAddressBindingStatuses(ctx, addressBindings.Items, nil)
 	if len(errList) > 0 {
 		return fmt.Errorf("errors found in SubnetPort garbage collection: %s", errList)
 	}
@@ -1891,6 +1906,104 @@ func (c restoreStatusClient) Get(ctx context.Context, key client.ObjectKey, obj 
 		return c.reader.Get(ctx, key, obj, opts...)
 	}
 	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// reconcileStaleExternalAddressBindings removes obsolete allocation references
+// on surviving NSX ports before GC deletes the old allocations.
+func (r *SubnetPortReconciler) reconcileStaleExternalAddressBindings(ctx context.Context, subnetPorts []v1alpha1.SubnetPort, addressBindings []v1alpha1.AddressBinding) error {
+	bindingsByVM := make(map[types.NamespacedName][]v1alpha1.AddressBinding)
+	for _, ab := range addressBindings {
+		vm := types.NamespacedName{Namespace: ab.Namespace, Name: ab.Spec.VMName}
+		bindingsByVM[vm] = append(bindingsByVM[vm], ab)
+	}
+
+	type vmPort struct {
+		uid   types.UID
+		name  string
+		iface string
+	}
+	portsByVM := make(map[types.NamespacedName][]vmPort)
+	for i := range subnetPorts {
+		sp := &subnetPorts[i]
+		vmName, iface, err := common.GetVirtualMachineNameForSubnetPort(sp)
+		if err == nil && vmName != "" {
+			vm := types.NamespacedName{Namespace: sp.Namespace, Name: vmName}
+			portsByVM[vm] = append(portsByVM[vm], vmPort{uid: sp.UID, name: sp.Name, iface: iface})
+		}
+	}
+
+	var errs []error
+	for vm, ports := range portsByVM {
+		for _, port := range ports {
+			if port.iface == "" {
+				continue
+			}
+			ab, err := subnetport.MatchAddressBinding(bindingsByVM[vm], port.iface, func() (int, error) { return len(ports), nil })
+			if errors.Is(err, subnetport.ErrAmbiguousAddressBinding) {
+				continue
+			}
+			if err == nil {
+				err = r.clearStaleExternalAddressBinding(ctx, port.uid, ab)
+			}
+			if err != nil {
+				errs = append(errs, fmt.Errorf("clear external address binding for SubnetPort %s/%s: %w", vm.Namespace, port.name, err))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (r *SubnetPortReconciler) clearStaleExternalAddressBinding(ctx context.Context, portUID types.UID, ab *v1alpha1.AddressBinding) error {
+	// In normal mode, let reconcile switch live bindings once the target allocation is available.
+	if ab != nil && (!r.restoreMode || ab.Spec.IPAddressAllocationName == "") {
+		return nil
+	}
+	ports := r.SubnetPortService.SubnetPortStore.GetByIndex(servicecommon.TagScopeSubnetPortCRUID, string(portUID))
+	ports = slices.DeleteFunc(ports, func(port *model.VpcSubnetPort) bool {
+		return port.ExternalAddressBinding == nil || ptr.Deref(port.ExternalAddressBinding.AllocatedExternalIpPath, "") == ""
+	})
+	if len(ports) == 0 {
+		return nil
+	}
+
+	// A replacement allocation without an NSX object has no path yet.
+	// SubnetPort reconciliation attaches it once the allocation is available.
+	var desiredPath *string
+	if ab != nil {
+		key := types.NamespacedName{Namespace: ab.Namespace, Name: ab.Spec.IPAddressAllocationName}
+		cr := &v1alpha1.IPAddressAllocation{}
+		err := r.Client.Get(ctx, key, cr)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !cr.DeletionTimestamp.IsZero() {
+			return nil
+		}
+		allocation, err := r.IpAddressAllocationService.GetIPAddressAllocationByOwner(cr)
+		if err != nil {
+			return fmt.Errorf("look up NSX IPAddressAllocation for %s: %w", key, err)
+		}
+		if allocation != nil {
+			desiredPath = allocation.Path
+		}
+	}
+
+	var errs []error
+	for _, port := range ports {
+		if ptr.Equal(port.ExternalAddressBinding.AllocatedExternalIpPath, desiredPath) {
+			continue
+		}
+		// Normal reconciliation can reattach the external address referenced by
+		// IPAddressAllocationName. Once allocated, that IP remains reserved by its
+		// IPAddressAllocation while detached and cannot be claimed by another port.
+		if err := r.SubnetPortService.ClearExternalAddressBinding(port); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func setReadyStatusTrue(client client.Client, ctx context.Context, obj client.Object, transitionTime metav1.Time, args ...interface{}) {
@@ -2647,25 +2760,17 @@ func (r *SubnetPortReconciler) getAddressBindingList(ctx context.Context, namesp
 	return abList, nil
 }
 
-func (r *SubnetPortReconciler) getAddressBindingCRUIDSet(ctx context.Context) (sets.Set[string], error) {
-	addressBindingCRUIDSet := sets.New[string]()
-	abList, err := r.getAddressBindingList(ctx, nil)
-	if err != nil {
-		return addressBindingCRUIDSet, err
-	}
-	for _, ab := range abList.Items {
-		addressBindingCRUIDSet.Insert(string(ab.UID))
-	}
-	return addressBindingCRUIDSet, nil
-}
-
 func (r *SubnetPortReconciler) collectAddressBindingGarbage(ctx context.Context, namespace, ipAddress *string) {
 	abList, err := r.getAddressBindingList(ctx, namespace)
 	if err != nil {
 		log.Error(err, "Failed to list AddressBindings from cache")
 		return
 	}
-	for i, ab := range abList.Items {
+	r.updateAddressBindingStatuses(ctx, abList.Items, ipAddress)
+}
+
+func (r *SubnetPortReconciler) updateAddressBindingStatuses(ctx context.Context, addressBindings []v1alpha1.AddressBinding, ipAddress *string) {
+	for i, ab := range addressBindings {
 		if ipAddress != nil && ab.Status.IPAddress != *ipAddress {
 			continue
 		}
@@ -2677,7 +2782,7 @@ func (r *SubnetPortReconciler) collectAddressBindingGarbage(ctx context.Context,
 			continue
 		}
 		if ab.Spec.InterfaceName == "" && len(spList.Items) > 1 {
-			setAddressBindingStatus(r.Client, ctx, &abList.Items[i], metav1.Now(), multipleInterfaceFoundError, "")
+			setAddressBindingStatus(r.Client, ctx, &addressBindings[i], metav1.Now(), multipleInterfaceFoundError, "")
 			continue
 		}
 		found := false
@@ -2693,7 +2798,7 @@ func (r *SubnetPortReconciler) collectAddressBindingGarbage(ctx context.Context,
 			}
 		}
 		if !found {
-			setAddressBindingStatus(r.Client, ctx, &abList.Items[i], metav1.Now(), vmOrInterfaceNotFoundError, "")
+			setAddressBindingStatus(r.Client, ctx, &addressBindings[i], metav1.Now(), vmOrInterfaceNotFoundError, "")
 		}
 	}
 }
