@@ -175,7 +175,9 @@ func requireMigrationProvider(ctx context.Context, reader client.Reader, namespa
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "default"}, &settings); err != nil {
 		return fmt.Errorf("reading NetworkSettings/default: %w", err)
 	}
-	if !settings.DeletionTimestamp.IsZero() || !((settings.Provider == netop.NetworkProviderVSphereDistributed && settings.LegacyProvider == "") || (settings.Provider == netop.NetworkProviderVPC && settings.LegacyProvider == netop.NetworkProviderVSphereDistributed)) {
+	vdsProvider := settings.Provider == netop.NetworkProviderVSphereDistributed && settings.LegacyProvider == ""
+	migratedProvider := settings.Provider == netop.NetworkProviderVPC && settings.LegacyProvider == netop.NetworkProviderVSphereDistributed
+	if !settings.DeletionTimestamp.IsZero() || (!vdsProvider && !migratedProvider) {
 		return fmt.Errorf("namespace %q has unexpected provider pair %q and %q", namespace, settings.Provider, settings.LegacyProvider)
 	}
 	return nil
