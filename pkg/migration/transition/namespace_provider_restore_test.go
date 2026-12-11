@@ -39,7 +39,8 @@ func TestNamespaceProviderRestoreWaitsForEffectiveVDS(t *testing.T) {
 	batch.Spec.Action = api.ActionRollback
 	batch.Spec.Namespaces = []string{fixture.ns.Name}
 	batch.Status = &api.NamespaceNetworkTransitionStatus{
-		TransitionStatus: api.TransitionStatus{LastAction: api.ActionRollback, ActionGeneration: 3, ObservedGeneration: 3, ActionState: api.ActionStateRunning},
+		TransitionStatus: api.TransitionStatus{LastAction: api.ActionRollback, ActionGeneration: 3, ObservedGeneration: 3, ActionState: api.ActionStateRunning,
+			Conditions: []metav1.Condition{{Type: namespaceSourceValidatedCondition, Status: metav1.ConditionTrue, ObservedGeneration: 2, Reason: "SourceVerified"}}},
 	}
 	patches := 0
 	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch).WithObjects(fixture.objects()...).
@@ -49,6 +50,13 @@ func TestNamespaceProviderRestoreWaitsForEffectiveVDS(t *testing.T) {
 		}}).Build()
 	handler := NamespaceProviderRestore{Reader: kube, Writer: kube}
 	req := Request{Stage: Namespaces, Object: batch, Action: api.ActionRollback, Generation: batch.Generation, Status: &batch.Status.TransitionStatus}
+	batch.Status.Conditions = nil
+	require.NoError(t, kube.Update(ctx, batch))
+	_, err := handler.Reconcile(ctx, req)
+	require.ErrorContains(t, err, "without a verified source checkpoint")
+	require.Zero(t, patches)
+	batch.Status.Conditions = []metav1.Condition{{Type: namespaceSourceValidatedCondition, Status: metav1.ConditionTrue, ObservedGeneration: 2, Reason: "SourceVerified"}}
+	require.NoError(t, kube.Update(ctx, batch))
 	result, err := handler.Reconcile(ctx, req)
 	require.NoError(t, err)
 	require.Equal(t, OutcomeInProgress, result.Outcome)
@@ -92,4 +100,25 @@ func TestNamespaceProviderRestoreWaitsForEffectiveVDS(t *testing.T) {
 	_, err = handler.Reconcile(ctx, req)
 	require.ErrorContains(t, err, "differs from retained Networks")
 	require.Equal(t, 1, patches)
+}
+
+func TestNamespaceProviderRestoreSkipsUntouchedVDSBeforeSourceCheckpoint(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{api.AddToScheme, corev1.AddToScheme, netop.AddToScheme, vpc.AddToScheme} {
+		require.NoError(t, add(scheme))
+	}
+	registerProviderSupervisorNamespaces(scheme)
+	fixture := newProviderFixture("tenant")
+	fixture.useVDS()
+	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", UID: "batch-uid", Generation: 3},
+		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionRollback}, Namespaces: []string{"tenant"}},
+		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+			LastAction: api.ActionRollback, ActionGeneration: 3, ObservedGeneration: 3, ActionState: api.ActionStateRunning,
+		}}}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch, fixture.supervisor, fixture.settings).Build()
+	handler := NamespaceProviderRestore{Reader: kube, Writer: kube}
+	req := Request{Stage: Namespaces, Object: batch, Action: api.ActionRollback, Generation: 3, Status: &batch.Status.TransitionStatus}
+	result, err := handler.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, OutcomeSucceeded, result.Outcome)
 }

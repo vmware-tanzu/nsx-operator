@@ -711,9 +711,12 @@ addresses during coexistence. Production registration of the reservation gate
 depends on the WBS 1.4.9 live preparation reader and workload cutover handler.
 
 For WBS 1.4.11, the preparation reader supplies each namespace's verified
-existing VPC and shared Subnets. After staging checks pass, Execute verifies the retained VDS Networks against
-the SupervisorNamespace source configuration, then switches the
-`SupervisorNamespace` with a resource-version-checked patch. Namespace Operator and Net Operator publish
+existing VPC and shared Subnets. After staging checks pass, Execute verifies the
+retained VDS Networks against the SupervisorNamespace source configuration and
+persists the `NamespaceSourceValidated` condition for the Execute generation. A
+later reconciliation switches the `SupervisorNamespace` with a
+resource-version-checked patch. Retry and Rollback require that checkpoint before
+accepting VPC intent as part of the batch. Namespace Operator and Net Operator publish
 the downstream configuration. The migration handler verifies the shared LB VPC
 and both `NetworkSettings` provider fields before handing off to workload cutover.
 The configuration step of Rollback reconstructs VDS intent from the retained

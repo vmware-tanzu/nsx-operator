@@ -31,6 +31,8 @@ type NamespaceCutoverState struct {
 	Frontend reservation.VIPFrontend
 }
 
+const namespaceSourceValidatedCondition = "NamespaceSourceValidated"
+
 // NamespaceExecuteHandler gates the provider intent on staged reservations and
 // gates workload cutover on the effective configuration published by Net Operator.
 type NamespaceExecuteHandler struct {
@@ -65,7 +67,12 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 	if !state.Prepared && len(state.Targets) == 0 {
 		return reservationWait(req, "PreparationPending", "Waiting for target fabric and VDN mappings"), nil
 	}
-	changes, err := h.providerChanges(ctx, batch, state.Targets)
+	var live api.NamespaceNetworkTransition
+	if err := h.Staging.Reader.Get(ctx, client.ObjectKeyFromObject(batch), &live); err != nil {
+		return reservationReadError(req, "ExecuteCheckpointCheckFailed", "Could not read the source checkpoint", err)
+	}
+	validated := live.Status != nil && namespaceSourceValidated(live.Status.Conditions, req.Generation)
+	changes, err := h.providerChanges(ctx, batch, state.Targets, validated)
 	if err != nil {
 		return namespaceProviderError(req, "ProviderIntentCheckFailed", err)
 	}
@@ -104,6 +111,14 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 	}
 	if state.Frontend.VPCPath == "" {
 		return namespaceProviderWait(req, "Waiting for the shared load balancer VPC path"), nil
+	}
+	if !validated {
+		if err := h.checkExecuteCheckpoint(ctx, batch, req.Generation); err != nil {
+			return reservationReadError(req, "ExecuteCheckpointCheckFailed", "Could not read or verify the Execute checkpoint", err)
+		}
+		meta.SetStatusCondition(&req.Status.Conditions, metav1.Condition{Type: namespaceSourceValidatedCondition, Status: metav1.ConditionTrue,
+			Reason: "SourceVerified", Message: "Every namespace has verified VDS intent and retained Networks", ObservedGeneration: req.Generation})
+		return namespaceProviderWait(req, "Saving the verified namespace source state before provider changes"), nil
 	}
 	if len(changes) != 0 {
 		if err := h.checkExecuteCheckpoint(ctx, batch, req.Generation); err != nil {
@@ -144,7 +159,7 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 	return h.Cutover.Reconcile(ctx, req)
 }
 
-func (h NamespaceExecuteHandler) providerChanges(ctx context.Context, batch *api.NamespaceNetworkTransition, targets map[string]NamespaceVPCTarget) ([]namespaceProviderIntent, error) {
+func (h NamespaceExecuteHandler) providerChanges(ctx context.Context, batch *api.NamespaceNetworkTransition, targets map[string]NamespaceVPCTarget, validated bool) ([]namespaceProviderIntent, error) {
 	var changes []namespaceProviderIntent
 	for _, name := range batch.Spec.Namespaces {
 		target, err := normalizeNamespaceTarget(targets[name])
@@ -160,6 +175,9 @@ func (h NamespaceExecuteHandler) providerChanges(ctx context.Context, batch *api
 			return nil, err
 		}
 		if intent.vpc != nil {
+			if !validated {
+				return nil, fmt.Errorf("SupervisorNamespace %q already has VPC intent without a verified source checkpoint for this Execute", name)
+			}
 			matches, err := intent.matchesVPC(target)
 			if err != nil {
 				return nil, err
@@ -181,6 +199,11 @@ func (h NamespaceExecuteHandler) providerChanges(ctx context.Context, batch *api
 		changes = append(changes, intent)
 	}
 	return changes, nil
+}
+
+func namespaceSourceValidated(conditions []metav1.Condition, generation int64) bool {
+	condition := meta.FindStatusCondition(conditions, namespaceSourceValidatedCondition)
+	return condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == generation
 }
 
 // The admission webhooks enforce protection from the existing Execute state.
