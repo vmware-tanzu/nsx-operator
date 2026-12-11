@@ -118,9 +118,19 @@ func createNetworkInfoReconciler(objs []client.Object) *NetworkInfoReconciler {
 	newScheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(newScheme))
 	utilruntime.Must(v1alpha1.AddToScheme(newScheme))
-	fakeClient := fake.NewClientBuilder().WithScheme(newScheme).WithStatusSubresource(&v1alpha1.VPCNetworkConfiguration{}).WithObjects(objs...).Build()
+	fakeClient := fake.NewClientBuilder().WithScheme(newScheme).
+		WithStatusSubresource(&v1alpha1.VPCNetworkConfiguration{}).
+		WithIndex(&v1alpha1.VPCNetworkConfiguration{}, managedVPCPathIndex, managedVPCStatusPaths).
+		WithObjects(objs...).Build()
 
 	vpcStore := &vpc.VPCStore{ResourceStore: servicecommon.ResourceStore{
+		Indexer: cache.NewIndexer(func(obj interface{}) (string, error) {
+			return *obj.(*model.Vpc).Id, nil
+		}, cache.Indexers{
+			servicecommon.TagScopeNamespace: func(obj interface{}) ([]string, error) {
+				return []string{filterTagFromNSXVPC(obj.(*model.Vpc), servicecommon.TagScopeNamespace)}, nil
+			},
+		}),
 		BindingType: model.VpcBindingType(),
 	}}
 
@@ -1886,6 +1896,15 @@ func TestNetworkInfoReconciler_Reconcile_ExternalIPBlockInSystemVPC(t *testing.T
 }
 
 func TestNetworkInfoReconciler_deleteStaleVPCs(t *testing.T) {
+	const deletedPath = "/orgs/default/projects/default/vpcs/vpc1"
+	const retainedPath = "/orgs/default/projects/other/vpcs/vpc1"
+	retained := v1alpha1.VPCInfo{Name: "same-name", VPCPath: retainedPath}
+	config := &v1alpha1.VPCNetworkConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-config"},
+		Status: v1alpha1.VPCNetworkConfigurationStatus{VPCs: []v1alpha1.VPCInfo{
+			retained, {Name: "same-name", VPCPath: deletedPath},
+		}},
+	}
 	testCases := []struct {
 		name                            string
 		prepareFuncs                    func(r *NetworkInfoReconciler) *gomonkey.Patches
@@ -1893,7 +1912,7 @@ func TestNetworkInfoReconciler_deleteStaleVPCs(t *testing.T) {
 		expectErrStr                    string
 	}{
 		{
-			name: "no VPC exists for the Namespace,, skip deletion",
+			name: "no VPC exists for the Namespace, skip deletion",
 			prepareFuncs: func(r *NetworkInfoReconciler) *gomonkey.Patches {
 				patches := gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCsByNamespace", func(_ *vpc.VPCService, _ string) []*model.Vpc {
 					return []*model.Vpc{}
@@ -1902,7 +1921,7 @@ func TestNetworkInfoReconciler_deleteStaleVPCs(t *testing.T) {
 			},
 		},
 		{
-			name: "NSX VPC is used by a valid Namespace,, skip deletion",
+			name: "NSX VPC is used by a valid Namespace, skip deletion",
 			prepareFuncs: func(r *NetworkInfoReconciler) *gomonkey.Patches {
 				patches := gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCsByNamespace", func(_ *vpc.VPCService, _ string) []*model.Vpc {
 					return []*model.Vpc{
@@ -1918,23 +1937,17 @@ func TestNetworkInfoReconciler_deleteStaleVPCs(t *testing.T) {
 			},
 		},
 		{
-			name: "failed to delete VPC",
+			name:                            "partial deletion retains the VPC whose NSX delete failed",
+			existingVPCNetworkConfiguration: config.DeepCopy(),
 			prepareFuncs: func(r *NetworkInfoReconciler) *gomonkey.Patches {
 				patches := gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCsByNamespace", func(_ *vpc.VPCService, _ string) []*model.Vpc {
-					return []*model.Vpc{
-						{
-							Tags: []model.Tag{
-								{Scope: servicecommon.String(servicecommon.TagScopeNamespaceUID), Tag: servicecommon.String("vpc1")},
-							},
-							Path: servicecommon.String("/orgs/default/projects/default/vpcs/vpc1"),
-						},
+					return []*model.Vpc{{Path: servicecommon.String(retainedPath)}, {Path: servicecommon.String(deletedPath)}}
+				})
+				patches.ApplyMethod(reflect.TypeOf(r.Service), "DeleteVPC", func(_ *vpc.VPCService, path string) error {
+					if path == retainedPath {
+						return fmt.Errorf("delete failed")
 					}
-				})
-				patches.ApplyPrivateMethod(reflect.TypeOf(r), "listNamespaceCRsNameIDSet", func(_ *NetworkInfoReconciler, _ context.Context) (sets.Set[string], sets.Set[string], error) {
-					return sets.Set[string]{}, sets.Set[string]{}, nil
-				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "DeleteVPC", func(_ *vpc.VPCService, _ string) error {
-					return fmt.Errorf("delete failed")
+					return nil
 				})
 				return patches
 			},
@@ -1959,29 +1972,12 @@ func TestNetworkInfoReconciler_deleteStaleVPCs(t *testing.T) {
 				patches.ApplyMethod(reflect.TypeOf(r.Service), "DeleteVPC", func(_ *vpc.VPCService, _ string) error {
 					return nil
 				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCNetworkConfigByNamespace", func(_ *vpc.VPCService, _ string) (*v1alpha1.VPCNetworkConfiguration, error) {
-					return nil, nil
-				})
 				return patches
 			},
 		},
 		{
-			name: "successful deletion of VPCs And update delete stale VPCs in status",
-			existingVPCNetworkConfiguration: &v1alpha1.VPCNetworkConfiguration{
-				TypeMeta:   metav1.TypeMeta{},
-				ObjectMeta: metav1.ObjectMeta{Name: "fakeNetworkconfigName"},
-				Spec:       v1alpha1.VPCNetworkConfigurationSpec{},
-				Status: v1alpha1.VPCNetworkConfigurationStatus{
-					VPCs: []v1alpha1.VPCInfo{
-						{
-							Name: "fakeDisplayName2",
-						},
-						{
-							Name: "fakeDisplayName1",
-						},
-					},
-				},
-			},
+			name:                            "successful deletion preserves the VPC with the same name and ID in another project",
+			existingVPCNetworkConfiguration: config.DeepCopy(),
 			prepareFuncs: func(r *NetworkInfoReconciler) *gomonkey.Patches {
 				patches := gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCsByNamespace", func(_ *vpc.VPCService, _ string) []*model.Vpc {
 					return []*model.Vpc{
@@ -1990,7 +1986,7 @@ func TestNetworkInfoReconciler_deleteStaleVPCs(t *testing.T) {
 								{Scope: servicecommon.String(servicecommon.TagScopeNamespaceUID), Tag: servicecommon.String("vpc1")},
 							},
 							Path:        servicecommon.String("/orgs/default/projects/default/vpcs/vpc1"),
-							DisplayName: servicecommon.String("fakeDisplayName1"),
+							DisplayName: servicecommon.String("same-name"),
 						},
 					}
 				})
@@ -1999,24 +1995,6 @@ func TestNetworkInfoReconciler_deleteStaleVPCs(t *testing.T) {
 				})
 				patches.ApplyMethod(reflect.TypeOf(r.Service), "DeleteVPC", func(_ *vpc.VPCService, _ string) error {
 					return nil
-				})
-				patches.ApplyPrivateMethod(reflect.TypeOf(r), "listVPCsByNetworkConfigName", func(_ *NetworkInfoReconciler, _ string) ([]*model.Vpc, error) {
-					return []*model.Vpc{
-						{
-							Tags: []model.Tag{
-								{Scope: servicecommon.String(servicecommon.TagScopeNamespaceUID), Tag: servicecommon.String("vpc1")},
-							},
-							Path:        servicecommon.String("/orgs/default/projects/default/vpcs/vpc2"),
-							DisplayName: servicecommon.String("fakeDisplayName2"),
-						},
-					}, nil
-				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCNetworkConfigByNamespace", func(_ *vpc.VPCService, _ string) (*v1alpha1.VPCNetworkConfiguration, error) {
-					return &v1alpha1.VPCNetworkConfiguration{
-						ObjectMeta: metav1.ObjectMeta{
-							Name: "fakeNetworkconfigName",
-						},
-					}, nil
 				})
 				return patches
 			},
@@ -2045,6 +2023,11 @@ func TestNetworkInfoReconciler_deleteStaleVPCs(t *testing.T) {
 				assert.ErrorContains(t, err, tc.expectErrStr)
 			} else {
 				require.NoError(t, err)
+			}
+			if nc := tc.existingVPCNetworkConfiguration; nc != nil {
+				var got v1alpha1.VPCNetworkConfiguration
+				require.NoError(t, r.Client.Get(ctx, client.ObjectKeyFromObject(nc), &got))
+				require.Equal(t, []v1alpha1.VPCInfo{retained}, got.Status.VPCs)
 			}
 		})
 	}
@@ -2415,26 +2398,6 @@ func TestSyncPreCreatedVpcIPs(t *testing.T) {
 	r.queue.Add(stopSig)
 	requests := getQueuedReqs(r.queue)
 	assert.ElementsMatch(t, expRequests, requests)
-}
-
-func TestListVPCsByNetworkConfigName(t *testing.T) {
-	r := &NetworkInfoReconciler{
-		Service: &vpc.VPCService{},
-	}
-	patches := gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetNamespacesByNetworkconfigName", func(_ *vpc.VPCService, _c string) ([]string, error) {
-		return []string{"ns1", "ns2"}, nil
-	})
-	patches.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCsByNamespace", func(_ *vpc.VPCService, ns string) []*model.Vpc {
-		if ns == "ns1" {
-			return []*model.Vpc{{Id: servicecommon.String("vpc1")}}
-		}
-		return []*model.Vpc{{Id: servicecommon.String("vpc2")}}
-	})
-	defer patches.Reset()
-	expVPCs := []*model.Vpc{{Id: servicecommon.String("vpc1")}, {Id: servicecommon.String("vpc2")}}
-	actVPCs, err := r.listVPCsByNetworkConfigName("nc1")
-	assert.Nil(t, err)
-	assert.ElementsMatch(t, expVPCs, actVPCs)
 }
 
 func TestNetworkInfoReconciler_StartController(t *testing.T) {

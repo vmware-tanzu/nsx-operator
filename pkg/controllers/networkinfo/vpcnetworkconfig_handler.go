@@ -3,6 +3,7 @@ package networkinfo
 import (
 	"context"
 	"reflect"
+	"slices"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -18,15 +19,13 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
 )
 
-// VPCNetworkConfigurationHandler handles VPC NetworkConfiguration event, and reconcile VPC event:
-// - VPC Network Configuration creation: Add VPC Network Configuration into cache.
-// - VPC Network Configuration deletion: Delete VPC Network Configuration from cache.
-// - VPC Network Configuration update:	Only support updating external/private ipblocks, update values in cache
-
+// VPCNetworkConfigurationHandler reconciles IP blocks and dependent NetworkInfos
+// and reports newly observed managed VPC paths for status cleanup.
 type VPCNetworkConfigurationHandler struct {
 	Client              client.Client
 	vpcService          commontypes.VPCServiceProvider
 	ipBlocksInfoService commontypes.IPBlocksInfoServiceProvider
+	onNewVPCPath        func(string)
 
 	queue workqueue.TypedRateLimitingInterface[types.NamespacedName]
 }
@@ -86,7 +85,23 @@ func (h *VPCNetworkConfigurationHandler) processTask(req types.NamespacedName) e
 }
 
 func (h *VPCNetworkConfigurationHandler) Create(_ context.Context, e event.CreateEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	h.observeNewVPCPaths(nil, e.Object.(*v1alpha1.VPCNetworkConfiguration))
 	h.enqueueTask(types.NamespacedName{Name: e.Object.GetName(), Namespace: e.Object.GetNamespace()})
+}
+
+func (h *VPCNetworkConfigurationHandler) observeNewVPCPaths(old, current *v1alpha1.VPCNetworkConfiguration) {
+	if h.onNewVPCPath == nil {
+		return
+	}
+	var previous []string
+	if old != nil {
+		previous = managedVPCStatusPaths(old)
+	}
+	for _, vpcPath := range managedVPCStatusPaths(current) {
+		if !slices.Contains(previous, vpcPath) {
+			h.onNewVPCPath(vpcPath)
+		}
+	}
 }
 
 func (h *VPCNetworkConfigurationHandler) Delete(_ context.Context, e event.DeleteEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
@@ -102,8 +117,8 @@ func (h *VPCNetworkConfigurationHandler) Update(ctx context.Context, e event.Upd
 	newNc := e.ObjectNew.(*v1alpha1.VPCNetworkConfiguration)
 
 	oldNc := e.ObjectOld.(*v1alpha1.VPCNetworkConfiguration)
+	h.observeNewVPCPaths(oldNc, newNc)
 	if reflect.DeepEqual(oldNc.Spec, newNc.Spec) {
-		log.Info("Skip processing VPC NetworkConfig update event", "newNc", newNc, "oldNc", oldNc)
 		return
 	}
 
