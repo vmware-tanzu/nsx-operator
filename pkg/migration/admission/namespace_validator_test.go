@@ -307,6 +307,15 @@ func TestNamespaceLifecycleValidatorSupportsV1Alpha2NetworkingUnion(t *testing.T
 		request.OldObject = runtime.RawExtension{Raw: []byte(`{"metadata":{"name":"tenant","uid":"supervisor-ns-uid"},"spec":{"vsphereNetworkConfig":{},"other":"same"}}`)}
 		request.Object = runtime.RawExtension{Raw: []byte(`{"metadata":{"name":"tenant","uid":"supervisor-ns-uid"},"spec":{"vpcNetworkConfig":{},"other":"same"}}`)}
 		require.True(t, validator.Handle(context.Background(), request).Allowed, "the legacy provider fields remain mutable by the migration controller")
+
+		request.Name = "outside-batch"
+		request.OldObject = runtime.RawExtension{Raw: []byte(`{"metadata":{"name":"outside-batch","uid":"outside-uid"},"spec":{"networking":{"vpcNetworkConfig":{"vpc":"original"}}}}`)}
+		request.Object = runtime.RawExtension{Raw: []byte(`{"metadata":{"name":"outside-batch","uid":"outside-uid"},"spec":{"networking":{"vpcNetworkConfig":{"vpc":"changed"}}}}`)}
+		response = validator.Handle(context.Background(), request)
+		require.False(t, response.Allowed)
+		require.Contains(t, response.Result.Message, "migration controller updates require an active NamespaceNetworkTransition")
+		request.Object = runtime.RawExtension{Raw: []byte(`{"metadata":{"name":"outside-batch","uid":"outside-uid","labels":{"owner":"ncp"}},"spec":{"networking":{"vpcNetworkConfig":{"vpc":"original"}}}}`)}
+		require.True(t, validator.Handle(context.Background(), request).Allowed, "shared NCP identity can update unrelated fields")
 	})
 }
 

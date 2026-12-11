@@ -633,7 +633,7 @@ system namespace identified by the existing WCP T1 or shared-VPC namespace
 markers and the `ControlPlaneNetworkTransition` has an unresolved Execute.
 This guard does not inspect or change `SupervisorNamespace.spec.networking`;
 the `spec.networking.vsphereNetworkConfig` to
-`spec.networking.vpcNetworkConfig` handoff belongs to WBS 1.4.6.
+`spec.networking.vpcNetworkConfig` handoff belongs to WBS 1.4.11.
 During Stage 2, a workload is in scope when its namespace is listed in an
 unresolved `NamespaceNetworkTransition`. In either scope, users cannot create,
 update or delete protected workloads. The workload webhook denies create and
@@ -708,7 +708,22 @@ namespace Execute integration.
 WBS 1.4.5 checks live source and staging reservations for the owning batch
 before its provider switch. Net Operator continues staging eligible source
 addresses during coexistence. Production registration of the reservation gate
-depends on the WBS 1.4.9 live preparation reader and provider-switch handler.
+depends on the WBS 1.4.9 live preparation reader and workload cutover handler.
+
+For WBS 1.4.11, the preparation reader supplies each namespace's verified
+existing VPC and shared Subnets. After staging checks pass, Execute verifies the
+retained VDS Networks against the SupervisorNamespace source configuration and
+persists the `NamespaceSourceValidated` condition for the Execute generation. A
+later reconciliation switches the `SupervisorNamespace` with a
+resource-version-checked patch. Retry and Rollback require that checkpoint before
+accepting VPC intent as part of the batch. Namespace Operator and Net Operator publish
+the downstream configuration. The migration handler verifies the shared LB VPC
+and both `NetworkSettings` provider fields before handing off to workload cutover.
+The configuration step of Rollback reconstructs VDS intent from the retained
+namespace Network CRs after source attachments and address ownership have been
+restored, then waits for the effective VDS provider pair. Net Operator must
+retain the complete original VDS Network set, provider references and default
+label through Commit or verified Rollback.
 
 Admission webhooks validate requests before Kubernetes accepts them: the
 transition and namespace lifecycle guards are wired for WBS 1.1.4. The workload
