@@ -51,20 +51,21 @@ func TestNamespaceControllerBlocksUnstagedWorkloadBeforeHandoff(t *testing.T) {
 	supervisorNamespace := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace",
 		"metadata": map[string]any{"name": "tenant", "uid": "supervisor-namespace-uid"},
-		"spec":     map[string]any{"networking": map[string]any{"vsphereNetworkConfig": map[string]any{}}},
+		"spec":     map[string]any{"networking": map[string]any{"vsphereNetworkConfig": map[string]any{"networks": []any{map[string]any{"name": "workload-network"}}}}},
 	}}
+	network := &netop.Network{ObjectMeta: metav1.ObjectMeta{Name: "workload-network", Namespace: "tenant", Labels: map[string]string{"netoperator.vmware.com/managed-by-nnc": "nnc", "vmware.com/is-default-network": "true"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(&metav1.ObjectMeta{Name: "nnc", UID: "nnc-uid"}, netop.SchemeGroupVersion.WithKind("NamespaceNetworkConfiguration"))}}, Spec: netop.NetworkSpec{Type: netop.NetworkTypeVDS, ProviderRef: netop.NetworkProviderReference{APIGroup: netop.GroupName, Kind: "VSphereDistributedNetwork", Name: "workload-network"}}}
 	settings := &netop.NetworkSettings{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "tenant"}, Provider: netop.NetworkProviderVSphereDistributed}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "tenant", UID: "pod-uid"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.10"}}
-	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, batch).WithObjects(infra, batch, namespace, supervisorNamespace, pod, settings).Build()
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, batch).WithObjects(infra, batch, namespace, supervisorNamespace, pod, settings, network).Build()
 	handoffs := 0
 	handler := transition.NamespaceExecuteHandler{
 		Staging: reservation.StagingObserver{Reader: kube},
 		Writer:  kube,
 		ReadState: func(context.Context, *api.NamespaceNetworkTransition) (transition.NamespaceCutoverState, error) {
 			const vpcPath = "/orgs/default/projects/default/vpcs/tenant"
-			return transition.NamespaceCutoverState{Prepared: true, Targets: map[string]api.NamespaceVPCTarget{
-				"tenant": {VPC: vpcPath, SharedSubnets: []api.NamespaceSharedSubnet{{Name: "workload-network", Path: vpcPath + "/subnets/workload"}}},
+			return transition.NamespaceCutoverState{Prepared: true, Targets: map[string]transition.NamespaceVPCTarget{
+				"tenant": {VPC: vpcPath, SharedSubnets: []transition.NamespaceSharedSubnet{{Name: "workload-network", Path: vpcPath + "/subnets/workload"}}},
 			}}, nil
 		},
 		Cutover: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {

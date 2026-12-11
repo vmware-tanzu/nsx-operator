@@ -3,10 +3,7 @@
 
 package v1alpha1
 
-import (
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-)
+import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 // NamespaceNetworkTransitionSpec requests a batch of Supervisor Namespace transitions.
 // +kubebuilder:validation:XValidation:rule="self.namespaces == oldSelf.namespaces",message="Namespaces is immutable"
@@ -72,57 +69,6 @@ type NamespaceStatus struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=4096
 	Message string `json:"message,omitempty"`
-	// ProviderConfiguration records the source intent and approved target before the provider changes.
-	// +optional
-	ProviderConfiguration *NamespaceProviderConfiguration `json:"providerConfiguration,omitempty"`
-}
-
-// NamespaceProviderConfiguration pins the desired provider change to one SupervisorNamespace and Execute.
-type NamespaceProviderConfiguration struct {
-	// +required
-	// +kubebuilder:validation:Minimum=1
-	ExecuteGeneration int64 `json:"executeGeneration"`
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=128
-	SupervisorNamespaceUID string `json:"supervisorNamespaceUID"`
-	// VSphereNetworkConfig is the exact source provider configuration.
-	// +required
-	// +kubebuilder:validation:Type=object
-	// +kubebuilder:pruning:PreserveUnknownFields
-	VSphereNetworkConfig *apiextensionsv1.JSON `json:"vsphereNetworkConfig"`
-	// +required
-	Target NamespaceVPCTarget `json:"target"`
-}
-
-// NamespaceVPCTarget is the existing VPC and workload Subnets selected by the verified mapping.
-type NamespaceVPCTarget struct {
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=2048
-	VPC string `json:"vpc"`
-	// +required
-	// +listType=map
-	// +listMapKey=path
-	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=32
-	SharedSubnets []NamespaceSharedSubnet `json:"sharedSubnets"`
-}
-
-// NamespaceSharedSubnet identifies a Subnet to expose in the namespace.
-type NamespaceSharedSubnet struct {
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=2048
-	Path string `json:"path"`
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=253
-	Name string `json:"name"`
-	// +optional
-	PodDefault bool `json:"podDefault,omitempty"`
-	// +optional
-	VMDefault bool `json:"vmDefault,omitempty"`
 }
 
 // NamespaceResourceNaming supplies optional names for new workload topology.

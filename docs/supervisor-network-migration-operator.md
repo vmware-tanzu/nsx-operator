@@ -711,15 +711,16 @@ addresses during coexistence. Production registration of the reservation gate
 depends on the WBS 1.4.9 live preparation reader and workload cutover handler.
 
 For WBS 1.4.11, the preparation reader supplies each namespace's verified
-existing VPC and shared Subnets. After staging checks pass, Execute persists the
-original VDS desired configuration and mapped target in `namespaceStatuses`.
-The next reconciliation switches the `SupervisorNamespace` with a single
-resource-version-checked patch. Namespace Operator and Net Operator publish
+existing VPC and shared Subnets. After staging checks pass, Execute verifies the retained VDS Networks against
+the SupervisorNamespace source configuration, then switches the
+`SupervisorNamespace` with a resource-version-checked patch. Namespace Operator and Net Operator publish
 the downstream configuration. The migration handler verifies the shared LB VPC
 and both `NetworkSettings` provider fields before handing off to workload cutover.
-The configuration step of Rollback restores the saved VDS intent after source
-attachments and address ownership have been restored, then waits for the
-effective VDS provider pair.
+The configuration step of Rollback reconstructs VDS intent from the retained
+namespace Network CRs after source attachments and address ownership have been
+restored, then waits for the effective VDS provider pair. Net Operator must
+retain the complete original VDS Network set, provider references and default
+label through Commit or verified Rollback.
 
 Admission webhooks validate requests before Kubernetes accepts them: the
 transition and namespace lifecycle guards are wired for WBS 1.1.4. The workload

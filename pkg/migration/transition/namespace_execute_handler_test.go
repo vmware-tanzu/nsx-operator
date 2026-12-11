@@ -63,7 +63,7 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 		}}).Build()
 	target := mappedNamespaceTarget()
 	state := NamespaceCutoverState{Prepared: true, Frontend: reservation.VIPFrontend{VPCPath: testLBVPC},
-		Targets: map[string]api.NamespaceVPCTarget{tenant.ns.Name: target, second.ns.Name: target}}
+		Targets: map[string]NamespaceVPCTarget{tenant.ns.Name: target, second.ns.Name: target}}
 	handoffs := 0
 	handler := NamespaceExecuteHandler{
 		Staging: reservation.StagingObserver{Reader: kube},
@@ -93,16 +93,6 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 	require.Equal(t, "ReservationsPending", meta.FindStatusCondition(batch.Status.Conditions, "StagedReservationsReady").Reason)
 
 	require.NoError(t, kube.Delete(ctx, pod))
-	result, err = reconcile()
-	require.NoError(t, err)
-	require.Positive(t, result.RequeueAfter)
-	require.Empty(t, written, "the original desired configuration must be persisted first")
-	require.Len(t, batch.Status.NamespaceStatuses, 2)
-	for _, entry := range batch.Status.NamespaceStatuses {
-		require.JSONEq(t, `{"networks":[{"name":"workload-network"}]}`, string(entry.ProviderConfiguration.VSphereNetworkConfig.Raw))
-		require.Equal(t, target, entry.ProviderConfiguration.Target)
-	}
-
 	result, err = reconcile()
 	require.NoError(t, err)
 	require.Positive(t, result.RequeueAfter)
@@ -150,12 +140,12 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 	require.Equal(t, 1, handoffs)
 	require.True(t, meta.IsStatusConditionTrue(batch.Status.Conditions, api.ConditionNetworkProviderTransitioned))
 
-	state.Targets[tenant.ns.Name] = api.NamespaceVPCTarget{
+	state.Targets[tenant.ns.Name] = NamespaceVPCTarget{
 		VPC:           testTenantVPC,
-		SharedSubnets: []api.NamespaceSharedSubnet{{Name: "different", Path: testTenantVPC + "/subnets/different"}},
+		SharedSubnets: []NamespaceSharedSubnet{{Name: "different", Path: testTenantVPC + "/subnets/different"}},
 	}
 	_, err = reconcile()
-	require.ErrorContains(t, err, "approved target changed")
+	require.ErrorContains(t, err, "differs from the approved target")
 	require.True(t, meta.IsStatusConditionFalse(batch.Status.Conditions, api.ConditionNetworkProviderTransitioned))
 	require.Len(t, written, 2)
 	require.Equal(t, 1, handoffs)
@@ -222,7 +212,7 @@ func TestNamespaceExecuteReadErrors(t *testing.T) {
 				Staging: reservation.StagingObserver{Reader: kube},
 				ReadState: func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error) {
 					return NamespaceCutoverState{Prepared: true, Frontend: reservation.VIPFrontend{VPCPath: testLBVPC},
-						Targets: map[string]api.NamespaceVPCTarget{"tenant": mappedNamespaceTarget()}}, tc.preparation
+						Targets: map[string]NamespaceVPCTarget{"tenant": mappedNamespaceTarget()}}, tc.preparation
 				},
 				Writer: kube,
 				Cutover: handlerFunc(func(context.Context, Request) (Result, error) {

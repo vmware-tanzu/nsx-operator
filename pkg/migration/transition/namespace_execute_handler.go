@@ -10,7 +10,6 @@ import (
 	"time"
 
 	nsxapierrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
-	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -19,7 +18,6 @@ import (
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/reservation"
-	migrationstatus "github.com/vmware-tanzu/nsx-operator/pkg/migration/status"
 	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
 )
 
@@ -29,7 +27,7 @@ type NamespaceCutoverState struct {
 	Prepared bool
 	// Targets contains the approved VPC and Subnet mappings for each member.
 	// Preparation must verify these mappings before allowing the first provider write.
-	Targets  map[string]api.NamespaceVPCTarget
+	Targets  map[string]NamespaceVPCTarget
 	Frontend reservation.VIPFrontend
 }
 
@@ -67,7 +65,7 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 	if !state.Prepared && len(state.Targets) == 0 {
 		return reservationWait(req, "PreparationPending", "Waiting for target fabric and VDN mappings"), nil
 	}
-	changes, checkpoints, err := h.providerChanges(ctx, batch, req.Generation, state.Targets)
+	changes, err := h.providerChanges(ctx, batch, state.Targets)
 	if err != nil {
 		return namespaceProviderError(req, "ProviderIntentCheckFailed", err)
 	}
@@ -113,17 +111,15 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 		}
 		meta.SetStatusCondition(&req.Status.Conditions, metav1.Condition{Type: "StagedReservationsReady", Status: metav1.ConditionTrue,
 			Reason: "ReservationsVerified", Message: "All discovered source addresses have ready staged reservations", ObservedGeneration: req.Generation})
-		if len(checkpoints) != 0 {
-			for _, checkpoint := range checkpoints {
-				if err := migrationstatus.RecordNamespace(batch.Spec.Namespaces, batch.Status, checkpoint); err != nil {
-					return Result{}, err
-				}
-			}
-			// The controller persists status before the next reconciliation can write provider intent.
-			return namespaceProviderWait(req, "Saving the source network configuration before changing providers"), nil
-		}
 		for _, change := range changes {
 			name := change.supervisor.GetName()
+			source, err := retainedVDSConfiguration(ctx, h.Staging.Reader, name)
+			if err != nil {
+				return namespaceProviderError(req, "ProviderIntentCheckFailed", err)
+			}
+			if !sameVDSConfiguration(change.vds, source) {
+				return namespaceProviderError(req, "ProviderIntentCheckFailed", fmt.Errorf("SupervisorNamespace %q VDS configuration differs from retained Networks", name))
+			}
 			if err := requireVDSProvider(ctx, h.Staging.Reader, name); err != nil {
 				return namespaceProviderError(req, "ProviderIntentCheckFailed", fmt.Errorf("verifying the source provider for namespace %q: %w", name, err))
 			}
@@ -148,65 +144,43 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 	return h.Cutover.Reconcile(ctx, req)
 }
 
-func (h NamespaceExecuteHandler) providerChanges(ctx context.Context, batch *api.NamespaceNetworkTransition, generation int64, targets map[string]api.NamespaceVPCTarget) ([]namespaceProviderIntent, []api.NamespaceStatus, error) {
-	existing := make(map[string]api.NamespaceStatus, len(batch.Status.NamespaceStatuses))
-	for _, entry := range batch.Status.NamespaceStatuses {
-		existing[entry.Name] = entry
-	}
+func (h NamespaceExecuteHandler) providerChanges(ctx context.Context, batch *api.NamespaceNetworkTransition, targets map[string]NamespaceVPCTarget) ([]namespaceProviderIntent, error) {
 	var changes []namespaceProviderIntent
-	var checkpoints []api.NamespaceStatus
 	for _, name := range batch.Spec.Namespaces {
 		target, err := normalizeNamespaceTarget(targets[name])
 		if err != nil {
-			return nil, nil, fmt.Errorf("invalid mapped target for namespace %q: %w", name, err)
+			return nil, fmt.Errorf("invalid mapped target for namespace %q: %w", name, err)
 		}
 		intent, err := readNamespaceProviderIntent(ctx, h.Staging.Reader, name)
 		if err != nil {
-			return nil, nil, fmt.Errorf("reading provider intent for namespace %q: %w", name, err)
+			return nil, fmt.Errorf("reading provider intent for namespace %q: %w", name, err)
 		}
-		entry := existing[name]
-		checkpoint := entry.ProviderConfiguration
-		current := checkpoint != nil && checkpoint.ExecuteGeneration == generation
-		if current && (checkpoint.SupervisorNamespaceUID != string(intent.supervisor.GetUID()) || !equality.Semantic.DeepEqual(checkpoint.Target, target)) {
-			return nil, nil, fmt.Errorf("SupervisorNamespace %q identity or approved target changed after the provider checkpoint", name)
+		source, err := retainedVDSConfiguration(ctx, h.Staging.Reader, name)
+		if err != nil {
+			return nil, err
 		}
 		if intent.vpc != nil {
 			matches, err := intent.matchesVPC(target)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
-			if !current || !matches {
-				return nil, nil, fmt.Errorf("SupervisorNamespace %q already has VPC intent outside the current provider checkpoint", name)
+			if !matches {
+				return nil, fmt.Errorf("SupervisorNamespace %q VPC intent differs from the approved target", name)
+			}
+			if err := requireMigrationProvider(ctx, h.Staging.Reader, name); err != nil {
+				return nil, err
 			}
 			continue
 		}
 		if err := requireVDSProvider(ctx, h.Staging.Reader, name); err != nil {
-			return nil, nil, fmt.Errorf("verifying the source provider for namespace %q: %w", name, err)
+			return nil, fmt.Errorf("verifying source provider for namespace %q: %w", name, err)
 		}
-		if intent.vds == nil {
-			return nil, nil, namespaceProviderPending(fmt.Sprintf("waiting for Namespace Operator to publish explicit VDS configuration for SupervisorNamespace %q", name))
-		}
-		if current {
-			source, err := savedVDSConfiguration(checkpoint)
-			if err != nil {
-				return nil, nil, fmt.Errorf("SupervisorNamespace %q: %w", name, err)
-			}
-			if !equality.Semantic.DeepEqual(intent.vds, source) {
-				return nil, nil, fmt.Errorf("SupervisorNamespace %q VDS configuration changed after the provider checkpoint", name)
-			}
-		} else {
-			source, err := intent.snapshotVDS()
-			if err != nil {
-				return nil, nil, err
-			}
-			entry.Name = name
-			entry.ProviderConfiguration = &api.NamespaceProviderConfiguration{ExecuteGeneration: generation,
-				SupervisorNamespaceUID: string(intent.supervisor.GetUID()), VSphereNetworkConfig: source, Target: target}
-			checkpoints = append(checkpoints, entry)
+		if !sameVDSConfiguration(intent.vds, source) {
+			return nil, fmt.Errorf("SupervisorNamespace %q VDS configuration differs from retained Networks", name)
 		}
 		changes = append(changes, intent)
 	}
-	return changes, checkpoints, nil
+	return changes, nil
 }
 
 // The admission webhooks enforce protection from the existing Execute state.

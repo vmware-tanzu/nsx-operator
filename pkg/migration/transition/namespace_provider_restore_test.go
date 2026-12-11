@@ -10,7 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -36,16 +35,11 @@ func TestNamespaceProviderRestoreWaitsForEffectiveVDS(t *testing.T) {
 			map[string]any{"name": "workload-network", "path": testTenantVPC + "/subnets/workload", "vmDefault": "True"},
 		}},
 	}}
-	const original = `{"defaultWorkloadNetwork":"workload-network","networks":[{"name":"workload-network"}]}`
 	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", UID: "batch-uid", Generation: 3}}
 	batch.Spec.Action = api.ActionRollback
 	batch.Spec.Namespaces = []string{fixture.ns.Name}
 	batch.Status = &api.NamespaceNetworkTransitionStatus{
 		TransitionStatus: api.TransitionStatus{LastAction: api.ActionRollback, ActionGeneration: 3, ObservedGeneration: 3, ActionState: api.ActionStateRunning},
-		NamespaceStatuses: []api.NamespaceStatus{{Name: fixture.ns.Name, ProviderConfiguration: &api.NamespaceProviderConfiguration{
-			ExecuteGeneration: 2, SupervisorNamespaceUID: string(fixture.supervisor.GetUID()), Target: mappedNamespaceTarget(),
-			VSphereNetworkConfig: &apiextensionsv1.JSON{Raw: []byte(original)},
-		}}},
 	}
 	patches := 0
 	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch).WithObjects(fixture.objects()...).
@@ -96,6 +90,6 @@ func TestNamespaceProviderRestoreWaitsForEffectiveVDS(t *testing.T) {
 	require.NoError(t, unstructured.SetNestedField(fixture.supervisor.Object, "changed-network", "spec", "networking", "vsphereNetworkConfig", "defaultWorkloadNetwork"))
 	require.NoError(t, kube.Update(ctx, fixture.supervisor))
 	_, err = handler.Reconcile(ctx, req)
-	require.ErrorContains(t, err, "differs from the saved source")
+	require.ErrorContains(t, err, "differs from retained Networks")
 	require.Equal(t, 1, patches)
 }

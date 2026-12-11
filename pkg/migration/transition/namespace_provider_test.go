@@ -17,7 +17,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 )
@@ -104,10 +103,11 @@ type providerFixture struct {
 	nnc        *netop.NamespaceNetworkConfiguration
 	config     *vpc.VPCNetworkConfiguration
 	settings   *netop.NetworkSettings
+	network    *netop.Network
 }
 
 func (f providerFixture) objects() []client.Object {
-	return []client.Object{f.supervisor, f.ns, f.nnc, f.config, f.settings}
+	return []client.Object{f.supervisor, f.ns, f.nnc, f.config, f.settings, f.network}
 }
 
 func (f providerFixture) useVDS() {
@@ -118,8 +118,8 @@ func (f providerFixture) useVDS() {
 	f.settings.LegacyProvider = ""
 }
 
-func mappedNamespaceTarget() api.NamespaceVPCTarget {
-	return api.NamespaceVPCTarget{VPC: testTenantVPC, SharedSubnets: []api.NamespaceSharedSubnet{
+func mappedNamespaceTarget() NamespaceVPCTarget {
+	return NamespaceVPCTarget{VPC: testTenantVPC, SharedSubnets: []NamespaceSharedSubnet{
 		{Path: testTenantVPC + "/subnets/workload", Name: "workload-network", VMDefault: true},
 	}}
 }
@@ -135,6 +135,7 @@ func newProviderFixture(name string) providerFixture {
 	supervisorOwner := *metav1.NewControllerRef(supervisor, supervisor.GroupVersionKind())
 	nncOwner := *metav1.NewControllerRef(&metav1.ObjectMeta{Name: nncName, UID: nncUID}, netop.SchemeGroupVersion.WithKind("NamespaceNetworkConfiguration"))
 	return providerFixture{
+		network:    &netop.Network{ObjectMeta: metav1.ObjectMeta{Name: "workload-network", Namespace: name, OwnerReferences: []metav1.OwnerReference{nncOwner}, Labels: map[string]string{"netoperator.vmware.com/managed-by-nnc": nncName, defaultNetworkLabel: "true"}}, Spec: netop.NetworkSpec{Type: netop.NetworkTypeVDS, ProviderRef: netop.NetworkProviderReference{APIGroup: netop.GroupName, Kind: "VSphereDistributedNetwork", Name: "workload-network"}}},
 		supervisor: supervisor,
 		ns: &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name,
 			Labels:      map[string]string{netop.NamespaceNetworkLabelKey: nncName},
