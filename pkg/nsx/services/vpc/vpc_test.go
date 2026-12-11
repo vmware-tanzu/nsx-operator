@@ -177,7 +177,7 @@ func (c fakeVPCLBSClient) Update(orgIdParam string, projectIdParam string, vpcId
 
 type fakeStateClient struct{}
 
-func (c fakeStateClient) Get(orgIdParam string, projectIdParam string, vpcIdParam string, sourceParam *string) (model.VpcState, error) {
+func (c fakeStateClient) Get(orgIdParam string, projectIdParam string, vpcIdParam string, enforcementPointPathParam, sourceParam *string) (model.VpcState, error) {
 	return model.VpcState{}, nil
 }
 
@@ -1774,7 +1774,7 @@ func TestGetNetworkStackFromTGW(t *testing.T) {
 			mockExpectations: func(client *mock_stateclient.MockStateClient) {
 				// Use EXPECT() to set up the method call and return value
 				client.EXPECT().
-					Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()). // Expect a call to the 'Get' method
+					Get(gomock.Any(), gomock.Any(), gomock.Any(), nil, nil).     // Expect a call to the 'Get' method
 					Return(model.TransitGatewayState{NetworkStack: &full}, nil). // Return a mock response model and no error
 					Times(1)                                                     // Expect this call exactly once
 			},
@@ -1789,7 +1789,7 @@ func TestGetNetworkStackFromTGW(t *testing.T) {
 			mockExpectations: func(client *mock_stateclient.MockStateClient) {
 				// Use EXPECT() to set up the method call and return value
 				client.EXPECT().
-					Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()). // Expect a call to the 'Get' method
+					Get(gomock.Any(), gomock.Any(), gomock.Any(), nil, nil).     // Expect a call to the 'Get' method
 					Return(model.TransitGatewayState{NetworkStack: &vlan}, nil). // Return a mock response model and no error
 					Times(1)                                                     // Expect this call exactly once
 			},
@@ -1804,7 +1804,7 @@ func TestGetNetworkStackFromTGW(t *testing.T) {
 			mockExpectations: func(client *mock_stateclient.MockStateClient) {
 				// Use EXPECT() to set up the method call and return value
 				client.EXPECT().
-					Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).        // Expect a call to the 'Get' method
+					Get(gomock.Any(), gomock.Any(), gomock.Any(), nil, nil).            // Expect a call to the 'Get' method
 					Return(model.TransitGatewayState{}, fmt.Errorf("backend failure")). // Return a mock response model and no error
 					Times(1)                                                            // Expect this call exactly once
 			},

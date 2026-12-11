@@ -182,15 +182,11 @@ type CountInfo struct {
 	relayCapacityInitialized bool
 	totalDhcpIP              int
 	totalStaticIP            int
-	// totalDhcpIPv6/totalStaticIPv6 are the IPv6 equivalents of totalDhcpIP/totalStaticIP.
-	// totalDhcpIPv6 is only populated on NSX versions that expose DHCPv6 pool statistics
-	// via dhcp-server-config-stats (see checkIPv6Capacity); on older versions the
-	// DHCPv6-sourced capacity check is skipped and this field stays unused.
-	// Since DHCPv6 pools (e.g. /64) can exceed int64, big.Int is used.
-	totalDhcpIPv6 *big.Int
-	// TODO: revisit when NSX supports static IP pool size larger than int64.
-	totalStaticIPv6    int
-	exhaustedCheckTime time.Time
+	// IPv6 pools (e.g. /64) can exceed int64, so big.Int is used.
+	totalDhcpServerIPv6 *big.Int
+	totalDhcpRelayIPv6  *big.Int
+	totalStaticIPv6     *big.Int
+	exhaustedCheckTime  time.Time
 }
 
 func (vs *SubnetPortStore) Apply(i interface{}) error {

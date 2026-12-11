@@ -1,6 +1,8 @@
-/* Copyright © 2023 VMware, Inc. All Rights Reserved.
-   SPDX-License-Identifier: Apache-2.0 */
+/*
+Copyright © 2023 VMware, Inc. All Rights Reserved.
 
+	SPDX-License-Identifier: Apache-2.0
+*/
 package subnetport
 
 import (
@@ -9,6 +11,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -885,8 +888,9 @@ func (service *SubnetPortService) ResetSubnetTotalIP(path string) {
 	info.totalStaticIP = 0
 	info.totalDhcpIP = 0
 	info.relayCapacityInitialized = false
-	info.totalStaticIPv6 = 0
-	info.totalDhcpIPv6 = nil
+	info.totalStaticIPv6 = nil
+	info.totalDhcpServerIPv6 = nil
+	info.totalDhcpRelayIPv6 = nil
 }
 
 func (service *SubnetPortService) ListSubnetPortByStsName(ns string, stsName string) []*model.VpcSubnetPort {
@@ -991,7 +995,7 @@ func (service *SubnetPortService) AllocatePortFromSubnet(subnet *model.VpcSubnet
 
 	// Handle IPv6 capacity check
 	if util.IPAddressTypeIncludesIPv6(interfaceIPType) {
-		hasCapacity, err := service.checkIPv6Capacity(subnet, sharedSubnet, info, ok, subnetInfo, useStaticIPv6, ipv6Count)
+		hasCapacity, err := service.checkIPv6Capacity(subnet, sharedSubnet, info, subnetInfo, useStaticIPv6, ipv6Count)
 		if !hasCapacity {
 			return false, err
 		}
@@ -1137,13 +1141,9 @@ func (service *SubnetPortService) checkIPv4Capacity(subnet *model.VpcSubnet, sha
 		dhcpMode = *subnet.SubnetDhcpConfig.Mode
 	}
 
-	staticIpAllocationEnabled := false
-	if subnet.AdvancedConfig != nil && subnet.AdvancedConfig.StaticIpAllocation != nil && subnet.AdvancedConfig.StaticIpAllocation.Enabled != nil {
-		staticIpAllocationEnabled = *subnet.AdvancedConfig.StaticIpAllocation.Enabled
-	}
 	// For DHCP Deactivated mode Subnet, if staticIpAllocation enable:false, skip check IP count
 	// and always return true
-	if dhcpMode == model.SubnetDhcpConfig_MODE_DEACTIVATED && !staticIpAllocationEnabled {
+	if dhcpMode == model.SubnetDhcpConfig_MODE_DEACTIVATED && !util.NSXSubnetStaticIPAllocationEnabled(subnet) {
 		return true, nil
 	}
 
@@ -1163,11 +1163,19 @@ func (service *SubnetPortService) checkIPv4Capacity(subnet *model.VpcSubnet, sha
 				log.Error(err, "Failed to get Subnet static IP Pool static-ipv4-default", "Subnet", *subnet.Path)
 				return false, err
 			}
-			if staticIPPool.PoolUsage != nil && staticIPPool.PoolUsage.TotalIps != nil {
-				info.totalStaticIP = int(*staticIPPool.PoolUsage.TotalIps)
-			}
-			if sharedSubnet && staticIPPool.PoolUsage != nil && staticIPPool.PoolUsage.RequestedIpAllocations != nil {
-				allocatedIPNumber = int(*staticIPPool.PoolUsage.RequestedIpAllocations)
+			if usage := staticIPPool.PoolUsage; usage != nil {
+				if usage.TotalIpsCount != nil {
+					total, err := strconv.Atoi(*usage.TotalIpsCount)
+					if err != nil || total < 0 {
+						return false, fmt.Errorf("invalid total_ips_count %q for Subnet %s", *usage.TotalIpsCount, *subnet.Path)
+					}
+					info.totalStaticIP = total
+				} else if legacyTotal := usage.TotalIps; legacyTotal != nil { //nolint:staticcheck // SA1019: fallback for backward compatibility
+					info.totalStaticIP = int(*legacyTotal)
+				}
+				if sharedSubnet && usage.RequestedIpAllocations != nil {
+					allocatedIPNumber = int(*usage.RequestedIpAllocations)
+				}
 			}
 		}
 	} else if dhcpMode == model.SubnetDhcpConfig_MODE_SERVER {
@@ -1191,11 +1199,12 @@ func (service *SubnetPortService) checkIPv4Capacity(subnet *model.VpcSubnet, sha
 			totalIP = int(*subnet.Ipv4SubnetSize)
 		}
 		if len(subnet.IpAddresses) > 0 {
-			// totalIP will be overrided if IpAddresses are specified.
-			var err error
-			totalIP, err = util.CalculateIPFromCIDRs(subnet.IpAddresses)
-			if service.NSXConfig.NetworkMigrationEnabled() && err != nil {
+			capacity, err := subnetCIDRCapacity(subnet.IpAddresses, net.IPv4len*8)
+			if err != nil && service.NSXConfig.NetworkMigrationEnabled() {
 				return false, err
+			}
+			if err == nil && capacity.Sign() > 0 {
+				totalIP = int(capacity.Int64())
 			}
 		}
 		// NSX reserves 4 ip addresses in each subnet for network address, gateway address,
@@ -1227,27 +1236,46 @@ func (service *SubnetPortService) checkIPv4Capacity(subnet *model.VpcSubnet, sha
 
 // checkIPv6Capacity checks for ipCount more IPv6 addresses in the static or DHCP pool,
 // per useStaticPool.
-func (service *SubnetPortService) checkIPv6Capacity(subnet *model.VpcSubnet, sharedSubnet bool, info *CountInfo, isNewEntry bool, subnetInfo servicecommon.VPCResourceInfo, useStaticPool bool, ipCount int) (bool, error) {
+func (service *SubnetPortService) checkIPv6Capacity(subnet *model.VpcSubnet, sharedSubnet bool, info *CountInfo, subnetInfo servicecommon.VPCResourceInfo, useStaticPool bool, ipCount int) (bool, error) {
 	dhcpv6Mode := model.SubnetDhcpv6Config_MODE_DEACTIVATED
 	if subnet.SubnetDhcpv6Config != nil && subnet.SubnetDhcpv6Config.Mode != nil {
 		dhcpv6Mode = *subnet.SubnetDhcpv6Config.Mode
 	}
 
-	staticIpAllocationEnabled := false
-	if subnet.AdvancedConfig != nil && subnet.AdvancedConfig.StaticIpAllocation != nil && subnet.AdvancedConfig.StaticIpAllocation.Enabled != nil {
-		staticIpAllocationEnabled = *subnet.AdvancedConfig.StaticIpAllocation.Enabled
-	}
 	// For DHCP Deactivated mode Subnet, if staticIpAllocation enable:false, skip check IP count
-	if dhcpv6Mode == model.SubnetDhcpv6Config_MODE_DEACTIVATED && !staticIpAllocationEnabled {
+	if dhcpv6Mode == model.SubnetDhcpv6Config_MODE_DEACTIVATED && !util.NSXSubnetStaticIPAllocationEnabled(subnet) {
 		return true, nil
 	}
 
-	if !useStaticPool {
-		allocatedIPNumberIPv6 := big.NewInt(0)
+	var total *big.Int
+	allocatedIPCount := new(big.Int)
+	switch {
+	case useStaticPool:
+		if info.totalStaticIPv6 == nil || info.totalStaticIPv6.Sign() == 0 || sharedSubnet {
+			pool, err := service.NSXClient.IPPoolClient.Get(subnetInfo.OrgID, subnetInfo.ProjectID, subnetInfo.VPCID, subnetInfo.ID, "static-ipv6-default")
+			if err != nil {
+				log.Error(err, "Failed to get Subnet static IP Pool static-ipv6-default", "Subnet", *subnet.Path)
+				return false, err
+			}
+			usage := pool.PoolUsage
+			if usage == nil || usage.TotalIpsCount == nil {
+				return false, fmt.Errorf("missing total_ips_count for Subnet %s", *subnet.Path)
+			}
+			poolCapacity, valid := new(big.Int).SetString(*usage.TotalIpsCount, 10)
+			if !valid || poolCapacity.Sign() < 0 {
+				return false, fmt.Errorf("invalid total_ips_count %q for Subnet %s", *usage.TotalIpsCount, *subnet.Path)
+			}
+			info.totalStaticIPv6 = poolCapacity
+			if sharedSubnet && usage.RequestedIpAllocations != nil {
+				allocatedIPCount.SetInt64(*usage.RequestedIpAllocations)
+			}
+		}
+		total = info.totalStaticIPv6
+	case dhcpv6Mode == model.SubnetDhcpv6Config_MODE_SERVER || dhcpv6Mode == model.SubnetDhcpv6Config_MODE_SERVER_STATELESS:
 		// DHCPv6 pool stats need NSX's VpcIpv6 feature; on older versions DhcpIpv6 stays nil.
 		if !service.NSXClient.NSXCheckVersion(nsx.IPv6) {
-			log.Info("DHCPv6 pool statistics unavailable on this NSX version; allowing allocation", "Subnet", *subnet.Path)
-			return true, nil
+			log.Info("DHCPv6 pool statistics unavailable on this NSX version", "Subnet", *subnet.Path)
+			break
 		}
 		dhcpServerStats, err := service.NSXClient.DhcpServerConfigStatsClient.Get(subnetInfo.OrgID, subnetInfo.ProjectID, subnetInfo.VPCID, subnetInfo.ID, nil, nil, nil, nil, nil, nil, nil, nil)
 		if err != nil {
@@ -1255,76 +1283,89 @@ func (service *SubnetPortService) checkIPv6Capacity(subnet *model.VpcSubnet, sha
 			return false, err
 		}
 		if dhcpServerStats.DhcpIpv6 == nil || len(dhcpServerStats.DhcpIpv6.IpPoolStats) == 0 {
-			log.Info("DHCPv6 pool statistics not present in response; allowing allocation", "Subnet", *subnet.Path)
-			return true, nil
+			log.Info("DHCPv6 pool statistics not present in response", "Subnet", *subnet.Path)
+			break
 		}
 		if dhcpServerStats.DhcpIpv6.IpPoolStats[0].PoolSize != nil {
 			if poolSize, ok := new(big.Int).SetString(*dhcpServerStats.DhcpIpv6.IpPoolStats[0].PoolSize, 10); ok {
-				info.totalDhcpIPv6 = poolSize
+				info.totalDhcpServerIPv6 = poolSize
 			}
 		}
 		if sharedSubnet && dhcpServerStats.DhcpIpv6.IpPoolStats[0].AllocatedNumber != nil {
 			if allocated, ok := new(big.Int).SetString(*dhcpServerStats.DhcpIpv6.IpPoolStats[0].AllocatedNumber, 10); ok {
-				allocatedIPNumberIPv6 = allocated
+				allocatedIPCount = allocated
 			}
 		}
-
-		if time.Since(info.exhaustedCheckTime) < IPReleaseTime {
-			return false, nil
-		}
-
-		existingIPCount := service.countExistingIPsForPool(*subnet.Path, false, true)
-		existingBig := big.NewInt(int64(existingIPCount))
-		if sharedSubnet && allocatedIPNumberIPv6.Cmp(existingBig) > 0 {
-			existingBig = allocatedIPNumberIPv6
-		}
-
-		required := new(big.Int).SetInt64(int64(info.dirtyDhcpCountIPv6 + ipCount))
-		required.Add(required, existingBig)
-
-		total := info.totalDhcpIPv6
+		total = info.totalDhcpServerIPv6
 		if total == nil {
-			total = big.NewInt(0)
+			total = new(big.Int)
 		}
-
-		return required.Cmp(total) <= 0, nil
-	}
-
-	var allocatedIPNumberIPv6 int
-	if !isNewEntry || info.totalStaticIPv6 == 0 || sharedSubnet {
-		staticIPPoolIPv6, err := service.NSXClient.IPPoolClient.Get(subnetInfo.OrgID, subnetInfo.ProjectID, subnetInfo.VPCID, subnetInfo.ID, "static-ipv6-default")
-		if err != nil {
-			log.Error(err, "Failed to get Subnet static IP Pool static-ipv6-default", "Subnet", *subnet.Path)
-			return false, err
-		}
-		// TODO: NSX may omit IPv6 pool usage during its API transition.
-		// Allow allocation until usage statistics are available again.
-		if staticIPPoolIPv6.PoolUsage == nil {
-			// Missing usage stats do not override a recent IP allocation failure.
-			if time.Since(info.exhaustedCheckTime) < IPReleaseTime {
-				return false, nil
+	case dhcpv6Mode == model.SubnetDhcpv6Config_MODE_RELAY:
+		if info.totalDhcpRelayIPv6 == nil {
+			capacity, err := ipv6PrefixCapacity(subnet)
+			if err != nil {
+				return false, err
 			}
-			log.Info("Subnet static IPv6 pool usage unavailable; allowing allocation", "Subnet", *subnet.Path)
-			return true, nil
+			const reservedRelayAddresses = 4
+			capacity.Sub(capacity, big.NewInt(reservedRelayAddresses))
+			if capacity.Sign() < 0 {
+				capacity.SetInt64(0)
+			}
+			info.totalDhcpRelayIPv6 = capacity
 		}
-		if staticIPPoolIPv6.PoolUsage.TotalIps != nil {
-			info.totalStaticIPv6 = int(*staticIPPoolIPv6.PoolUsage.TotalIps)
-		}
-		if sharedSubnet && staticIPPoolIPv6.PoolUsage.RequestedIpAllocations != nil {
-			allocatedIPNumberIPv6 = int(*staticIPPoolIPv6.PoolUsage.RequestedIpAllocations)
-		}
+		total = info.totalDhcpRelayIPv6
 	}
-
 	if time.Since(info.exhaustedCheckTime) < IPReleaseTime {
 		return false, nil
 	}
-
-	existingIPCount := service.countExistingIPsForPool(*subnet.Path, true, true)
-	if sharedSubnet {
-		existingIPCount = max(existingIPCount, allocatedIPNumberIPv6)
+	if total == nil {
+		return true, nil
 	}
 
-	return info.dirtyStaticCountIPv6+existingIPCount+ipCount <= info.totalStaticIPv6, nil
+	existingIPCount := service.countExistingIPsForPool(*subnet.Path, useStaticPool, true)
+	required := big.NewInt(int64(existingIPCount))
+	if sharedSubnet && allocatedIPCount.Cmp(required) > 0 {
+		required.Set(allocatedIPCount)
+	}
+	required.Add(required, big.NewInt(int64(ipCount)))
+	if useStaticPool {
+		required.Add(required, big.NewInt(int64(info.dirtyStaticCountIPv6)))
+	} else {
+		required.Add(required, big.NewInt(int64(info.dirtyDhcpCountIPv6)))
+	}
+	return required.Cmp(total) <= 0, nil
+}
+
+func ipv6PrefixCapacity(subnet *model.VpcSubnet) (*big.Int, error) {
+	const ipv6Bits = net.IPv6len * 8
+	prefixLength := int64(64)
+	if subnet.Ipv6PrefixLength != nil {
+		prefixLength = *subnet.Ipv6PrefixLength
+	} else {
+		capacity, err := subnetCIDRCapacity(subnet.IpAddresses, ipv6Bits)
+		if err != nil || capacity.Sign() > 0 {
+			return capacity, err
+		}
+	}
+	if prefixLength < 0 || prefixLength > ipv6Bits {
+		return nil, fmt.Errorf("invalid IPv6 prefix length %d for Subnet %s", prefixLength, *subnet.Path)
+	}
+	return new(big.Int).Lsh(big.NewInt(1), uint(ipv6Bits-prefixLength)), nil
+}
+
+func subnetCIDRCapacity(cidrs []string, addressBits int) (*big.Int, error) {
+	capacity := new(big.Int)
+	for _, cidr := range cidrs {
+		_, network, err := net.ParseCIDR(cidr)
+		if err != nil {
+			return nil, err
+		}
+		prefixLength, bits := network.Mask.Size()
+		if bits == addressBits {
+			capacity.Add(capacity, new(big.Int).Lsh(big.NewInt(1), uint(bits-prefixLength)))
+		}
+	}
+	return capacity, nil
 }
 
 func (service *SubnetPortService) updateExhaustedSubnet(path string) {

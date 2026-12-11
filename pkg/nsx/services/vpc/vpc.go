@@ -963,7 +963,7 @@ func (s *VPCService) GetNetworkStackFromTGW(profile *model.VpcConnectivityProfil
 	transitGatewayPath := *profile.TransitGatewayPath
 	parts := strings.Split(transitGatewayPath, "/")
 	transitGatewayId := parts[len(parts)-1]
-	state, err := s.NSXClient.TransitGatewayStateClient.Get(org, project, transitGatewayId, nil)
+	state, err := s.NSXClient.TransitGatewayStateClient.Get(org, project, transitGatewayId, nil, nil)
 	err = nsxutil.TransNSXApiError(err)
 	if err != nil {
 		return networkStack, err
@@ -1288,7 +1288,7 @@ func (s *VPCService) GetNetworkStackFromVPCPath(vpcPath string) (v1alpha1.Networ
 		log.Error(err, "Failed to parse VPCResourceInfo from the given VPC path", "VPC", vpcPath)
 		return networkStack, err
 	}
-	vpcState, err := s.NSXClient.VPCStateClient.Get(vpcResInfo.OrgID, vpcResInfo.ProjectID, vpcResInfo.VPCID, nil)
+	vpcState, err := s.NSXClient.VPCStateClient.Get(vpcResInfo.OrgID, vpcResInfo.ProjectID, vpcResInfo.VPCID, nil, nil)
 	err = nsxutil.TransNSXApiError(err)
 	if err != nil {
 		log.Error(err, "Failed to read VPC object from NSX", "VPC", vpcPath)
