@@ -268,6 +268,7 @@ func TestCompletedNamespaceBatchPreserved(t *testing.T) {
 					NamespaceStatuses: []api.NamespaceStatus{{Name: "tenant", Phase: tc.phase}}}}
 			if tc.action == api.ActionCommit {
 				batch.Status.IrreversibleAction = string(api.ActionCommit)
+				batch.Status.ObservedGeneration = tc.generation
 			}
 			if tc.action == api.ActionRollback {
 				batch.Status.RollbackComplete = true
@@ -467,6 +468,68 @@ func TestNamespaceExecuteWaitsForVerifiedCommit(t *testing.T) {
 	waiting, err = r.namespaceExecuteBlock(ctx, current)
 	require.NoError(t, err)
 	require.Empty(t, waiting)
+}
+
+func TestNamespaceExecuteChecksSlotBeforeDispatch(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	infra := &api.ControlPlaneNetworkTransition{
+		ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 1},
+		Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+			LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1,
+			Phase:      api.PhaseInfraTransitionComplete,
+			Conditions: []metav1.Condition{{Type: api.ConditionInfraTransitionComplete, Status: metav1.ConditionTrue}},
+		}},
+	}
+	owner := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch-a", Generation: 2}}
+	owner.Spec.Action = api.ActionCommit
+	owner.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+		LastAction: api.ActionCommit, ActionState: api.ActionStateSucceeded, ActionGeneration: 2,
+		ObservedGeneration: 1, Phase: api.PhaseCommitted, IrreversibleAction: string(api.ActionCommit),
+	}}
+	waiter := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch-b", Generation: 2}}
+	waiter.Spec.Action = api.ActionExecute
+	waiter.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+		LastAction: api.ActionEvaluate, ActionState: api.ActionStateSucceeded, ActionGeneration: 1,
+		ObservedGeneration: 1, Phase: api.PhaseEvaluated,
+	}}
+	objects := append(arbitrationIdentityFixtures(t, scheme, owner, waiter), infra, owner, waiter)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(owner, waiter).WithObjects(objects...).Build()
+	r := Reconciler{Client: c, APIReader: c, Engine: &transition.Engine{Enabled: true}, Stage: transition.Namespaces}
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(waiter)}
+
+	result, err := r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	require.NoError(t, c.Get(ctx, request.NamespacedName, waiter))
+	require.Equal(t, api.PhaseBlocked, waiter.Status.Phase)
+	require.Equal(t, api.ActionEvaluate, waiter.Status.LastAction)
+	require.Equal(t, "ExecuteInProgress", meta.FindStatusCondition(waiter.Status.Conditions, api.ConditionReady).Reason)
+
+	// Repair a stale observation of a completed Commit without rerunning it.
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(owner)})
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(owner), owner))
+	require.Equal(t, owner.Generation, owner.Status.ObservedGeneration)
+	require.Equal(t, api.PhaseCommitted, owner.Status.Phase)
+
+	_, err = r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, request.NamespacedName, waiter))
+	require.Equal(t, "ActionNotImplemented", meta.FindStatusCondition(waiter.Status.Conditions, api.ConditionReady).Reason)
+
+	r.Engine.Handlers = map[transition.Key]transition.Handler{
+		{Stage: transition.Namespaces, Action: api.ActionExecute}: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
+			t.Fatal("the controller must persist the Execute checkpoint before calling the handler")
+			return transition.Result{}, nil
+		}),
+	}
+	_, err = r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, request.NamespacedName, waiter))
+	require.Equal(t, api.ActionExecute, waiter.Status.LastAction)
+	require.Equal(t, api.PhaseExecuting, waiter.Status.Phase)
 }
 
 func TestNamespaceEvaluateCanRunWhileExecuteWaitsForVerifiedRollback(t *testing.T) {

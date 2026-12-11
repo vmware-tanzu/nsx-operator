@@ -14,15 +14,6 @@ rules:
   - create
   - patch
 - apiGroups:
-  - iaas.vmware.com
-  resourceNames:
-  - vmware-system-net-staging
-  resources:
-  - supervisornamespaces
-  verbs:
-  - get
-  - patch
-- apiGroups:
   - ""
   resources:
   - namespaces
@@ -44,6 +35,15 @@ rules:
   - vpcnetworkconfigurations
   verbs:
   - get
+- apiGroups:
+  - iaas.vmware.com
+  resourceNames:
+  - vmware-system-net-staging
+  resources:
+  - supervisornamespaces
+  verbs:
+  - get
+  - patch
 - apiGroups:
   - ""
   resources:
@@ -96,8 +96,15 @@ rules:
   resources:
   - ipaddressallocations
   - networkinterfaces
+  verbs:
+  - list
+- apiGroups:
+  - netoperator.vmware.com
+  resources:
   - vdnsubnetlinks
   verbs:
+  - create
+  - get
   - list
 - apiGroups:
   - netoperator.vmware.com
@@ -106,14 +113,6 @@ rules:
   - networks
   - vspheredistributednetworks
   verbs:
-  - get
-  - list
-- apiGroups:
-  - netoperator.vmware.com
-  resources:
-  - vdnsubnetlinks
-  verbs:
-  - create
   - get
   - list
 - apiGroups:

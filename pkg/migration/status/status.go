@@ -8,6 +8,8 @@ package status
 import (
 	"fmt"
 
+	"k8s.io/apimachinery/pkg/util/sets"
+
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -68,27 +70,39 @@ func RecordAction(status *api.TransitionStatus, action api.Action, state api.Act
 	return nil
 }
 
-// RecordWorkflow preserves the first accepted NSX handle for each source VDN.
-// Replaying the same handle is a no-op; replacing it requires a separately
-// defined recovery/reset operation, rather than silently losing rollback identity.
+// RecordWorkflow merges a VDN's workflow handles without replacing existing ones.
 func RecordWorkflow(status *api.TransitionStatus, workflow api.NSXWorkflowStatus) error {
 	if status == nil {
 		return fmt.Errorf("transition status is required")
 	}
-	if workflow.VDNName == "" || workflow.WorkflowID == "" {
-		return fmt.Errorf("VDN and workflow ID are required")
+	handles := workflow.WorkflowIDs
+	if workflow.VDNName == "" || len(handles) == 0 {
+		return fmt.Errorf("VDN and workflow IDs are required")
 	}
-	for _, entry := range status.NSXWorkflows {
-		if entry.VDNName == workflow.VDNName {
-			if entry.WorkflowID != workflow.WorkflowID {
-				return fmt.Errorf("VDN %s already records workflow %s", entry.VDNName, entry.WorkflowID)
-			}
+	ids := sets.New(handles...)
+	if ids.Has("") || len(ids) != len(handles) {
+		return fmt.Errorf("VDN %s has an empty or duplicate workflow ID", workflow.VDNName)
+	}
+	for i := range status.NSXWorkflows {
+		entry := &status.NSXWorkflows[i]
+		if entry.VDNName != workflow.VDNName {
+			continue
+		}
+		recorded := sets.New(entry.WorkflowIDs...)
+		if recorded.IsSuperset(ids) {
 			return nil
 		}
+		ids.Insert(entry.WorkflowIDs...)
+		if len(ids) > 1000 {
+			return fmt.Errorf("VDN %s exceeds the workflow limit", workflow.VDNName)
+		}
+		entry.WorkflowIDs = sets.List(ids)
+		return nil
 	}
-	if len(status.NSXWorkflows) >= 1000 {
-		return fmt.Errorf("workflow status exceeds 1000 VDNs")
+	if len(status.NSXWorkflows) >= 1000 || len(ids) > 1000 {
+		return fmt.Errorf("workflow status exceeds its VDN or workflow limit")
 	}
+	workflow.WorkflowIDs = sets.List(ids)
 	status.NSXWorkflows = append(status.NSXWorkflows, workflow)
 	return nil
 }

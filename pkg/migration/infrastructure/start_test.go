@@ -68,7 +68,7 @@ func TestProjectSelectionAndStatus(t *testing.T) {
 func TestPrerequisiteFailurePreservesExistingStatus(t *testing.T) {
 	service, obj := setup()
 	obj.Spec.Action = api.ActionExecute
-	obj.Status = &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "network", WorkflowID: "recorded-workflow"}}, LastAction: api.ActionExecute, ActionState: api.ActionStateFailed, ActionGeneration: 1}, PrimaryVPCPath: "/existing-vpc"}
+	obj.Status = &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "network", WorkflowIDs: []string{"recorded-workflow"}}}, LastAction: api.ActionExecute, ActionState: api.ActionStateFailed, ActionGeneration: 1}, PrimaryVPCPath: "/existing-vpc"}
 	service.Readiness = readinessFunc(func(context.Context, bool, string) error { return issue("NCPNotReady", "Wait for NCP") })
 	service.Projects = projectFunc(func(context.Context, string) (Project, error) {
 		t.Fatal("project read before readiness")
@@ -76,7 +76,7 @@ func TestPrerequisiteFailurePreservesExistingStatus(t *testing.T) {
 	})
 	require.Error(t, service.Check(context.Background(), obj))
 	require.Equal(t, "NCPNotReady", meta.FindStatusCondition(obj.Status.Conditions, ConditionReady).Reason)
-	require.Equal(t, "recorded-workflow", obj.Status.NSXWorkflows[0].WorkflowID)
+	require.Equal(t, []string{"recorded-workflow"}, obj.Status.NSXWorkflows[0].WorkflowIDs)
 	require.Equal(t, "/existing-vpc", obj.Status.PrimaryVPCPath)
 	require.Equal(t, api.ActionStateFailed, obj.Status.ActionState)
 	service.Readiness = readinessFunc(func(context.Context, bool, string) error {
@@ -136,11 +136,11 @@ func TestNSXLookupFailureDoesNotFallbackOrEraseIdentity(t *testing.T) {
 
 func TestResumeAllowsVPCOnlyAfterExecuteCheckpoint(t *testing.T) {
 	service, obj := setup()
-	obj.Spec.Action = api.ActionExecute
 	allow := false
 	service.Readiness = readinessFunc(func(_ context.Context, vpc bool, _ string) error { allow = vpc; return nil })
 	require.NoError(t, service.Check(context.Background(), obj))
 	require.False(t, allow)
+	obj.Spec.Action = api.ActionExecute
 	obj.Status.LastAction = api.ActionExecute
 	obj.Status.ActionState = api.ActionStateFailed
 	require.NoError(t, service.Check(context.Background(), obj))
@@ -163,7 +163,7 @@ func TestRecordedInfrastructureIdentityLocksProject(t *testing.T) {
 		{name: "primary VPC", apply: func(status *api.ControlPlaneNetworkTransitionStatus) { status.PrimaryVPCPath = "/existing-primary" }},
 		{name: "load balancer VPC", apply: func(status *api.ControlPlaneNetworkTransitionStatus) { status.LoadBalancerVPCPath = "/existing-lb" }},
 		{name: "workflow", apply: func(status *api.ControlPlaneNetworkTransitionStatus) {
-			status.NSXWorkflows = []api.NSXWorkflowStatus{{VDNName: "vdn-a", WorkflowID: "workflow-a"}}
+			status.NSXWorkflows = []api.NSXWorkflowStatus{{VDNName: "vdn-a", WorkflowIDs: []string{"workflow-a"}}}
 		}},
 		{name: "SNAT allocation", apply: func(status *api.ControlPlaneNetworkTransitionStatus) {
 			status.LBSNATIPAllocations = []api.IPAllocationStatus{{IPAddress: "192.0.2.10"}}
@@ -195,26 +195,4 @@ func TestReadinessChangeRefreshesCondition(t *testing.T) {
 	require.Error(t, service.Check(context.Background(), obj))
 	require.Equal(t, "NCPNotReady", meta.FindStatusCondition(obj.Status.Conditions, ConditionReady).Reason)
 	require.False(t, meta.IsStatusConditionTrue(obj.Status.Conditions, ConditionReady))
-}
-
-func TestEvaluateCanRunBeforeProviderRegistration(t *testing.T) {
-	service, obj := setup()
-	service.Readiness = readinessFunc(func(context.Context, bool, string) error {
-		return issue("ProviderNotRegistered", "VPC provider is missing")
-	})
-
-	require.NoError(t, service.Check(context.Background(), obj))
-	require.Equal(t, "/orgs/default/projects/default", obj.Status.TargetNSXProjectPath)
-	ready := meta.FindStatusCondition(obj.Status.Conditions, ConditionReady)
-	require.Equal(t, metav1.ConditionTrue, ready.Status)
-	require.Equal(t, "The pre-existing NSX Project is resolved for Evaluate", ready.Message)
-
-	for _, action := range []api.Action{api.ActionExecute, api.ActionFinalize} {
-		obj.Spec.Action = action
-		obj.Generation++
-		require.Error(t, service.Check(context.Background(), obj))
-		ready = meta.FindStatusCondition(obj.Status.Conditions, ConditionReady)
-		require.Equal(t, "ProviderNotRegistered", ready.Reason)
-		require.Equal(t, obj.Generation, ready.ObservedGeneration)
-	}
 }

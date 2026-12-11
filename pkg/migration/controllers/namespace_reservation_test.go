@@ -24,7 +24,14 @@ import (
 	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/reservation"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/transition"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/vdnmapping"
 )
+
+type namespaceMappingFunc func(context.Context, types.UID, []vdnmapping.VDNPlan, vdnmapping.WorkflowCheckpoint) (map[string]vdnmapping.Preparation, error)
+
+func (f namespaceMappingFunc) ReconcileBatchWithCheckpoint(ctx context.Context, uid types.UID, plans []vdnmapping.VDNPlan, checkpoint vdnmapping.WorkflowCheckpoint) (map[string]vdnmapping.Preparation, error) {
+	return f(ctx, uid, plans, checkpoint)
+}
 
 func TestNamespaceControllerBlocksUnstagedWorkloadBeforeHandoff(t *testing.T) {
 	ctx := context.Background()
@@ -58,6 +65,12 @@ func TestNamespaceControllerBlocksUnstagedWorkloadBeforeHandoff(t *testing.T) {
 	handoffs := 0
 	handler := transition.NamespaceExecuteHandler{
 		Staging: reservation.StagingObserver{Reader: kube},
+		ApprovedPlans: func(context.Context, types.UID, int64) ([]vdnmapping.VDNPlan, error) {
+			return []vdnmapping.VDNPlan{{SourceName: "vdn"}}, nil
+		},
+		Mappings: namespaceMappingFunc(func(context.Context, types.UID, []vdnmapping.VDNPlan, vdnmapping.WorkflowCheckpoint) (map[string]vdnmapping.Preparation, error) {
+			return map[string]vdnmapping.Preparation{"vdn": {Ready: true}}, nil
+		}),
 		ReadState: func(context.Context, *api.NamespaceNetworkTransition) (transition.NamespaceCutoverState, error) {
 			return transition.NamespaceCutoverState{Prepared: true}, nil
 		},
@@ -74,8 +87,16 @@ func TestNamespaceControllerBlocksUnstagedWorkloadBeforeHandoff(t *testing.T) {
 	_, err := reconciler.Reconcile(ctx, request)
 	require.NoError(t, err)
 	require.Zero(t, handoffs)
-	result, err := reconciler.Reconcile(ctx, request)
-	require.NoError(t, err)
+	var result ctrl.Result
+	for i := 0; i < 5; i++ {
+		result, err = reconciler.Reconcile(ctx, request)
+		require.NoError(t, err)
+		require.NoError(t, kube.Get(ctx, request.NamespacedName, batch))
+		condition := meta.FindStatusCondition(batch.Status.Conditions, "StagedReservationsReady")
+		if condition != nil && condition.Reason == "ReservationsPending" {
+			break
+		}
+	}
 	require.Positive(t, result.RequeueAfter)
 	require.Zero(t, handoffs)
 	require.NoError(t, kube.Get(ctx, request.NamespacedName, batch))

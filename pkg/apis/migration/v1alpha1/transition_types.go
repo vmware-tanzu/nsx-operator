@@ -152,7 +152,7 @@ type TransitionStatus struct {
 	// +optional
 	// +kubebuilder:validation:Enum=Commit;Finalize
 	IrreversibleAction string `json:"irreversibleAction,omitempty"`
-	// NSXWorkflows records the exact external workflow handle for each source VDN.
+	// NSXWorkflows records the external workflow handles for each source VDN.
 	// +optional
 	// +listType=map
 	// +listMapKey=vdnName
@@ -176,18 +176,22 @@ type TransitionStatus struct {
 	OptionalInputs []OptionalInput `json:"optionalInputs,omitempty"`
 }
 
-// NSXWorkflowStatus records a resumable NSX conversion workflow for one source VDN.
+// NSXWorkflowStatus records resumable NSX conversion workflows for one source VDN.
 type NSXWorkflowStatus struct {
 	// VDNName identifies the source VSphereDistributedNetwork for this workflow.
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=256
 	VDNName string `json:"vdnName,omitempty"`
-	// WorkflowID is the persisted NSX handle used for retries, rollback, and cleanup.
+	// WorkflowIDs lists the NSX workflow handles for all backing DVPGs that
+	// required conversion. The same workflow can occur on several VDNs.
 	// +required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=256
-	WorkflowID string `json:"workflowID,omitempty"`
+	// +listType=set
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=1000
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	WorkflowIDs []string `json:"workflowIDs,omitempty"`
 }
 
 // NSXResourceName is used as both NSX resource ID and display name.
