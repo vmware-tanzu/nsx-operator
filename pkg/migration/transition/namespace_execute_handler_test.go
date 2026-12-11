@@ -93,6 +93,17 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 	require.Equal(t, "ReservationsPending", meta.FindStatusCondition(batch.Status.Conditions, "StagedReservationsReady").Reason)
 
 	require.NoError(t, kube.Delete(ctx, pod))
+	unpersisted := batch.DeepCopy()
+	unpersistedRequest := Request{Stage: Namespaces, Object: unpersisted, Action: api.ActionExecute, Generation: unpersisted.Generation, Status: &unpersisted.Status.TransitionStatus}
+	_, err = handler.Reconcile(ctx, unpersistedRequest)
+	require.NoError(t, err)
+	require.True(t, namespaceSourceValidated(unpersisted.Status.Conditions, unpersisted.Generation))
+	require.Empty(t, written, "a lost status write must never start the provider switch")
+	result, err = reconcile()
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	require.Empty(t, written, "source validation must be persisted before the first provider update")
+	require.True(t, namespaceSourceValidated(batch.Status.Conditions, batch.Generation))
 	result, err = reconcile()
 	require.NoError(t, err)
 	require.Positive(t, result.RequeueAfter)
@@ -149,6 +160,29 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 	require.True(t, meta.IsStatusConditionFalse(batch.Status.Conditions, api.ConditionNetworkProviderTransitioned))
 	require.Len(t, written, 2)
 	require.Equal(t, 1, handoffs)
+}
+
+func TestProviderChangesRejectsUncheckpointedVPC(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, netop.AddToScheme, vpc.AddToScheme} {
+		require.NoError(t, add(scheme))
+	}
+	registerProviderSupervisorNamespaces(scheme)
+	fixture := newProviderFixture("tenant")
+	fixture.supervisor.Object["spec"] = map[string]any{"networking": map[string]any{
+		"vpcNetworkConfig": map[string]any{"vpc": testTenantVPC, "sharedSubnets": []any{
+			map[string]any{"name": "workload-network", "path": testTenantVPC + "/subnets/workload", "vmDefault": "True"},
+		}},
+	}}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(fixture.objects()...).Build()
+	batch := &api.NamespaceNetworkTransition{Spec: api.NamespaceNetworkTransitionSpec{Namespaces: []string{"tenant"}}}
+	handler := NamespaceExecuteHandler{Staging: reservation.StagingObserver{Reader: kube}}
+	targets := map[string]NamespaceVPCTarget{"tenant": mappedNamespaceTarget()}
+	_, err := handler.providerChanges(t.Context(), batch, targets, false)
+	require.ErrorContains(t, err, "without a verified source checkpoint")
+	changes, err := handler.providerChanges(t.Context(), batch, targets, true)
+	require.NoError(t, err)
+	require.Empty(t, changes)
 }
 
 func TestNamespaceExecuteReadErrors(t *testing.T) {

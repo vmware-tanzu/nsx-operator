@@ -34,6 +34,14 @@ func (h NamespaceProviderRestore) Reconcile(ctx context.Context, req Request) (R
 	if err := checkNamespaceActionCheckpoint(ctx, h.Reader, batch, req.Generation, api.ActionRollback); err != nil {
 		return Result{}, err
 	}
+	var live api.NamespaceNetworkTransition
+	if err := h.Reader.Get(ctx, client.ObjectKeyFromObject(batch), &live); err != nil {
+		return Result{}, err
+	}
+	if live.Status == nil {
+		return Result{}, fmt.Errorf("namespace Rollback has no persisted status")
+	}
+	validated := namespaceSourceValidated(live.Status.Conditions, req.Generation-1) || namespaceSourceValidated(live.Status.Conditions, req.Generation-2)
 	type change struct {
 		intent namespaceProviderIntent
 		source map[string]any
@@ -44,6 +52,15 @@ func (h NamespaceProviderRestore) Reconcile(ctx context.Context, req Request) (R
 		intent, err := readNamespaceProviderIntent(ctx, h.Reader, name)
 		if err != nil {
 			return Result{}, fmt.Errorf("reading provider intent for namespace %q: %w", name, err)
+		}
+		if !validated {
+			if intent.vpc != nil {
+				return Result{}, fmt.Errorf("SupervisorNamespace %q has VPC intent without a verified source checkpoint for this Rollback", name)
+			}
+			if err := requireVDSProvider(ctx, h.Reader, name); err != nil {
+				return Result{}, fmt.Errorf("verifying untouched namespace %q: %w", name, err)
+			}
+			continue
 		}
 		source, err := retainedVDSConfiguration(ctx, h.Reader, name)
 		if err != nil {
