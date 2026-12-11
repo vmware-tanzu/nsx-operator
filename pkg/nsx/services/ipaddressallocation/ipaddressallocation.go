@@ -1,6 +1,7 @@
 package ipaddressallocation
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -9,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/logger"
@@ -18,6 +20,7 @@ import (
 )
 
 var (
+	ErrRealizationPending           = errors.New("cidr not realized yet")
 	log                             = logger.Log
 	MarkedForDelete                 = true
 	ResourceTypeIPAddressAllocation = common.ResourceTypeIPAddressAllocation
@@ -25,6 +28,7 @@ var (
 
 type IPAddressAllocationService struct {
 	common.Service
+	APIReader                client.Reader
 	ipAddressAllocationStore *IPAddressAllocationStore
 	VPCService               common.VPCServiceProvider
 	builder                  *common.PolicyTreeBuilder[*model.VpcIpAddressAllocation]
@@ -103,7 +107,7 @@ func (service *IPAddressAllocationService) CreateOrUpdateIPAddressAllocation(obj
 	unlock := service.lockAllocationUIDs(obj.UID)
 	defer unlock()
 
-	nsxIPAddressAllocation, vpcInfo, err := service.BuildIPAddressAllocation(obj, nil, restoreMode)
+	nsxIPAddressAllocation, vpcInfo, err := service.buildIPAddressAllocation(obj, nil, restoreMode)
 	if err != nil {
 		return false, err
 	}
@@ -124,6 +128,8 @@ func (service *IPAddressAllocationService) CreateOrUpdateIPAddressAllocation(obj
 	}
 
 	if existingIPAddressAllocation != nil {
+		// NSX fixes the allocation intent at creation, including an omitted intent.
+		nsxIPAddressAllocation.UsedFor = existingIPAddressAllocation.UsedFor
 		if !dnsEnabled {
 			nsxIPAddressAllocation.DnsHostname = existingIPAddressAllocation.DnsHostname
 		}
@@ -141,6 +147,11 @@ func (service *IPAddressAllocationService) CreateOrUpdateIPAddressAllocation(obj
 		// Use the existing NSX resource's id and display_name.
 		nsxIPAddressAllocation.Id = String(*existingIPAddressAllocation.Id)
 		nsxIPAddressAllocation.DisplayName = String(*existingIPAddressAllocation.DisplayName)
+	} else {
+		nsxIPAddressAllocation.UsedFor, err = service.vipIntent(obj)
+		if err != nil {
+			return false, err
+		}
 	}
 	ipAddressAllocationUpdated := common.CompareResource(IpAddressAllocationToComparable(existingIPAddressAllocation),
 		IpAddressAllocationToComparable(nsxIPAddressAllocation))
@@ -301,8 +312,14 @@ func (service *IPAddressAllocationService) Apply(nsxIPAddressAllocation *model.V
 		return errGet
 	}
 	if nsxIPAddressAllocationNew.AllocationIps == nil {
-		err := fmt.Errorf("cidr not realized yet")
-		return err
+		if errPatch != nil {
+			return errPatch
+		}
+		return ErrRealizationPending
+	}
+	// A cached allocation must not hide a failed VIP allocation update.
+	if errPatch != nil && len(nsxIPAddressAllocation.UsedFor) > 0 {
+		return errPatch
 	}
 	err := service.ipAddressAllocationStore.Apply(&nsxIPAddressAllocationNew)
 	if err != nil {
