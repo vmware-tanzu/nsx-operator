@@ -4,16 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"path"
 	"reflect"
 	"slices"
+	"time"
 
 	stderrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apitypes "k8s.io/apimachinery/pkg/types"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -77,27 +82,77 @@ func setNetworkInfoVPCStatus(client client.Client, ctx context.Context, obj clie
 	}
 }
 
-func setVPCNetworkConfigurationStatusWithLBS(ctx context.Context, client client.Client, ncName, vpcName, aviSubnetPath, nsxLBSPath, vpcPath string) error {
-	// read v1alpha1.VPCNetworkConfiguration by ncName
-	nc := &v1alpha1.VPCNetworkConfiguration{}
-	err := client.Get(ctx, apitypes.NamespacedName{Name: ncName}, nc)
-	if err != nil {
-		log.Error(err, "Failed to get VPCNetworkConfiguration", "Name", ncName)
+func setVPCNetworkConfigurationStatusWithLBS(ctx context.Context, reader client.Reader, kubeClient client.Client, ncName, vpcName, aviSubnetPath, nsxLBSPath, vpcPath string) error {
+	// Restore calls Reconcile synchronously before the workers start. A requeue
+	// result fails that restore attempt, so retry transient publication errors here.
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	backoff := wait.Backoff{Duration: 250 * time.Millisecond, Factor: 2, Jitter: 0.1, Steps: 5}
+	var lastErr error
+	err := wait.ExponentialBackoffWithContext(ctx, backoff, func(ctx context.Context) (bool, error) {
+		attemptCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		lastErr = updateVPCNetworkConfigurationLBStatus(attemptCtx, reader, kubeClient, ncName, vpcName, aviSubnetPath, nsxLBSPath, vpcPath)
+		if lastErr == nil {
+			return true, nil
+		}
+		if isRetryableLBStatusError(lastErr) {
+			return false, nil
+		}
+		return false, lastErr
+	})
+	if err == nil || lastErr == nil {
 		return err
+	}
+	if ctx.Err() != nil && !errors.Is(lastErr, ctx.Err()) {
+		return errors.Join(lastErr, ctx.Err())
+	}
+	return lastErr
+}
+
+func isRetryableLBStatusError(err error) bool {
+	return apierrors.IsConflict(err) || apierrors.IsTooManyRequests(err) ||
+		apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
+		apierrors.IsServiceUnavailable(err) || apierrors.IsInternalError(err) ||
+		utilnet.IsTimeout(err) || utilnet.IsConnectionReset(err) ||
+		utilnet.IsConnectionRefused(err) || utilnet.IsHTTP2ConnectionLost(err) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || utilnet.IsProbableEOF(err)
+}
+
+func updateVPCNetworkConfigurationLBStatus(ctx context.Context, reader client.Reader, kubeClient client.Client, ncName, vpcName, aviSubnetPath, nsxLBSPath, vpcPath string) error {
+	// Read directly from the API server on each attempt to get the latest
+	// resource version and preserve any status written by a concurrent update.
+	nc := &v1alpha1.VPCNetworkConfiguration{}
+	err := reader.Get(ctx, apitypes.NamespacedName{Name: ncName}, nc)
+	if err != nil {
+		return fmt.Errorf("get VPCNetworkConfiguration %q: %w", ncName, err)
+	}
+
+	// Preserve AVI history for the same VPC when its subnet path is unavailable.
+	if aviSubnetPath == "" && vpcPath != "" {
+		for _, vpcInfo := range nc.Status.VPCs {
+			if vpcInfo.VPCPath == vpcPath && vpcInfo.AVISESubnetPath != "" {
+				aviSubnetPath = vpcInfo.AVISESubnetPath
+				break
+			}
+		}
 	}
 
 	// There should only be one vpc info in vpc network config info although it is defined as a list.
 	// Always update vpcs[0] object
-	nc.Status.VPCs = []v1alpha1.VPCInfo{{
+	desired := []v1alpha1.VPCInfo{{
 		Name:                vpcName,
 		AVISESubnetPath:     aviSubnetPath,
 		NSXLoadBalancerPath: nsxLBSPath,
 		VPCPath:             vpcPath,
 	}}
 
-	if err := client.Status().Update(ctx, nc); err != nil {
-		log.Error(err, "Update VPCNetworkConfiguration status failed", "ncName", ncName, "vpcName", vpcName, "nc.Status.VPCs", nc.Status.VPCs)
-		return err
+	if slices.Equal(nc.Status.VPCs, desired) {
+		return nil
+	}
+	nc.Status.VPCs = desired
+	if err := kubeClient.Status().Update(ctx, nc); err != nil {
+		return fmt.Errorf("update VPCNetworkConfiguration %q LB status for VPC %q: %w", ncName, vpcName, err)
 	}
 	log.Info("Updated VPCNetworkConfiguration status", "ncName", ncName, "vpcName", vpcName, "nc.Status.VPCs", nc.Status.VPCs)
 	return nil

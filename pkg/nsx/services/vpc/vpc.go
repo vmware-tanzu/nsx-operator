@@ -7,12 +7,14 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"time"
 
 	stderrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
 
@@ -414,9 +416,11 @@ func (s *VPCService) GetDefaultSNATIP(vpc model.Vpc) (string, error) {
 	return *results.Results[0].TranslatedNetwork, nil
 }
 
-func (s *VPCService) GetAVISubnetInfo(vpc model.Vpc) (string, []string, error) {
+func (s *VPCService) GetAVISubnetInfo(ctx context.Context, vpc model.Vpc, restoreMode bool) (string, []string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
 	subnetsClient := s.NSXClient.SubnetsClient
-	statusClient := s.NSXClient.SubnetStatusClient
 	info, err := common.ParseVPCResourcePath(*vpc.Path)
 	if err != nil {
 		return "", nil, err
@@ -429,36 +433,52 @@ func (s *VPCService) GetAVISubnetInfo(vpc model.Vpc) (string, []string, error) {
 		return "", nil, err
 	}
 	path := *subnet.Path
-
-	statusList, err := statusClient.List(info.OrgID, info.ProjectID, info.VPCID, common.AVISubnetLBID)
-	err = nsxutil.TransNSXApiError(err)
+	cidrs, err := s.getAVISubnetCIDRs(ctx, info, restoreMode)
 	if err != nil {
 		log.Error(err, "Failed to read AVI subnet status", "VPC", vpc.Id)
 		return "", nil, err
 	}
-
-	if len(statusList.Results) == 0 {
-		log.Info("AVI subnet status not found", "VPC", vpc.Id)
-		return "", nil, fmt.Errorf("AVI subnet status not found for VPC %s", *vpc.Id)
-	}
-
-	var cidrs []string
-	for i := range statusList.Results {
-		if statusList.Results[i].NetworkAddress == nil {
-			log.Info("Skipping AVI subnet status result with nil NetworkAddress", "Subnet", common.AVISubnetLBID, "index", i)
-			continue
-		}
-		cidrs = append(cidrs, *statusList.Results[i].NetworkAddress)
-	}
-
-	if len(cidrs) == 0 {
-		err := fmt.Errorf("no network address found in AVI subnet status for VPC %s", *vpc.Id)
-		log.Error(err, "Subnet status does not have network address", "Subnet", common.AVISubnetLBID)
-		return "", nil, err
-	}
-
 	log.Info("Read AVI subnet properties", "Path", path, "CIDRs", cidrs)
 	return path, cidrs, nil
+}
+
+func (s *VPCService) getAVISubnetCIDRs(ctx context.Context, info common.VPCResourceInfo, restoreMode bool) ([]string, error) {
+	statusClient := s.NSXClient.SubnetStatusClient
+	backoff := wait.Backoff{Steps: 1}
+	if restoreMode {
+		// Restore runs synchronously. Wait for status without re-reading the subnet.
+		// Five queries allow 15 seconds of backoff between successful empty reads.
+		backoff = wait.Backoff{Duration: time.Second, Factor: 2, Steps: 5}
+	}
+	var cidrs []string
+	err := wait.ExponentialBackoffWithContext(ctx, backoff, func(context.Context) (bool, error) {
+		statusList, err := statusClient.List(info.OrgID, info.ProjectID, info.VPCID, common.AVISubnetLBID)
+		if err = nsxutil.TransNSXApiError(err); err != nil {
+			return false, err
+		}
+		if len(statusList.Results) == 0 {
+			return false, nil
+		}
+		cidrs = cidrs[:0]
+		for i := range statusList.Results {
+			if statusList.Results[i].NetworkAddress == nil {
+				log.Info("Skipping AVI subnet status result with nil NetworkAddress", "Subnet", common.AVISubnetLBID, "index", i)
+				continue
+			}
+			cidrs = append(cidrs, *statusList.Results[i].NetworkAddress)
+		}
+		if len(cidrs) == 0 {
+			return false, fmt.Errorf("no network address found in AVI subnet status for VPC %s", info.VPCID)
+		}
+		return true, nil
+	})
+	if err != nil {
+		if wait.Interrupted(err) {
+			return nil, fmt.Errorf("AVI subnet status is not ready for VPC %s: %w", info.VPCID, err)
+		}
+		return nil, fmt.Errorf("read AVI subnet status for VPC %s: %w", info.VPCID, err)
+	}
+	return cidrs, nil
 }
 
 // GetNSXLBSNATIPsForTepLessVPC fetches the VPC service IPs for a TEP-less VPC.
