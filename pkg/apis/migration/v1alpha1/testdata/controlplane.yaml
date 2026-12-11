@@ -38,7 +38,7 @@ status:
   targetLBProvider: "NSX_LB"
   nsxWorkflows:
   - vdnName: "vdn-source-1"
-    workflowID: "wf-infra-dvs10"
+    workflowIDs: ["wf-infra-dvs10"]
   targetNSXProjectPath: "/orgs/default/projects/proj-vcfa-org-01"
   primaryVPCPath: "/orgs/default/projects/proj-vcfa-org-01/vpcs/vpc-primary"
   loadBalancerVPCPath: "/orgs/default/projects/proj-vcfa-org-01/vpcs/vpc-lb"

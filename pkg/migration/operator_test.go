@@ -142,7 +142,7 @@ func TestRegisteredCommitResumesWithoutNamespaceAfterCheckpoint(t *testing.T) {
 		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
 			LastAction: api.ActionCommit, ActionState: api.ActionStateRunning, ActionGeneration: 2, ObservedGeneration: 2,
 			Phase: api.PhaseCommitting, IrreversibleAction: string(api.ActionCommit),
-			NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "network", WorkflowID: "workflow"}},
+			NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "network", WorkflowIDs: []string{"workflow"}}},
 		}},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(batch).WithObjects(batch).Build()
@@ -157,7 +157,7 @@ func TestRegisteredCommitResumesWithoutNamespaceAfterCheckpoint(t *testing.T) {
 
 	// Before the irreversible checkpoint, a missing member must still block Commit.
 	infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 1}, Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, Phase: api.PhaseInfraTransitionComplete, Conditions: []metav1.Condition{{Type: api.ConditionInfraTransitionComplete, Status: metav1.ConditionTrue, ObservedGeneration: 1}}}}}
-	before := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "before", Generation: 2}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionCommit}, Namespaces: []string{"missing"}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionCommit, ActionState: api.ActionStateRunning, ActionGeneration: 2, ObservedGeneration: 2, Phase: api.PhaseCommitting, NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "network", WorkflowID: "workflow"}}}}}
+	before := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "before", Generation: 2}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionCommit}, Namespaces: []string{"missing"}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionCommit, ActionState: api.ActionStateRunning, ActionGeneration: 2, ObservedGeneration: 2, Phase: api.PhaseCommitting, NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "network", WorkflowIDs: []string{"workflow"}}}}}}
 	require.NoError(t, c.Create(ctx, infra))
 	require.NoError(t, c.Create(ctx, before))
 	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "before"}})

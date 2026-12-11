@@ -389,11 +389,11 @@ spec:
                 - name
                 x-kubernetes-list-type: map
               nsxWorkflows:
-                description: NSXWorkflows records the exact external workflow handle
-                  for each source VDN.
+                description: NSXWorkflows records the external workflow handles for
+                  each source VDN.
                 items:
-                  description: NSXWorkflowStatus records a resumable NSX conversion
-                    workflow for one source VDN.
+                  description: NSXWorkflowStatus records resumable NSX conversion
+                    workflows for one source VDN.
                   properties:
                     vdnName:
                       description: VDNName identifies the source VSphereDistributedNetwork
@@ -401,15 +401,21 @@ spec:
                       maxLength: 256
                       minLength: 1
                       type: string
-                    workflowID:
-                      description: WorkflowID is the persisted NSX handle used for
-                        retries, rollback, and cleanup.
-                      maxLength: 256
-                      minLength: 1
-                      type: string
+                    workflowIDs:
+                      description: |-
+                        WorkflowIDs lists the NSX workflow handles for all backing DVPGs that
+                        required conversion. The same workflow can occur on several VDNs.
+                      items:
+                        maxLength: 256
+                        minLength: 1
+                        type: string
+                      maxItems: 1000
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-type: set
                   required:
                   - vdnName
-                  - workflowID
+                  - workflowIDs
                   type: object
                 maxItems: 1000
                 type: array

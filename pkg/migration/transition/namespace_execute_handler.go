@@ -7,23 +7,29 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	nsxapierrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	utilnet "k8s.io/apimachinery/pkg/util/net"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/reservation"
+	migrationstatus "github.com/vmware-tanzu/nsx-operator/pkg/migration/status"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/vdnmapping"
 	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
 )
 
-// NamespaceCutoverState comes from the live fabric/mapping and provider
-// reconcilers. Frontend is their verified shared LB VPC and frontend IPBlock.
+// NamespaceCutoverState is read from live fabric and provider state. Frontend
+// identifies the verified shared LB VPC and frontend IPBlock.
 type NamespaceCutoverState struct {
+	// Prepared means the target fabric is ready for DVPG conversion.
 	Prepared bool
 	// Targets contains the approved VPC and Subnet mappings for each member.
 	// Preparation must verify these mappings before allowing the first provider write.
@@ -31,12 +37,22 @@ type NamespaceCutoverState struct {
 	Frontend reservation.VIPFrontend
 }
 
+type NamespaceMappingPreparer interface {
+	ReconcileBatchWithCheckpoint(context.Context, types.UID, []vdnmapping.VDNPlan, vdnmapping.WorkflowCheckpoint) (map[string]vdnmapping.Preparation, error)
+}
+
 const namespaceSourceValidatedCondition = "NamespaceSourceValidated"
 
 // NamespaceExecuteHandler gates the provider intent on staged reservations and
 // gates workload cutover on the effective configuration published by Net Operator.
 type NamespaceExecuteHandler struct {
-	Staging   reservation.StagingObserver
+	Staging reservation.StagingObserver
+	// ApprovedPlans reads the immutable snapshot approved for a transition UID
+	// and Evaluate generation. The source must fail if that exact approval is
+	// unavailable. It must never regenerate the plan from live inventory.
+	ApprovedPlans func(ctx context.Context, transitionUID types.UID, evaluateGeneration int64) ([]vdnmapping.VDNPlan, error)
+	Mappings      NamespaceMappingPreparer
+	// ReadState reads current fabric readiness and provider switch progress.
 	ReadState func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error)
 	Writer    client.Writer
 	Cutover   Handler
@@ -50,13 +66,14 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 	if len(batch.Spec.Namespaces) == 0 || batch.UID == "" || batch.Status == nil {
 		return Result{}, fmt.Errorf("namespace Execute requires a live batch UID, namespace scope, and status")
 	}
-	if h.Staging.Reader == nil || h.ReadState == nil || h.Writer == nil || h.Cutover == nil {
+	if h.Staging.Reader == nil || h.ApprovedPlans == nil || h.Mappings == nil || h.ReadState == nil || h.Writer == nil || h.Cutover == nil {
 		return Result{}, fmt.Errorf("namespace Execute requires live staging, preparation, and provider-switch collaborators")
 	}
 	if meta.IsStatusConditionTrue(req.Status.Conditions, api.ConditionNetworkProviderTransitioned) {
 		setNamespaceProviderCondition(req, metav1.ConditionFalse, "ProviderVerificationPending", "Rechecking namespace provider configuration")
 	}
-	if err := h.checkExecuteCheckpoint(ctx, batch, req.Generation); err != nil {
+	live, err := h.readExecuteCheckpoint(ctx, batch, req.Generation)
+	if err != nil {
 		return reservationReadError(req, "ExecuteCheckpointCheckFailed", "Could not read or verify the Execute checkpoint", err)
 	}
 	state, err := h.ReadState(ctx, batch)
@@ -64,21 +81,29 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 		return reservationReadError(req, "PreparationCheckFailed", "Could not verify provider and preparation state",
 			fmt.Errorf("verifying provider and preparation state: %w", err))
 	}
-	if !state.Prepared && len(state.Targets) == 0 {
+	if len(state.Targets) == 0 {
+		if state.Prepared {
+			if _, err := h.prepareMappings(ctx, batch, req.Generation); err != nil {
+				return reservationReadError(req, "PreparationCheckFailed", "Could not prepare VDN mappings", err)
+			}
+		}
 		return reservationWait(req, "PreparationPending", "Waiting for target fabric and VDN mappings"), nil
 	}
-	var live api.NamespaceNetworkTransition
-	if err := h.Staging.Reader.Get(ctx, client.ObjectKeyFromObject(batch), &live); err != nil {
-		return reservationReadError(req, "ExecuteCheckpointCheckFailed", "Could not read the source checkpoint", err)
-	}
-	validated := live.Status != nil && namespaceSourceValidated(live.Status.Conditions, req.Generation)
+	validated := namespaceSourceValidated(live.Conditions, req.Generation)
 	changes, err := h.providerChanges(ctx, batch, state.Targets, validated)
 	if err != nil {
 		return namespaceProviderError(req, "ProviderIntentCheckFailed", err)
 	}
 	if len(changes) != 0 {
 		if !state.Prepared {
-			return reservationWait(req, "PreparationPending", "Waiting for target fabric and VDN mappings"), nil
+			return reservationWait(req, "PreparationPending", "Waiting for target fabric"), nil
+		}
+		ready, err := h.prepareMappings(ctx, batch, req.Generation)
+		if err != nil {
+			return reservationReadError(req, "PreparationCheckFailed", "Could not prepare VDN mappings", err)
+		}
+		if !ready {
+			return reservationWait(req, "PreparationPending", "Waiting for verified VDN mappings and workflow checkpoints"), nil
 		}
 		observer := h.Staging
 		observer.Frontend = state.Frontend
@@ -112,18 +137,15 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 	if state.Frontend.VPCPath == "" {
 		return namespaceProviderWait(req, "Waiting for the shared load balancer VPC path"), nil
 	}
+	if err := h.checkHandoffCheckpoint(ctx, batch, req.Generation); err != nil {
+		return reservationReadError(req, "ExecuteCheckpointCheckFailed", "Could not read or verify the Execute checkpoint", err)
+	}
 	if !validated {
-		if err := h.checkExecuteCheckpoint(ctx, batch, req.Generation); err != nil {
-			return reservationReadError(req, "ExecuteCheckpointCheckFailed", "Could not read or verify the Execute checkpoint", err)
-		}
 		meta.SetStatusCondition(&req.Status.Conditions, metav1.Condition{Type: namespaceSourceValidatedCondition, Status: metav1.ConditionTrue,
 			Reason: "SourceVerified", Message: "Every namespace has verified VDS intent and retained Networks", ObservedGeneration: req.Generation})
 		return namespaceProviderWait(req, "Saving the verified namespace source state before provider changes"), nil
 	}
 	if len(changes) != 0 {
-		if err := h.checkExecuteCheckpoint(ctx, batch, req.Generation); err != nil {
-			return reservationReadError(req, "ExecuteCheckpointCheckFailed", "Could not read or verify the Execute checkpoint", err)
-		}
 		meta.SetStatusCondition(&req.Status.Conditions, metav1.Condition{Type: "StagedReservationsReady", Status: metav1.ConditionTrue,
 			Reason: "ReservationsVerified", Message: "All discovered source addresses have ready staged reservations", ObservedGeneration: req.Generation})
 		for _, change := range changes {
@@ -138,7 +160,7 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 			if err := requireVDSProvider(ctx, h.Staging.Reader, name); err != nil {
 				return namespaceProviderError(req, "ProviderIntentCheckFailed", fmt.Errorf("verifying the source provider for namespace %q: %w", name, err))
 			}
-			if err := h.checkExecuteCheckpoint(ctx, batch, req.Generation); err != nil {
+			if err := h.checkHandoffCheckpoint(ctx, batch, req.Generation); err != nil {
 				return reservationReadError(req, "ExecuteCheckpointCheckFailed", "Could not read or verify the Execute checkpoint", err)
 			}
 			if err := change.applyVPC(ctx, h.Writer, state.Targets[name]); err != nil {
@@ -152,7 +174,7 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 			return namespaceProviderError(req, "ProviderReadFailed", fmt.Errorf("namespace %s: %w", namespace, err))
 		}
 	}
-	if err := h.checkExecuteCheckpoint(ctx, batch, req.Generation); err != nil {
+	if err := h.checkHandoffCheckpoint(ctx, batch, req.Generation); err != nil {
 		return namespaceProviderError(req, "ExecuteCheckpointCheckFailed", err)
 	}
 	setNamespaceProviderCondition(req, metav1.ConditionTrue, "ProviderVerified", "All namespaces have the effective VPC and legacy VDS provider pair")
@@ -206,26 +228,131 @@ func namespaceSourceValidated(conditions []metav1.Condition, generation int64) b
 	return condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == generation
 }
 
+func (h NamespaceExecuteHandler) prepareMappings(ctx context.Context, batch *api.NamespaceNetworkTransition, generation int64) (bool, error) {
+	if generation <= 1 || batch.Status == nil {
+		return false, fmt.Errorf("namespace Execute requires a preceding Evaluate generation and status")
+	}
+	preparation := meta.FindStatusCondition(batch.Status.Conditions, workflowPlanCondition)
+	if preparation == nil {
+		setWorkflowPlanCheckpoint(&batch.Status.TransitionStatus, generation, false)
+		return false, nil
+	}
+	if preparation.ObservedGeneration != generation {
+		return false, fmt.Errorf("namespace Execute has a stale mapping checkpoint for generation %d", preparation.ObservedGeneration)
+	}
+	// Admission requires a current, successful Evaluate before the Execute
+	// action change advances the generation. That identifies the approval.
+	plans, err := h.ApprovedPlans(ctx, batch.UID, generation-1)
+	if err != nil {
+		return false, fmt.Errorf("reading approved VDN plans for transition %s at Evaluate generation %d: %w", batch.UID, generation-1, err)
+	}
+	if len(plans) == 0 || len(plans) > 1000 {
+		return false, fmt.Errorf("namespace Execute requires 1 to 1000 approved VDN plans")
+	}
+	currentIDs, err := vdnWorkflowIDs(batch.Status.NSXWorkflows)
+	if err != nil {
+		return false, err
+	}
+	wasVerified := preparation.Status == metav1.ConditionTrue
+	persisted := sets.New(currentIDs...)
+	known := persisted.Clone()
+	checkpoint := func(id string) (bool, error) {
+		if id == "" || len(id) > 256 {
+			return false, fmt.Errorf("invalid NSX workflow ID %q", id)
+		}
+		if persisted.Has(id) {
+			status, err := h.readExecuteCheckpoint(ctx, batch, generation)
+			if err != nil {
+				return false, err
+			}
+			live := meta.FindStatusCondition(status.Conditions, workflowPlanCondition)
+			liveIDs, err := vdnWorkflowIDs(status.NSXWorkflows)
+			if err != nil {
+				return false, err
+			}
+			if live == nil || live.ObservedGeneration != generation || !slices.Contains(liveIDs, id) {
+				return false, fmt.Errorf("workflow %q has no live preparation checkpoint for generation %d", id, generation)
+			}
+			return true, nil
+		}
+		if known.Has(id) {
+			return false, nil
+		}
+		if wasVerified {
+			return false, fmt.Errorf("workflow %q was not recorded in verified namespace preparation", id)
+		}
+		if len(known) >= 1000 {
+			return false, fmt.Errorf("namespace Execute exceeds the workflow limit")
+		}
+		known.Insert(id)
+		return false, nil
+	}
+	results, err := h.Mappings.ReconcileBatchWithCheckpoint(ctx, batch.UID, plans, checkpoint)
+	allReady := true
+	reported := persisted.Clone()
+	for _, plan := range plans {
+		result := results[plan.SourceName]
+		allReady = allReady && result.Ready
+		ids := sets.New[string]()
+		for _, id := range result.WorkflowIDs {
+			if known.Has(id) {
+				ids.Insert(id)
+				reported.Insert(id)
+			}
+		}
+		if len(ids) != 0 {
+			err = errors.Join(err, migrationstatus.RecordWorkflow(&batch.Status.TransitionStatus, api.NSXWorkflowStatus{
+				VDNName: plan.SourceName, WorkflowIDs: sets.List(ids),
+			}))
+		}
+	}
+	if !reported.IsSuperset(known) {
+		err = errors.Join(err, fmt.Errorf("namespace workflow checkpoint is missing source VDNs for %v", sets.List(known.Difference(reported))))
+	}
+	ready := err == nil && allReady && len(known) == len(persisted)
+	// Live readiness still gates each pending switch. Retain the durable
+	// proof required to resume an accepted switch if a later read fails.
+	setWorkflowPlanCheckpoint(&batch.Status.TransitionStatus, generation, wasVerified || ready)
+	return wasVerified && ready, err
+}
+
 // The admission webhooks enforce protection from the existing Execute state.
 // Verify the durable checkpoint on which permitted controller writes depend.
-func (h NamespaceExecuteHandler) checkExecuteCheckpoint(ctx context.Context, batch *api.NamespaceNetworkTransition, generation int64) error {
-	return checkNamespaceActionCheckpoint(ctx, h.Staging.Reader, batch, generation, api.ActionExecute)
+func (h NamespaceExecuteHandler) checkHandoffCheckpoint(ctx context.Context, batch *api.NamespaceNetworkTransition, generation int64) error {
+	status, err := h.readExecuteCheckpoint(ctx, batch, generation)
+	if err != nil {
+		return err
+	}
+	preparation := meta.FindStatusCondition(status.Conditions, workflowPlanCondition)
+	if preparation == nil || preparation.ObservedGeneration != generation || preparation.Status != metav1.ConditionTrue {
+		return fmt.Errorf("namespace Execute cannot hand off cutover without a live verified VDN checkpoint for generation %d", generation)
+	}
+	return nil
+}
+
+func (h NamespaceExecuteHandler) readExecuteCheckpoint(ctx context.Context, batch *api.NamespaceNetworkTransition, generation int64) (*api.NamespaceNetworkTransitionStatus, error) {
+	return readNamespaceActionCheckpoint(ctx, h.Staging.Reader, batch, generation, api.ActionExecute)
 }
 
 func checkNamespaceActionCheckpoint(ctx context.Context, reader client.Reader, batch *api.NamespaceNetworkTransition, generation int64, action api.Action) error {
+	_, err := readNamespaceActionCheckpoint(ctx, reader, batch, generation, action)
+	return err
+}
+
+func readNamespaceActionCheckpoint(ctx context.Context, reader client.Reader, batch *api.NamespaceNetworkTransition, generation int64, action api.Action) (*api.NamespaceNetworkTransitionStatus, error) {
 	var current api.NamespaceNetworkTransition
 	if err := reader.Get(ctx, client.ObjectKeyFromObject(batch), &current); err != nil {
-		return err
+		return nil, err
 	}
 	if current.UID != batch.UID || current.Generation != generation || current.Spec.Action != action || !current.DeletionTimestamp.IsZero() {
-		return fmt.Errorf("namespace %s request %s changed before provider handoff", action, batch.Name)
+		return nil, fmt.Errorf("namespace %s request %s changed before provider handoff", action, batch.Name)
 	}
 	status := current.Status
 	if status == nil || status.LastAction != action || status.ActionGeneration != generation || status.ObservedGeneration != generation || status.IrreversibleAction != "" ||
 		(status.ActionState != api.ActionStateRunning && status.ActionState != api.ActionStateFailed) {
-		return fmt.Errorf("namespace %s request %s has no active checkpoint for generation %d", action, batch.Name, generation)
+		return nil, fmt.Errorf("namespace %s request %s has no active checkpoint for generation %d", action, batch.Name, generation)
 	}
-	return nil
+	return status, nil
 }
 
 func reservationWait(req Request, reason, message string) Result {

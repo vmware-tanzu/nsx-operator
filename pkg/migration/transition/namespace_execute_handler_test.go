@@ -19,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -26,8 +27,15 @@ import (
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/reservation"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/vdnmapping"
 	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
 )
+
+type batchMappingFunc func(context.Context, types.UID, []vdnmapping.VDNPlan, vdnmapping.WorkflowCheckpoint) (map[string]vdnmapping.Preparation, error)
+
+func (f batchMappingFunc) ReconcileBatchWithCheckpoint(ctx context.Context, uid types.UID, plans []vdnmapping.VDNPlan, checkpoint vdnmapping.WorkflowCheckpoint) (map[string]vdnmapping.Preparation, error) {
+	return f(ctx, uid, plans, checkpoint)
+}
 
 func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) {
 	ctx := t.Context()
@@ -42,6 +50,8 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 	batch.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
 		LastAction: api.ActionExecute, ActionGeneration: 2, ObservedGeneration: 2, ActionState: api.ActionStateRunning,
 	}}
+	plans := []vdnmapping.VDNPlan{{SourceName: "vdn"}}
+	setWorkflowPlanCheckpoint(&batch.Status.TransitionStatus, batch.Generation, true)
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "tenant", UID: "pod-uid"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.10"}}
 	tenant := newProviderFixture("tenant")
@@ -68,6 +78,12 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 	handler := NamespaceExecuteHandler{
 		Staging: reservation.StagingObserver{Reader: kube},
 		Writer:  kube,
+		ApprovedPlans: func(context.Context, types.UID, int64) ([]vdnmapping.VDNPlan, error) {
+			return plans, nil
+		},
+		Mappings: batchMappingFunc(func(context.Context, types.UID, []vdnmapping.VDNPlan, vdnmapping.WorkflowCheckpoint) (map[string]vdnmapping.Preparation, error) {
+			return map[string]vdnmapping.Preparation{"vdn": {Ready: true}}, nil
+		}),
 		ReadState: func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error) {
 			return state, nil
 		},
@@ -185,6 +201,93 @@ func TestProviderChangesRejectsUncheckpointedVPC(t *testing.T) {
 	require.Empty(t, changes)
 }
 
+func TestNamespaceExecuteCheckpointsGroupedWorkflowsBeforeUsingThem(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	plans := []vdnmapping.VDNPlan{{SourceName: "first"}, {SourceName: "second"}}
+	batch := &api.NamespaceNetworkTransition{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch", UID: "batch-uid", Generation: 2},
+		Status: &api.NamespaceNetworkTransitionStatus{
+			TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionGeneration: 2, ObservedGeneration: 2, ActionState: api.ActionStateRunning},
+		},
+	}
+	batch.Spec.Action = api.ActionExecute
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(batch).WithObjects(batch).Build()
+	calls, approvalReads := 0, 0
+	var approvalErr error
+	h := NamespaceExecuteHandler{
+		Staging: reservation.StagingObserver{Reader: kube},
+		ApprovedPlans: func(_ context.Context, uid types.UID, evaluateGeneration int64) ([]vdnmapping.VDNPlan, error) {
+			require.Equal(t, batch.UID, uid)
+			require.EqualValues(t, 1, evaluateGeneration)
+			approvalReads++
+			return plans, approvalErr
+		},
+		Mappings: batchMappingFunc(func(_ context.Context, uid types.UID, _ []vdnmapping.VDNPlan, checkpoint vdnmapping.WorkflowCheckpoint) (map[string]vdnmapping.Preparation, error) {
+			calls++
+			require.Equal(t, batch.UID, uid)
+			first, err := checkpoint("shared-workflow")
+			require.NoError(t, err)
+			second, err := checkpoint("shared-workflow")
+			require.NoError(t, err)
+			require.Equal(t, calls > 1, first, "a workflow must be in the prior status before use")
+			require.Equal(t, first, second)
+			extra, err := checkpoint("extra-workflow")
+			require.NoError(t, err)
+			require.Equal(t, first, extra)
+			return map[string]vdnmapping.Preparation{
+				"first":  {Ready: first && extra, WorkflowIDs: map[string]string{"dvpg-a": "shared-workflow", "dvpg-b": "extra-workflow"}},
+				"second": {Ready: second, WorkflowIDs: map[string]string{"dvpg-a": "shared-workflow"}},
+			}, nil
+		}),
+	}
+	ready, err := h.prepareMappings(ctx, batch, 2)
+	require.NoError(t, err)
+	require.False(t, ready)
+	require.Zero(t, calls, "the readiness condition must be persisted before mapping calls")
+	require.NoError(t, kube.Status().Update(ctx, batch))
+	for i := range 3 {
+		ready, err := h.prepareMappings(ctx, batch, 2)
+		require.NoError(t, err)
+		require.Equal(t, i == 2, ready)
+		ids, readErr := vdnWorkflowIDs(batch.Status.NSXWorkflows)
+		require.NoError(t, readErr)
+		require.Equal(t, []string{"extra-workflow", "shared-workflow"}, ids)
+		require.ElementsMatch(t, []api.NSXWorkflowStatus{
+			{VDNName: "first", WorkflowIDs: []string{"extra-workflow", "shared-workflow"}},
+			{VDNName: "second", WorkflowIDs: []string{"shared-workflow"}},
+		}, batch.Status.NSXWorkflows)
+		require.Equal(t, i > 0, meta.IsStatusConditionTrue(batch.Status.Conditions, workflowPlanCondition))
+		require.NoError(t, kube.Status().Update(ctx, batch))
+	}
+
+	h.Mappings = batchMappingFunc(func(_ context.Context, _ types.UID, _ []vdnmapping.VDNPlan, checkpoint vdnmapping.WorkflowCheckpoint) (map[string]vdnmapping.Preparation, error) {
+		persisted, err := checkpoint("untracked-workflow")
+		require.False(t, persisted)
+		return nil, err
+	})
+	_, err = h.prepareMappings(ctx, batch, 2)
+	require.ErrorContains(t, err, "not recorded in verified namespace preparation")
+	ids, readErr := vdnWorkflowIDs(batch.Status.NSXWorkflows)
+	require.NoError(t, readErr)
+	require.Equal(t, []string{"extra-workflow", "shared-workflow"}, ids)
+	require.True(t, meta.IsStatusConditionTrue(batch.Status.Conditions, workflowPlanCondition))
+
+	approvalErr = errors.New("approved snapshot is unavailable")
+	h.Mappings = batchMappingFunc(func(context.Context, types.UID, []vdnmapping.VDNPlan, vdnmapping.WorkflowCheckpoint) (map[string]vdnmapping.Preparation, error) {
+		t.Fatal("mapping preparation must wait for the exact approved snapshot")
+		return nil, nil
+	})
+	_, err = h.prepareMappings(ctx, batch, 2)
+	require.ErrorIs(t, err, approvalErr)
+	require.Equal(t, 3, calls)
+	require.Equal(t, 5, approvalReads, "each preparation retry must use the same approval key")
+	ids, readErr = vdnWorkflowIDs(batch.Status.NSXWorkflows)
+	require.NoError(t, readErr)
+	require.Equal(t, []string{"extra-workflow", "shared-workflow"}, ids)
+}
+
 func TestNamespaceExecuteReadErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -213,6 +316,7 @@ func TestNamespaceExecuteReadErrors(t *testing.T) {
 			batch.Spec.Action = api.ActionExecute
 			batch.Spec.Namespaces = []string{"tenant"}
 			status := &api.TransitionStatus{LastAction: api.ActionExecute, ActionGeneration: 2, ObservedGeneration: 2, ActionState: api.ActionStateRunning}
+			setWorkflowPlanCheckpoint(status, batch.Generation, true)
 			batch.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: *status}
 			checkpoints := 0
 			registerProviderSupervisorNamespaces(scheme)
@@ -244,6 +348,12 @@ func TestNamespaceExecuteReadErrors(t *testing.T) {
 				}).Build()
 			handler := NamespaceExecuteHandler{
 				Staging: reservation.StagingObserver{Reader: kube},
+				ApprovedPlans: func(context.Context, types.UID, int64) ([]vdnmapping.VDNPlan, error) {
+					return []vdnmapping.VDNPlan{{SourceName: "vdn"}}, nil
+				},
+				Mappings: batchMappingFunc(func(context.Context, types.UID, []vdnmapping.VDNPlan, vdnmapping.WorkflowCheckpoint) (map[string]vdnmapping.Preparation, error) {
+					return map[string]vdnmapping.Preparation{"vdn": {Ready: true}}, nil
+				}),
 				ReadState: func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error) {
 					return NamespaceCutoverState{Prepared: true, Frontend: reservation.VIPFrontend{VPCPath: testLBVPC},
 						Targets: map[string]NamespaceVPCTarget{"tenant": mappedNamespaceTarget()}}, tc.preparation

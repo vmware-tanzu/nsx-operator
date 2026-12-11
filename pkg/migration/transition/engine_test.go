@@ -31,7 +31,7 @@ func TestInputDiagnosticsGeneration(t *testing.T) {
 					ObservedGeneration: 1,
 					RequiredInputs:     []api.RequiredInput{{FieldName: "dhcp", Description: "Supply DHCP configuration"}},
 					OptionalInputs:     []api.OptionalInput{{FieldName: "tgwName", Description: "Optional TGW name"}},
-					NSXWorkflows:       []api.NSXWorkflowStatus{{VDNName: "source", WorkflowID: "retained"}},
+					NSXWorkflows:       []api.NSXWorkflowStatus{{VDNName: "source", WorkflowIDs: []string{"retained"}}},
 				}
 				if entry == "dispatcher" {
 					engine := Engine{Enabled: true}
@@ -48,7 +48,7 @@ func TestInputDiagnosticsGeneration(t *testing.T) {
 					require.Empty(t, status.RequiredInputs)
 					require.Empty(t, status.OptionalInputs)
 				}
-				require.Equal(t, "retained", status.NSXWorkflows[0].WorkflowID)
+				require.Equal(t, []string{"retained"}, status.NSXWorkflows[0].WorkflowIDs)
 			})
 		}
 	}
@@ -121,7 +121,7 @@ func TestEngineProgressAndRestart(t *testing.T) {
 				return Result{Outcome: OutcomeCheckpointIrreversible}, nil
 			}
 			calls++
-			req.Status.NSXWorkflows = []api.NSXWorkflowStatus{{VDNName: "dvs-1", WorkflowID: "persisted-workflow"}}
+			req.Status.NSXWorkflows = []api.NSXWorkflowStatus{{VDNName: "dvs-1", WorkflowIDs: []string{"persisted-workflow"}}}
 			return Result{Outcome: OutcomeSucceeded}, nil
 		})
 		request := Request{Stage: Infrastructure, Action: action, Generation: int64(i + 1), Status: status}
@@ -151,7 +151,7 @@ func TestEngineProgressAndRestart(t *testing.T) {
 		_, err = restarted.Reconcile(ctx, request)
 		require.NoError(t, err)
 		require.Equal(t, i+1, calls)
-		require.Equal(t, "persisted-workflow", status.NSXWorkflows[0].WorkflowID)
+		require.Equal(t, []string{"persisted-workflow"}, status.NSXWorkflows[0].WorkflowIDs)
 	}
 }
 
@@ -446,7 +446,7 @@ func TestNamespaceCommitRecovery(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Equal(t, "Completed", status.Phase)
-	status.NSXWorkflows = []api.NSXWorkflowStatus{{VDNName: "dvs-1", WorkflowID: "workflow-1"}, {VDNName: "dvs-2", WorkflowID: "workflow-2"}}
+	status.NSXWorkflows = []api.NSXWorkflowStatus{{VDNName: "dvs-1", WorkflowIDs: []string{"workflow-1"}}, {VDNName: "dvs-2", WorkflowIDs: []string{"workflow-2"}}}
 	request.Action, request.Generation = api.ActionCommit, 5
 	calls := 0
 	failure := errors.New("second workflow deletion failed")
@@ -457,7 +457,7 @@ func TestNamespaceCommitRecovery(t *testing.T) {
 		calls++
 		require.Equal(t, "Committing", req.Status.Phase)
 		require.Equal(t, api.ActionCommit, req.Status.LastAction)
-		require.Equal(t, "workflow-2", req.Status.NSXWorkflows[1].WorkflowID)
+		require.Equal(t, []string{"workflow-2"}, req.Status.NSXWorkflows[1].WorkflowIDs)
 		if calls == 1 {
 			return Result{}, failure
 		}
@@ -606,7 +606,7 @@ func TestInfrastructureRollbackRejectedWithoutChangingCheckpoints(t *testing.T) 
 		for _, state := range []api.ActionState{api.ActionStateRunning, api.ActionStateFailed, api.ActionStateSucceeded} {
 			t.Run(string(last)+"/"+string(state), func(t *testing.T) {
 				status := &api.TransitionStatus{LastAction: last, ActionState: state, ActionGeneration: 4,
-					NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "source", WorkflowID: "workflow"}}}
+					NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "source", WorkflowIDs: []string{"workflow"}}}}
 				if last == api.ActionFinalize {
 					status.IrreversibleAction = string(api.ActionFinalize)
 				}
@@ -643,7 +643,7 @@ func TestInfrastructureForwardRecoveryAfterRestart(t *testing.T) {
 	for _, action := range []api.Action{api.ActionEvaluate, api.ActionExecute, api.ActionFinalize} {
 		t.Run(string(action), func(t *testing.T) {
 			status := &api.TransitionStatus{LastAction: action, ActionState: api.ActionStateFailed, ActionGeneration: 3,
-				NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "source", WorkflowID: "existing-workflow"}}}
+				NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "source", WorkflowIDs: []string{"existing-workflow"}}}}
 			if action == api.ActionFinalize {
 				status.IrreversibleAction = string(action)
 			}

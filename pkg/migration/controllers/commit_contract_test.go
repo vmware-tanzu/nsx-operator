@@ -40,7 +40,7 @@ func TestIrreversibleRecoveryAcrossStatusFailures(t *testing.T) {
 			if stage == transition.Infrastructure {
 				action, active, complete = api.ActionFinalize, "Finalizing", "Finalized"
 			}
-			workflows := []api.NSXWorkflowStatus{{VDNName: "network-a", WorkflowID: "workflow-a"}, {VDNName: "network-b", WorkflowID: "workflow-b"}}
+			workflows := []api.NSXWorkflowStatus{{VDNName: "network-a", WorkflowIDs: []string{"workflow-a"}}, {VDNName: "network-b", WorkflowIDs: []string{"workflow-b"}}}
 			initial := api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 4, NSXWorkflows: workflows}
 			var obj client.Object = &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 5}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: action}, Namespaces: []string{"tenant"}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: initial}}
 			if stage == transition.Infrastructure {
@@ -92,13 +92,13 @@ func TestIrreversibleRecoveryAcrossStatusFailures(t *testing.T) {
 				}
 				require.Equal(t, string(action), persisted.IrreversibleAction, "checkpoint must be stored before any deletion")
 				for _, w := range req.Status.NSXWorkflows {
-					if deletions[w.WorkflowID] > 0 {
+					if deletions[w.WorkflowIDs[0]] > 0 {
 						continue
 					}
-					if w.WorkflowID == "workflow-b" && failSecond {
+					if w.WorkflowIDs[0] == "workflow-b" && failSecond {
 						return transition.Result{}, deleteFailure
 					}
-					deletions[w.WorkflowID]++
+					deletions[w.WorkflowIDs[0]]++
 				}
 				return transition.Result{Outcome: transition.OutcomeSucceeded}, nil
 			})

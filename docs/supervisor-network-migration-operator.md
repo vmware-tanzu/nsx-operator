@@ -457,7 +457,7 @@ bounds, unknown VDNs and conflicts between batches, belong to the concrete
 handlers, which have not shipped.
 
 `status.nsxWorkflows` is a map list keyed by `vdnName`, retaining the exact
-`workflowID` for recovery. This branch reports `InfraTransitionComplete` and the
+`workflowIDs` for recovery. This branch reports `InfraTransitionComplete` and the
 matching condition for infrastructure execution, and `Completed` for Namespace
 execution. Infrastructure finalization reports `Finalized`; Namespace commit
 reports `Committed`.
@@ -727,6 +727,18 @@ pair. The Rollback integration must provide the approved targets on every retry.
 Net Operator must
 retain the complete original VDS Network set, provider references and default
 label through Commit or verified Rollback.
+
+During mapping preparation, Namespace Execute reads the immutable approved
+VDN plan from VCFA using the transition UID and the preceding Evaluate
+generation. VCFA must return the same approved snapshot on every retry.
+Execute records NSX handles per VDN in `status.nsxWorkflows` before submitting
+workflows and reads NSX workflow status to recover their progress.
+The `VDNPlanCheckpoint` condition records mapping readiness for the Execute
+generation. Commit accepts an empty workflow list when this condition proves
+that mapping preparation completed. Commit and Rollback process each distinct
+owned handle once. Rollback verifies source restoration and target detachment
+before reconciling the recorded workflows and cleaning up owned mappings and
+shares.
 
 Admission webhooks validate requests before Kubernetes accepts them: the
 transition and namespace lifecycle guards are wired for WBS 1.1.4. The workload

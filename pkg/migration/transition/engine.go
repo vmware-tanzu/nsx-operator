@@ -175,6 +175,14 @@ func (e *Engine) Reconcile(ctx context.Context, req Request) (Result, error) {
 		// Return before invoking the handler so the controller persists the
 		// checkpoint even if the process crashes during external provisioning.
 		updateRollbackCheckpoint(req)
+		if req.Stage == Namespaces && req.Action == api.ActionExecute {
+			// The empty workflow list is authoritative for this Execute even
+			// when Rollback is requested before the first conversion.
+			if batch, ok := req.Object.(*api.NamespaceNetworkTransition); ok && batch.Status != nil {
+				req.Status.NSXWorkflows = nil
+				setWorkflowPlanCheckpoint(req.Status, req.Generation, false)
+			}
+		}
 		req.Status.LastAction = req.Action
 		req.Status.ActionState = api.ActionStateRunning
 		req.Status.ActionGeneration = req.Generation

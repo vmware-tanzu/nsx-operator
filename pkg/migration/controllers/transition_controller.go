@@ -95,6 +95,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 	// New requests still pass dependency gates; recovery uses action-specific checks.
 	if isBatchActionCompleted(r.Stage, status, action, obj.GetGeneration()) {
 		batch := obj.(*api.NamespaceNetworkTransition)
+		// Refresh older Commit records so the slot check can recognize the
+		// completed action from its existing irreversible checkpoint.
+		if action == api.ActionCommit && r.Engine.Enabled && status.ObservedGeneration != obj.GetGeneration() {
+			status.ObservedGeneration = obj.GetGeneration()
+			return ctrl.Result{}, r.Status().Update(ctx, obj)
+		}
 		if action != api.ActionRollback || (batch.Status.RollbackComplete && status.ObservedGeneration == obj.GetGeneration()) {
 			return ctrl.Result{}, nil
 		}
@@ -133,7 +139,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 			return ctrl.Result{}, err
 		}
 		readyForDispatch := true
-		if r.Engine.Enabled && r.Stage == transition.Namespaces &&
+		if r.Engine.Enabled && r.Stage == transition.Namespaces && action == api.ActionExecute {
+			waiting, err := r.namespaceExecuteBlock(ctx, obj.(*api.NamespaceNetworkTransition))
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if waiting != "" {
+				transition.Block(status, obj.GetGeneration(), "ExecuteInProgress", waiting)
+				result.RequeueAfter = 30 * time.Second
+				readyForDispatch = false
+			}
+		}
+		if readyForDispatch && r.Engine.Enabled && r.Stage == transition.Namespaces &&
 			r.Engine.Handlers[transition.Key{Stage: r.Stage, Action: action}] != nil &&
 			(action != api.ActionCommit || status.IrreversibleAction != string(api.ActionCommit)) {
 			batch := obj.(*api.NamespaceNetworkTransition)
@@ -148,19 +165,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 				readyForDispatch = false
 			}
 		}
-		if readyForDispatch && r.Engine.Enabled && r.Stage == transition.Namespaces && action == api.ActionExecute &&
-			r.Engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionExecute}] != nil {
-			waiting, err := r.namespaceExecuteBlock(ctx, obj.(*api.NamespaceNetworkTransition))
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			if waiting != "" {
-				transition.Block(status, obj.GetGeneration(), "ExecuteInProgress", waiting)
-				result.RequeueAfter = 30 * time.Second
-			} else {
-				result, reconcileErr = r.Engine.Reconcile(ctx, request)
-			}
-		} else if readyForDispatch && r.Engine.Enabled && r.Stage == transition.Namespaces && action == api.ActionRollback &&
+		if readyForDispatch && r.Engine.Enabled && r.Stage == transition.Namespaces && action == api.ActionRollback &&
 			r.Engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionRollback}] != nil {
 			waiting, err := r.namespaceRollbackBlock(ctx, obj.(*api.NamespaceNetworkTransition))
 			if err != nil {
