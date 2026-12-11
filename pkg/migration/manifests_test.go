@@ -163,6 +163,7 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 		"vspheredistributednetworks":    {"get", "list"},
 		"ippools":                       {"get", "list"},
 		"ipaddressallocations":          {"get", "list", "create", "delete"},
+		"networksettings":               {"list"},
 		"workloadnetworkconfigurations": {"get"},
 	}
 	actualResources := make([]string, 0, len(sourcePermissions))

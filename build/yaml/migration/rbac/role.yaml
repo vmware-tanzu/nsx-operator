@@ -21,6 +21,12 @@ rules:
   - get
   - list
 - apiGroups:
+  - iaas.vmware.com
+  resources:
+  - supervisornamespaces
+  verbs:
+  - get
+- apiGroups:
   - migration.network.vmware.com
   resources:
   - controlplanenetworktransitions
@@ -56,12 +62,6 @@ rules:
   - get
   - list
 - apiGroups:
-  - iaas.vmware.com
-  resources:
-  - supervisornamespaces
-  verbs:
-  - get
-- apiGroups:
   - netoperator.vmware.com
   resources:
   - ippools
@@ -69,6 +69,12 @@ rules:
   - vspheredistributednetworks
   verbs:
   - get
+  - list
+- apiGroups:
+  - netoperator.vmware.com
+  resources:
+  - networksettings
+  verbs:
   - list
 - apiGroups:
   - netoperator.vmware.com

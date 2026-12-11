@@ -13,8 +13,10 @@ import (
 	"sort"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	kubejson "k8s.io/apimachinery/pkg/util/json"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -129,8 +131,21 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 		}
 		return admission.Allowed("new transition starts with Evaluate")
 	}
-	// Status-only updates and unchanged actions must remain recoverable even
-	// when the stored request is blocked or has a historical checkpoint.
+	if status != nil && status.IrreversibleAction != "" {
+		// Compare the unstructured spec as the API server does when assigning
+		// generation. CEL equality ignores ordering for set and map lists.
+		var oldObject, newObject map[string]interface{}
+		if err := kubejson.Unmarshal(req.OldObject.Raw, &oldObject); err != nil {
+			return admission.Errored(http.StatusBadRequest, err)
+		}
+		if err := kubejson.Unmarshal(req.Object.Raw, &newObject); err != nil {
+			return admission.Errored(http.StatusBadRequest, err)
+		}
+		if !equality.Semantic.DeepEqual(oldObject["spec"], newObject["spec"]) {
+			return admission.Denied("Transition spec cannot change after an irreversible checkpoint")
+		}
+	}
+	// Unchanged actions, including metadata-only updates, may proceed.
 	if oldAction == newAction {
 		return admission.Allowed("action unchanged")
 	}
