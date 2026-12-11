@@ -82,6 +82,13 @@ func TestNamespaceProviderRestoreWaitsForEffectiveVDS(t *testing.T) {
 	require.NoError(t, kube.Update(ctx, fixture.settings))
 	result, err = handler.Reconcile(ctx, req)
 	require.NoError(t, err)
+	require.Equal(t, OutcomeInProgress, result.Outcome, "VDS provider alone does not prove the original network configuration was restored")
+	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(fixture.nnc), fixture.nnc))
+	fixture.nnc.Spec.VSphereDistributedConfig.DefaultNetwork = "workload-network"
+	fixture.nnc.Spec.VSphereDistributedConfig.Networks = []netop.VSphereDistributedNetworkRef{{Name: "workload-network"}}
+	require.NoError(t, kube.Update(ctx, fixture.nnc))
+	result, err = handler.Reconcile(ctx, req)
+	require.NoError(t, err)
 	require.Equal(t, OutcomeSucceeded, result.Outcome)
 	require.Equal(t, 1, patches)
 	require.Equal(t, "VDSProviderRestored", meta.FindStatusCondition(req.Status.Conditions, api.ConditionNetworkProviderTransitioned).Reason)

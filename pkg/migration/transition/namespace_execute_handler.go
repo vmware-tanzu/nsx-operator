@@ -53,6 +53,9 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 	if h.Staging.Reader == nil || h.ReadState == nil || h.Writer == nil || h.Cutover == nil {
 		return Result{}, fmt.Errorf("namespace Execute requires live staging, preparation, and provider-switch collaborators")
 	}
+	if meta.IsStatusConditionTrue(req.Status.Conditions, api.ConditionNetworkProviderTransitioned) {
+		setNamespaceProviderCondition(req, metav1.ConditionFalse, "ProviderVerificationPending", "Rechecking namespace provider configuration")
+	}
 	if err := h.checkExecuteCheckpoint(ctx, batch, req.Generation); err != nil {
 		return reservationReadError(req, "ExecuteCheckpointCheckFailed", "Could not read or verify the Execute checkpoint", err)
 	}
