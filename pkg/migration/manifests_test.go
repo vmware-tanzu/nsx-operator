@@ -136,7 +136,7 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 	statusPatches := false
 	stagingShare := false
 	for _, rule := range role.Rules {
-		if slices.Contains(rule.Resources, "supervisornamespaces") {
+		if slices.Contains(rule.Resources, "supervisornamespaces") && slices.Contains(rule.Verbs, "patch") {
 			stagingShare = true
 			require.Equal(t, []string{"iaas.vmware.com"}, rule.APIGroups)
 			require.Equal(t, []string{"vmware-system-net-staging"}, rule.ResourceNames)
