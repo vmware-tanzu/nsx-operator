@@ -37,8 +37,6 @@ func stagingVPCConfig(ns *unstructured.Unstructured) []string {
 	return []string{"spec", "networking", "vpcNetworkConfig"}
 }
 
-// +kubebuilder:rbac:groups=iaas.vmware.com,resources=supervisornamespaces,resourceNames=vmware-system-net-staging,verbs=get;patch
-
 // ensureShare writes the desired share to the staging SupervisorNamespace.
 // Namespace Operator and Net Operator propagate it to VPCNetworkConfiguration.
 func (p Publisher) ensureShare(ctx context.Context, path string) error {
