@@ -156,6 +156,7 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 	}
 	_, err = reconcile()
 	require.ErrorContains(t, err, "approved target changed")
+	require.True(t, meta.IsStatusConditionFalse(batch.Status.Conditions, api.ConditionNetworkProviderTransitioned))
 	require.Len(t, written, 2)
 	require.Equal(t, 1, handoffs)
 }

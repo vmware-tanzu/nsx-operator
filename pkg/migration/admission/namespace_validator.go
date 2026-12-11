@@ -130,7 +130,7 @@ func (v NamespaceLifecycleValidator) Handle(ctx context.Context, req admission.R
 		}
 		return admission.Allowed("new namespace defaults to VDS during Stage 1")
 	}
-	if req.Operation == admissionv1.Update && v.ControllerUser != "" && req.UserInfo.Username == v.ControllerUser {
+	if req.Operation == admissionv1.Update && namespaceProviderConfigurationChanged(oldObject, object) && v.ControllerUser != "" && req.UserInfo.Username == v.ControllerUser {
 		if name == "vmware-system-net-staging" && onlyStagingSharesAdded(oldObject, object) {
 			if !oldObject.GetDeletionTimestamp().IsZero() || !object.GetDeletionTimestamp().IsZero() {
 				return admission.Denied("staging SupervisorNamespace is being deleted")

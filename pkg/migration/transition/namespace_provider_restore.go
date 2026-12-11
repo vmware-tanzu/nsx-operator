@@ -13,6 +13,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
@@ -75,7 +76,7 @@ func (h NamespaceProviderRestore) Reconcile(ctx context.Context, req Request) (R
 			if !equality.Semantic.DeepEqual(intent.vds, source) {
 				return Result{}, fmt.Errorf("SupervisorNamespace %q VDS configuration differs from the saved source", name)
 			}
-			ready, err := h.vdsProviderRestored(ctx, intent.supervisor)
+			ready, err := h.vdsProviderRestored(ctx, intent.supervisor, source)
 			if err != nil {
 				return Result{}, fmt.Errorf("verifying restored provider in namespace %q: %w", name, err)
 			}
@@ -112,13 +113,41 @@ func (h NamespaceProviderRestore) Reconcile(ctx context.Context, req Request) (R
 	return Result{Outcome: OutcomeSucceeded}, nil
 }
 
-func (h NamespaceProviderRestore) vdsProviderRestored(ctx context.Context, supervisor *unstructured.Unstructured) (bool, error) {
+func (h NamespaceProviderRestore) vdsProviderRestored(ctx context.Context, supervisor *unstructured.Unstructured, source map[string]any) (bool, error) {
 	_, nnc, err := readReconciledNamespaceConfiguration(ctx, h.Reader, supervisor)
 	if _, pending := err.(namespaceProviderPending); pending || apierrors.IsNotFound(err) {
 		return false, nil
 	}
 	if err != nil || nnc.Spec.Type != netop.NetworkProviderVSphereDistributed {
 		return false, err
+	}
+	defaultNetwork, _, err := unstructured.NestedString(source, "defaultWorkloadNetwork")
+	if err != nil {
+		return false, fmt.Errorf("reading saved default workload network: %w", err)
+	}
+	networks, _, err := unstructured.NestedSlice(source, "networks")
+	if err != nil {
+		return false, fmt.Errorf("reading saved workload networks: %w", err)
+	}
+	expected := sets.New[string]()
+	for _, network := range networks {
+		ref, ok := network.(map[string]any)
+		if !ok {
+			return false, fmt.Errorf("saved workload network is invalid")
+		}
+		name, ok := ref["name"].(string)
+		if !ok || name == "" || expected.Has(name) {
+			return false, fmt.Errorf("saved workload network name is missing or duplicated")
+		}
+		expected.Insert(name)
+	}
+	actual := sets.New[string]()
+	for _, network := range nnc.Spec.VSphereDistributedConfig.Networks {
+		actual.Insert(network.Name)
+	}
+	if defaultNetwork == "" || !expected.Has(defaultNetwork) || !expected.Equal(actual) ||
+		len(nnc.Spec.VSphereDistributedConfig.Networks) != len(expected) || nnc.Spec.VSphereDistributedConfig.DefaultNetwork != defaultNetwork {
+		return false, nil
 	}
 	var settings netop.NetworkSettings
 	err = h.Reader.Get(ctx, client.ObjectKey{Namespace: supervisor.GetName(), Name: "default"}, &settings)

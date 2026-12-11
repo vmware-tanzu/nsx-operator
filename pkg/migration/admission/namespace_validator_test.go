@@ -314,6 +314,8 @@ func TestNamespaceLifecycleValidatorSupportsV1Alpha2NetworkingUnion(t *testing.T
 		response = validator.Handle(context.Background(), request)
 		require.False(t, response.Allowed)
 		require.Contains(t, response.Result.Message, "migration controller updates require an active NamespaceNetworkTransition")
+		request.Object = runtime.RawExtension{Raw: []byte(`{"metadata":{"name":"outside-batch","uid":"outside-uid","labels":{"owner":"ncp"}},"spec":{"networking":{"vpcNetworkConfig":{"vpc":"original"}}}}`)}
+		require.True(t, validator.Handle(context.Background(), request).Allowed, "shared NCP identity can update unrelated fields")
 	})
 }
 
