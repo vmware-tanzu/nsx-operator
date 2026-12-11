@@ -75,9 +75,6 @@ spec:
                 - Trunk
                 - Branch
                 type: string
-                x-kubernetes-validations:
-                - message: subnetAssociation is immutable
-                  rule: self == oldSelf
               subnetName:
                 description: SubnetName is the Subnet name which this SubnetConnectionBindingMap
                   is associated.
@@ -115,6 +112,9 @@ spec:
                 is Branch
               rule: '!(has(self.subnetAssociation) && self.subnetAssociation == ''Branch''
                 && has(self.targetSubnetSetName))'
+            - message: effective subnetAssociation is immutable
+              rule: '(has(self.subnetAssociation) ? self.subnetAssociation : ''Trunk'')
+                == (has(oldSelf.subnetAssociation) ? oldSelf.subnetAssociation : ''Trunk'')'
           status:
             description: SubnetConnectionBindingMapStatus defines the observed state
               of SubnetConnectionBindingMap.

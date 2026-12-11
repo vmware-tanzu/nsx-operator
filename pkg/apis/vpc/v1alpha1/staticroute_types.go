@@ -13,7 +13,7 @@ type StaticRouteStatusCondition string
 type StaticRouteCondition Condition
 
 // StaticRouteSpec defines static routes configuration on VPC.
-// +kubebuilder:validation:XValidation:rule="!has(self.network) || !has(self.networkIpAllocationName)",message="spec.network and spec.networkIpAllocationName are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="has(self.network) != has(self.networkIpAllocationName)",message="exactly one of spec.network or spec.networkIpAllocationName is required"
 type StaticRouteSpec struct {
 	// Specify network address in CIDR format.
 	// Mutually exclusive with networkIpAllocationName.
@@ -22,6 +22,7 @@ type StaticRouteSpec struct {
 	Network string `json:"network,omitempty"`
 	// Specify the name of an IPAddressAllocation CR whose allocated CIDR is used as
 	// the static route network. Mutually exclusive with network.
+	// +kubebuilder:validation:MinLength=1
 	// +optional
 	NetworkIPAllocationName string `json:"networkIpAllocationName,omitempty"`
 	// Next hop gateway
@@ -54,7 +55,7 @@ type StaticRoute struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   StaticRouteSpec   `json:"spec,omitempty"`
+	Spec   StaticRouteSpec   `json:"spec"`
 	Status StaticRouteStatus `json:"status,omitempty"`
 }
 

@@ -27,10 +27,11 @@ func TestVPCCRDAdmission(t *testing.T) {
 		spec, old map[string]any
 		valid     bool
 	}
-	tests := []struct {
+	type admissionGroup struct {
 		resource string
 		cases    []admissionCase
-	}{
+	}
+	tests := []admissionGroup{
 		{"serviceendpoints", []admissionCase{
 			{"valid IPv4", map[string]any{"serviceEndpointIP": "192.0.2.1"}, nil, true},
 			{"valid IPv6", map[string]any{"serviceEndpointIP": "2001:db8::1"}, nil, true},
@@ -65,10 +66,7 @@ func TestVPCCRDAdmission(t *testing.T) {
 
 	withoutIntent := map[string]any{"allocationSize": 1}
 	withIntent := map[string]any{"allocationSize": 1, "usedFor": UsedForLBFrontend}
-	tests = append(tests, struct {
-		resource string
-		cases    []admissionCase
-	}{"ipaddressallocations", []admissionCase{
+	tests = append(tests, admissionGroup{"ipaddressallocations", []admissionCase{
 		{"create without usedFor", withoutIntent, nil, true},
 		{"create with usedFor", withIntent, nil, true},
 		{"leave usedFor absent", withoutIntent, withoutIntent, true},
@@ -76,6 +74,35 @@ func TestVPCCRDAdmission(t *testing.T) {
 		{"add usedFor", withIntent, withoutIntent, false},
 		{"remove usedFor", withoutIntent, withIntent, false},
 	}})
+
+	route := func(target map[string]any) map[string]any {
+		target["nextHops"] = []any{map[string]any{"ipAddress": "192.0.2.1"}}
+		return target
+	}
+	binding := func(association string) map[string]any {
+		spec := map[string]any{"subnetName": "source", "targetSubnetName": "target"}
+		if association != "" {
+			spec["subnetAssociation"] = association
+		}
+		return spec
+	}
+	tests = append(tests,
+		admissionGroup{"staticroutes", []admissionCase{
+			{"missing spec", nil, nil, false},
+			{"missing target", route(map[string]any{}), nil, false},
+			{"CIDR", route(map[string]any{"network": "192.0.2.0/24"}), nil, true},
+			{"allocation", route(map[string]any{"networkIpAllocationName": "allocation"}), nil, true},
+			{"empty allocation", route(map[string]any{"networkIpAllocationName": ""}), nil, false},
+			{"both targets", route(map[string]any{"network": "192.0.2.0/24", "networkIpAllocationName": "allocation"}), nil, false},
+		}},
+		admissionGroup{"subnetconnectionbindingmaps", []admissionCase{
+			{"implicit trunk stays implicit", binding(""), binding(""), true},
+			{"implicit trunk becomes explicit", binding("Trunk"), binding(""), true},
+			{"implicit trunk cannot become branch", binding("Branch"), binding(""), false},
+			{"branch cannot become implicit trunk", binding(""), binding("Branch"), false},
+			{"branch stays branch", binding("Branch"), binding("Branch"), true},
+		}},
+	)
 
 	for _, tt := range tests {
 		t.Run(tt.resource, func(t *testing.T) {
