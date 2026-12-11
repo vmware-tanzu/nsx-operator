@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -32,7 +33,9 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
 	servicecommon "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 	nodeservice "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/node"
+	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/realizestate"
 	serviceport "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/subnetport"
+	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
 	"github.com/vmware-tanzu/nsx-operator/pkg/util"
 )
 
@@ -335,6 +338,141 @@ func TestRestoreWithoutHostHintThenBind(t *testing.T) {
 	require.Equal(t, before.Id, after.Id)
 	require.Equal(t, before.Attachment.Id, after.Attachment.Id)
 	require.Equal(t, before.AddressBindings, after.AddressBindings)
+}
+
+func TestPodPortRetriesSavedAddressesAfterFailedRestore(t *testing.T) {
+	f := newHostDiscoveryFixture(t)
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.sp)}
+	delete(f.sp.Annotations, servicecommon.AnnotationESXHostName)
+	require.NoError(t, f.api.Update(ctx, f.sp))
+	saved := f.sp.Status.DeepCopy()
+
+	// Use the real realization-error cleanup and inspect the actual NSX requests.
+	f.patches.Reset()
+	f.patches.ApplyFunc((*nsx.Client).NSXCheckVersion, func(*nsx.Client, int) bool { return true })
+	exhausted := true
+	f.patches.ApplyFunc((*realizestate.RealizeStateService).CheckRealizeState, func(*realizestate.RealizeStateService, wait.Backoff, string, []string) error {
+		if exhausted {
+			return nsxutil.NewRealizeStateError("IP pool exhausted", nsxutil.IPPoolExhaustedErrorCode)
+		}
+		return nil
+	})
+	ip, mac := "10.0.0.10", "02:50:56:00:00:01"
+	f.patches.ApplyFunc((*serviceport.SubnetPortService).GetSubnetPortState, func(_ *serviceport.SubnetPortService, id, _ string) (*model.SegmentPortState, error) {
+		port := f.ports.ports[id]
+		return &model.SegmentPortState{Attachment: &model.SegmentPortAttachmentState{Id: port.Attachment.Id}, RealizedBindings: []model.AddressBindingEntry{{Binding: &model.PacketAddressClassifier{IpAddress: &ip, MacAddress: &mac}}}}, nil
+	})
+	require.ErrorContains(t, f.r.RestoreReconcile(), "IP pool exhausted")
+	require.Empty(t, f.ports.ports)
+	require.NoError(t, f.api.Get(ctx, req.NamespacedName, f.sp))
+	require.Equal(t, saved.NetworkInterfaceConfig, f.sp.Status.NetworkInterfaceConfig)
+	require.False(t, common.IsObjectReady(f.sp.Status.Conditions))
+
+	// A normal controller starts again before the CR receives its host hint.
+	f.r.restoreMode = false
+	f.patches.ApplyFunc(common.AllocateSubnetFromSubnetSet, func(client.Client, client.Reader, *v1alpha1.SubnetSet, servicecommon.VPCServiceProvider, servicecommon.SubnetServiceProvider, servicecommon.SubnetPortServiceProvider, v1alpha1.IPAddressType, v1alpha1.StaticIPAllocationType, []v1alpha1.PortAddressBinding, bool, ...types.UID) (string, v1alpha1.StaticIPAllocationType, *types.UID, *sync.RWMutex, error) {
+		t.Fatal("selected a new subnet instead of restoring the saved address")
+		return "", "", nil, nil, nil
+	})
+	// Another failed realization must retain the same identity for the next retry.
+	res, err := f.r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.True(t, common.IsReconcileResultRequeue(res))
+	require.Empty(t, f.ports.ports)
+	require.NoError(t, f.api.Get(ctx, req.NamespacedName, f.sp))
+	require.Equal(t, saved.NetworkInterfaceConfig, f.sp.Status.NetworkInterfaceConfig)
+	require.False(t, common.IsObjectReady(f.sp.Status.Conditions))
+
+	exhausted = false
+	ip = "10.0.0.99"
+	_, err = f.r.Reconcile(ctx, req)
+	require.ErrorContains(t, err, "10.0.0.10")
+	port := f.port(t)
+	require.Equal(t, "/orgs/default/projects/default/vpcs/vpc/subnets/subnet", *port.ParentPath)
+	require.Equal(t, saved.Attachment.ID, *port.Attachment.Id)
+	require.Empty(t, ptr.Deref(port.Attachment.ContextId, ""))
+	require.Len(t, port.AddressBindings, 1)
+	require.Equal(t, "10.0.0.10", *port.AddressBindings[0].IpAddress)
+	require.Equal(t, mac, *port.AddressBindings[0].MacAddress)
+	require.NoError(t, f.api.Get(ctx, req.NamespacedName, f.sp))
+	require.Equal(t, saved.NetworkInterfaceConfig, f.sp.Status.NetworkInterfaceConfig)
+	require.False(t, common.IsObjectReady(f.sp.Status.Conditions))
+	require.Zero(t, f.inventory.calls)
+
+	ip = "10.0.0.10"
+	mac = "02:50:56:00:00:99"
+	_, err = f.r.Reconcile(ctx, req)
+	require.ErrorContains(t, err, saved.NetworkInterfaceConfig.MACAddress)
+	require.NoError(t, f.api.Get(ctx, req.NamespacedName, f.sp))
+	require.Equal(t, saved.NetworkInterfaceConfig, f.sp.Status.NetworkInterfaceConfig)
+	require.False(t, common.IsObjectReady(f.sp.Status.Conditions))
+
+	mac = saved.NetworkInterfaceConfig.MACAddress
+	res, err = f.r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.False(t, common.IsReconcileResultRequeue(res))
+	require.NoError(t, f.api.Get(ctx, req.NamespacedName, f.sp))
+	require.True(t, common.IsObjectReady(f.sp.Status.Conditions))
+	require.Empty(t, ptr.Deref(f.port(t).Attachment.ContextId, ""))
+	require.Zero(t, f.inventory.calls)
+
+	f.sp.Annotations = map[string]string{servicecommon.AnnotationESXHostName: "first-host"}
+	require.NoError(t, f.api.Update(ctx, f.sp))
+	res, err = f.r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.False(t, common.IsReconcileResultRequeue(res))
+	bound := f.port(t)
+	require.Equal(t, "first-id", *bound.Attachment.ContextId)
+	require.Equal(t, port.Id, bound.Id)
+	require.Equal(t, port.AddressBindings, bound.AddressBindings)
+	require.NoError(t, f.api.Get(ctx, req.NamespacedName, f.sp))
+	require.True(t, common.IsObjectReady(f.sp.Status.Conditions))
+	require.Equal(t, "10.0.0.10/24", f.sp.Status.NetworkInterfaceConfig.IPAddresses[0].IPAddress)
+	require.Equal(t, mac, f.sp.Status.NetworkInterfaceConfig.MACAddress)
+}
+
+func TestPodPortRecreatedFromPodStatusWithNetworkMigration(t *testing.T) {
+	f := newHostDiscoveryFixture(t)
+	f.r.SubnetPortService.NSXConfig.CoeConfig.EnableNetworkMigration = true
+	ctx := context.Background()
+	key := client.ObjectKeyFromObject(f.sp)
+	require.NoError(t, f.api.Get(ctx, key, f.sp))
+	saved := f.sp.Status.DeepCopy()
+	delete(f.sp.Annotations, servicecommon.AnnotationESXHostName)
+	require.NoError(t, f.api.Update(ctx, f.sp))
+	f.sp.Status = v1alpha1.SubnetPortStatus{}
+	require.NoError(t, f.api.Status().Update(ctx, f.sp))
+
+	require.NoError(t, f.api.Get(ctx, client.ObjectKeyFromObject(f.pod), f.pod))
+	f.pod.Annotations[servicecommon.AnnotationAttachment] = saved.Attachment.ID
+	f.pod.Annotations[servicecommon.AnnotationPodMAC] = saved.NetworkInterfaceConfig.MACAddress
+	require.NoError(t, f.api.Update(ctx, f.pod))
+	f.pod.Status.PodIP = "10.0.0.10"
+	require.NoError(t, f.api.Status().Update(ctx, f.pod))
+
+	want := []v1alpha1.PortAddressBinding{{IPAddress: f.pod.Status.PodIP, MACAddress: saved.NetworkInterfaceConfig.MACAddress}}
+	var reserved, released []v1alpha1.PortAddressBinding
+	f.patches.ApplyFunc((*serviceport.SubnetPortService).AllocatePortFromSubnet, func(_ *serviceport.SubnetPortService, _ *model.VpcSubnet, _ bool, _ v1alpha1.IPAddressType, _ v1alpha1.StaticIPAllocationType, bindings []v1alpha1.PortAddressBinding, _ ...types.UID) (bool, error) {
+		reserved = bindings
+		return true, nil
+	})
+	f.patches.ApplyFunc((*serviceport.SubnetPortService).ReleasePortInSubnet, func(_ *serviceport.SubnetPortService, _ string, _ v1alpha1.IPAddressType, _ v1alpha1.StaticIPAllocationType, bindings []v1alpha1.PortAddressBinding) {
+		released = bindings
+	})
+	res, err := f.r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+	require.False(t, common.IsReconcileResultRequeue(res))
+	require.Equal(t, want, reserved)
+	require.Equal(t, want, released)
+	port := f.port(t)
+	require.Len(t, port.AddressBindings, 1)
+	require.Equal(t, want[0].IPAddress, *port.AddressBindings[0].IpAddress)
+	require.Equal(t, want[0].MACAddress, *port.AddressBindings[0].MacAddress)
+	require.Equal(t, saved.Attachment.ID, *port.Attachment.Id)
+	require.NoError(t, f.api.Get(ctx, key, f.sp))
+	require.Empty(t, f.sp.Spec.AddressBindings)
+	require.True(t, common.IsObjectReady(f.sp.Status.Conditions))
 }
 
 func TestNodeDeletionInvalidatesOnlyCachedHost(t *testing.T) {
