@@ -16,6 +16,8 @@ import (
 	"github.com/stretchr/testify/require"
 	stderrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/vpcs"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/vpcs/subnets"
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -104,7 +106,8 @@ func createNetworkInfoReconciler(objs []client.Object) *NetworkInfoReconciler {
 	newScheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(newScheme))
 	utilruntime.Must(v1alpha1.AddToScheme(newScheme))
-	fakeClient := fake.NewClientBuilder().WithScheme(newScheme).WithObjects(objs...).Build()
+	fakeClient := fake.NewClientBuilder().WithScheme(newScheme).WithObjects(objs...).
+		WithStatusSubresource(&v1alpha1.VPCNetworkConfiguration{}).Build()
 
 	vpcStore := &vpc.VPCStore{ResourceStore: servicecommon.ResourceStore{
 		BindingType: model.VpcBindingType(),
@@ -129,10 +132,11 @@ func createNetworkInfoReconciler(objs []client.Object) *NetworkInfoReconciler {
 	}
 
 	r := &NetworkInfoReconciler{
-		Client:   fakeClient,
-		Scheme:   fake.NewClientBuilder().Build().Scheme(),
-		Service:  service,
-		Recorder: &fakeRecorder{},
+		Client:    fakeClient,
+		APIReader: fakeClient,
+		Scheme:    fake.NewClientBuilder().Build().Scheme(),
+		Service:   service,
+		Recorder:  &fakeRecorder{},
 	}
 	r.StatusUpdater = common.NewStatusUpdater(r.Client, r.Service.NSXConfig, r.Recorder, MetricResType, "VPC", "NetworkInfo")
 	return r
@@ -248,23 +252,21 @@ func TestReconcileVLANBackedAVIWithoutEdgeCluster(t *testing.T) {
 }
 
 func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
-	// These cases exercise VPC reconciliation with successful status persistence.
-	// Persistence failures and recovery are covered by TestSystemAVIStatusWriteRetriesUntilRecovery.
-	statusPatches := gomonkey.ApplyFunc(setVPCNetworkConfigurationStatusWithLBS,
-		func(context.Context, client.Client, string, string, string, string, string) error { return nil })
-	defer statusPatches.Reset()
 	type args struct {
 		req controllerruntime.Request
 	}
 	requestArgs := args{
 		req: controllerruntime.Request{NamespacedName: types.NamespacedName{Namespace: "ns1", Name: "name"}},
 	}
+	const precreatedConfigName = "pre-vpc-nc"
+	const precreatedVPCPath = "/orgs/default/projects/project-quality/vpcs/fake-vpc"
 	tests := []struct {
-		name        string
-		prepareFunc func(*testing.T, *NetworkInfoReconciler, context.Context) *gomonkey.Patches
-		args        args
-		want        controllerruntime.Result
-		wantErr     bool
+		name         string
+		prepareFunc  func(*testing.T, *NetworkInfoReconciler, context.Context) *gomonkey.Patches
+		args         args
+		want         controllerruntime.Result
+		wantErr      bool
+		wantLBStatus *v1alpha1.VPCInfo
 	}{
 		{
 			name: "Empty",
@@ -436,6 +438,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						Name: "system",
 					},
 				}))
+				require.NoError(t, r.Client.Create(ctx, &v1alpha1.VPCNetworkConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "non-system"}}))
 				patches = gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetNetworkconfigNameFromNS", func(_ *vpc.VPCService, _ context.Context, _ string) (string, error) {
 					return "non-system", nil
 				})
@@ -824,6 +827,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						Name: "system",
 					},
 				}))
+				require.NoError(t, r.Client.Create(ctx, &v1alpha1.VPCNetworkConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "non-system"}}))
 				patches = gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetNetworkconfigNameFromNS", func(_ *vpc.VPCService, ctx context.Context, _ string) (string, error) {
 					return "non-system", nil
 				})
@@ -999,6 +1003,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						Name: "system",
 					},
 				}))
+				require.NoError(t, r.Client.Create(ctx, &v1alpha1.VPCNetworkConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "pre-vpc-nc"}}))
 				patches = gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetNetworkconfigNameFromNS", func(_ *vpc.VPCService, ctx context.Context, _ string) (string, error) {
 					return "pre-vpc-nc", nil
 				})
@@ -1007,6 +1012,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 				})
 				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCNetworkConfig", func(_ *vpc.VPCService, _ string) (*v1alpha1.VPCNetworkConfiguration, bool, error) {
 					return &v1alpha1.VPCNetworkConfiguration{
+						ObjectMeta: metav1.ObjectMeta{Name: "pre-vpc-nc"},
 						Spec: v1alpha1.VPCNetworkConfigurationSpec{
 							NSXProject: "/orgs/default/projects/project-quality",
 							VPC:        "/orgs/default/projects/nsx_operator_e2e_test/vpcs/pre-vpc",
@@ -1063,6 +1069,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						Name: "system",
 					},
 				}))
+				require.NoError(t, r.Client.Create(ctx, &v1alpha1.VPCNetworkConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "pre-vpc-nc"}}))
 				patches = gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetNetworkconfigNameFromNS", func(_ *vpc.VPCService, ctx context.Context, _ string) (string, error) {
 					return "pre-vpc-nc", nil
 				})
@@ -1071,6 +1078,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 				})
 				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCNetworkConfig", func(_ *vpc.VPCService, _ string) (*v1alpha1.VPCNetworkConfiguration, bool, error) {
 					return &v1alpha1.VPCNetworkConfiguration{
+						ObjectMeta: metav1.ObjectMeta{Name: "pre-vpc-nc"},
 						Spec: v1alpha1.VPCNetworkConfigurationSpec{
 							NSXProject: "/orgs/default/projects/project-quality",
 							VPC:        "/orgs/default/projects/nsx_operator_e2e_test/vpcs/pre-vpc",
@@ -1138,19 +1146,18 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						Name: "system",
 					},
 				}))
+				require.NoError(t, r.Client.Create(ctx, &v1alpha1.VPCNetworkConfiguration{
+					ObjectMeta: metav1.ObjectMeta{Name: precreatedConfigName},
+					Spec: v1alpha1.VPCNetworkConfigurationSpec{
+						NSXProject: "/orgs/default/projects/project-quality",
+						VPC:        precreatedVPCPath,
+					},
+				}))
 				patches = gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetNetworkconfigNameFromNS", func(_ *vpc.VPCService, ctx context.Context, _ string) (string, error) {
-					return "pre-vpc-nc", nil
+					return precreatedConfigName, nil
 				})
 				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetVpcConnectivityProfilePathByVpcPath", func(_ *vpc.VPCService, _ string) (string, error) {
 					return "", nil
-				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCNetworkConfig", func(_ *vpc.VPCService, _ string) (*v1alpha1.VPCNetworkConfiguration, bool, error) {
-					return &v1alpha1.VPCNetworkConfiguration{
-						Spec: v1alpha1.VPCNetworkConfigurationSpec{
-							NSXProject: "/orgs/default/projects/project-quality",
-							VPC:        "/orgs/default/projects/nsx_operator_e2e_test/vpcs/pre-vpc",
-						},
-					}, true, nil
 				})
 				patches.ApplyFunc(getGatewayConnectionStatus, func(_ *v1alpha1.VPCNetworkConfiguration) (bool, string) {
 					return true, ""
@@ -1161,7 +1168,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 				patches.ApplyMethod(reflect.TypeOf(r.Service), "CreateOrUpdateVPC", func(_ *vpc.VPCService, ctx context.Context, _ *v1alpha1.NetworkInfo, _ *v1alpha1.VPCNetworkConfiguration, _ vpc.LBProvider) (*model.Vpc, error) {
 					return &model.Vpc{
 						DisplayName: servicecommon.String("vpc-name"),
-						Path:        servicecommon.String("/orgs/default/projects/project-quality/vpcs/fake-vpc"),
+						Path:        servicecommon.String(precreatedVPCPath),
 						Id:          servicecommon.String("vpc-id"),
 					}, nil
 				})
@@ -1173,20 +1180,15 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetNetworkStackFromNC", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration) (v1alpha1.NetworkStackType, error) {
 					return v1alpha1.FullStackVPC, nil
 				})
-				patches.ApplyFunc(setVPCNetworkConfigurationStatusWithLBS,
-					func(ctx context.Context, client client.Client, ncName string, vpcName string, aviSubnetPath string, nsxLBSPath string, vpcPath string) error {
-						require.Equal(t, "", nsxLBSPath)
-						require.Equal(t, "vpc-name", vpcName)
-						return nil
-					})
 				return patches
 			},
-			args:    requestArgs,
-			want:    common.ResultNormal,
-			wantErr: false,
+			args:         requestArgs,
+			want:         common.ResultNormal,
+			wantErr:      false,
+			wantLBStatus: &v1alpha1.VPCInfo{Name: "vpc-name", VPCPath: precreatedVPCPath},
 		},
 		{
-			name: "Pre-create VPC without attachment with AVILB enabled",
+			name: "Restore Avi VPC retries empty subnet status without an attachment",
 			prepareFunc: func(t *testing.T, r *NetworkInfoReconciler, ctx context.Context) (patches *gomonkey.Patches) {
 				assert.NoError(t, r.Client.Create(ctx, &v1alpha1.NetworkInfo{
 					ObjectMeta: metav1.ObjectMeta{
@@ -1199,20 +1201,19 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						Name: "system",
 					},
 				}))
+				require.NoError(t, r.Client.Create(ctx, &v1alpha1.VPCNetworkConfiguration{
+					ObjectMeta: metav1.ObjectMeta{Name: precreatedConfigName},
+					Spec: v1alpha1.VPCNetworkConfigurationSpec{
+						NSXProject: "/orgs/default/projects/project-quality",
+						VPC:        precreatedVPCPath,
+					},
+				}))
 				patches = gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetNetworkconfigNameFromNS", func(_ *vpc.VPCService, ctx context.Context, _ string) (string, error) {
-					return "pre-vpc-nc", nil
+					return precreatedConfigName, nil
 				})
 				// Return empty connectivity profile path to simulate VPC without attachment
 				patches.ApplyMethod(reflect.TypeOf(r), "GetVpcConnectivityProfilePathByVpcPath", func(_ *NetworkInfoReconciler, _ string) (string, error) {
 					return "", nil
-				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCNetworkConfig", func(_ *vpc.VPCService, _ string) (*v1alpha1.VPCNetworkConfiguration, bool, error) {
-					return &v1alpha1.VPCNetworkConfiguration{
-						Spec: v1alpha1.VPCNetworkConfigurationSpec{
-							NSXProject: "/orgs/default/projects/project-quality",
-							VPC:        "/orgs/default/projects/nsx_operator_e2e_test/vpcs/pre-vpc",
-						},
-					}, true, nil
 				})
 				patches.ApplyFunc(getGatewayConnectionStatus, func(_ *v1alpha1.VPCNetworkConfiguration) (bool, string) {
 					return true, ""
@@ -1220,20 +1221,38 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetLBProvider", func(_ *vpc.VPCService) (vpc.LBProvider, error) {
 					return vpc.AVILB, nil
 				})
+				r.restoreMode = true
 				// Return VPC with LoadBalancerVpcEndpoint.Enabled = true to trigger AVI LB path retrieval
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "CreateOrUpdateVPC", func(_ *vpc.VPCService, ctx context.Context, _ *v1alpha1.NetworkInfo, _ *v1alpha1.VPCNetworkConfiguration, _ vpc.LBProvider) (*model.Vpc, error) {
+				patches.ApplyMethod(reflect.TypeOf(r.Service), "CreateOrUpdateVPC", func(_ *vpc.VPCService, ctx context.Context, _ *v1alpha1.NetworkInfo, _ *v1alpha1.VPCNetworkConfiguration, _ vpc.LBProvider, _ bool, restoreMode bool) (*model.Vpc, error) {
+					require.True(t, restoreMode)
 					return &model.Vpc{
 						DisplayName: servicecommon.String("vpc-name"),
-						Path:        servicecommon.String("/orgs/default/projects/project-quality/vpcs/fake-vpc"),
+						Path:        servicecommon.String(precreatedVPCPath),
 						Id:          servicecommon.String("vpc-id"),
 						LoadBalancerVpcEndpoint: &model.LoadBalancerVPCEndpoint{
 							Enabled: servicecommon.Bool(true),
 						},
 					}, nil
 				})
-				// GetAVISubnetInfo should be called even without connectivity profile
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetAVISubnetInfo", func(_ *vpc.VPCService, _ model.Vpc) (string, string, error) {
-					return "/orgs/default/projects/project-quality/vpcs/fake-vpc/subnets/avi-subnet", "100.64.0.0/24", nil
+				subnetClient := vpcs.NewSubnetsClient(nil)
+				statusClient := subnets.NewStatusClient(nil)
+				r.Service.NSXClient.SubnetsClient = subnetClient
+				r.Service.NSXClient.SubnetStatusClient = statusClient
+				gets, lists := 0, 0
+				patches.ApplyMethodFunc(reflect.TypeOf(subnetClient), "Get", func(_, _, _, _ string) (model.VpcSubnet, error) {
+					gets++
+					return model.VpcSubnet{Path: servicecommon.String(precreatedVPCPath + "/subnets/avi-subnet")}, nil
+				})
+				patches.ApplyMethodFunc(reflect.TypeOf(statusClient), "List", func(_, _, _, _ string) (model.VpcSubnetStatusListResult, error) {
+					lists++
+					if lists == 1 {
+						return model.VpcSubnetStatusListResult{}, nil
+					}
+					return model.VpcSubnetStatusListResult{Results: []model.VpcSubnetStatus{{NetworkAddress: servicecommon.String("100.64.0.0/24")}}}, nil
+				})
+				t.Cleanup(func() {
+					assert.Equal(t, 1, gets)
+					assert.Equal(t, 2, lists)
 				})
 				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetNetworkStackFromNC", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration) (v1alpha1.NetworkStackType, error) {
 					return v1alpha1.FullStackVPC, nil
@@ -1242,19 +1261,12 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 					func(ctx context.Context, client client.Client, nsName string, condition *corev1.NamespaceCondition) {
 						require.True(t, nsConditionEquals(*condition, *nsMsgVPCIsReady.getNSNetworkCondition()))
 					})
-				patches.ApplyFunc(setVPCNetworkConfigurationStatusWithLBS,
-					func(ctx context.Context, client client.Client, ncName string, vpcName string, aviSubnetPath string, nsxLBSPath string, vpcPath string) error {
-						// aviSubnetPath should be set even without connectivity profile
-						require.Equal(t, "/orgs/default/projects/project-quality/vpcs/fake-vpc/subnets/avi-subnet", aviSubnetPath)
-						require.Equal(t, "", nsxLBSPath)
-						require.Equal(t, "vpc-name", vpcName)
-						return nil
-					})
 				return patches
 			},
-			args:    requestArgs,
-			want:    common.ResultNormal,
-			wantErr: false,
+			args:         requestArgs,
+			want:         common.ResultNormal,
+			wantErr:      false,
+			wantLBStatus: &v1alpha1.VPCInfo{Name: "vpc-name", VPCPath: precreatedVPCPath, AVISESubnetPath: precreatedVPCPath + "/subnets/avi-subnet"},
 		},
 		{
 			name: "Pre-create VPC without attachment with NSXLB",
@@ -1270,20 +1282,19 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						Name: "system",
 					},
 				}))
+				require.NoError(t, r.Client.Create(ctx, &v1alpha1.VPCNetworkConfiguration{
+					ObjectMeta: metav1.ObjectMeta{Name: precreatedConfigName},
+					Spec: v1alpha1.VPCNetworkConfigurationSpec{
+						NSXProject: "/orgs/default/projects/project-quality",
+						VPC:        precreatedVPCPath,
+					},
+				}))
 				patches = gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetNetworkconfigNameFromNS", func(_ *vpc.VPCService, ctx context.Context, _ string) (string, error) {
-					return "pre-vpc-nc", nil
+					return precreatedConfigName, nil
 				})
 				// Return empty connectivity profile path to simulate VPC without attachment
 				patches.ApplyMethod(reflect.TypeOf(r), "GetVpcConnectivityProfilePathByVpcPath", func(_ *NetworkInfoReconciler, _ string) (string, error) {
 					return "", nil
-				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCNetworkConfig", func(_ *vpc.VPCService, _ string) (*v1alpha1.VPCNetworkConfiguration, bool, error) {
-					return &v1alpha1.VPCNetworkConfiguration{
-						Spec: v1alpha1.VPCNetworkConfigurationSpec{
-							NSXProject: "/orgs/default/projects/project-quality",
-							VPC:        "/orgs/default/projects/nsx_operator_e2e_test/vpcs/pre-vpc",
-						},
-					}, true, nil
 				})
 				patches.ApplyFunc(getGatewayConnectionStatus, func(_ *v1alpha1.VPCNetworkConfiguration) (bool, string) {
 					return true, ""
@@ -1295,7 +1306,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 				patches.ApplyMethod(reflect.TypeOf(r.Service), "CreateOrUpdateVPC", func(_ *vpc.VPCService, ctx context.Context, _ *v1alpha1.NetworkInfo, _ *v1alpha1.VPCNetworkConfiguration, _ vpc.LBProvider) (*model.Vpc, error) {
 					return &model.Vpc{
 						DisplayName: servicecommon.String("vpc-name"),
-						Path:        servicecommon.String("/orgs/default/projects/project-quality/vpcs/fake-vpc"),
+						Path:        servicecommon.String(precreatedVPCPath),
 						Id:          servicecommon.String("vpc-id"),
 					}, nil
 				})
@@ -1316,18 +1327,12 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 					func(ctx context.Context, client client.Client, nsName string, condition *corev1.NamespaceCondition) {
 						require.True(t, nsConditionEquals(*condition, *nsMsgVPCIsReady.getNSNetworkCondition()))
 					})
-				patches.ApplyFunc(setVPCNetworkConfigurationStatusWithLBS,
-					func(ctx context.Context, client client.Client, ncName string, vpcName string, aviSubnetPath string, nsxLBSPath string, vpcPath string) error {
-						// nsxLBSPath should be empty since GetLBSsFromNSXByVPC was not called
-						require.Equal(t, "", nsxLBSPath)
-						require.Equal(t, "vpc-name", vpcName)
-						return nil
-					})
 				return patches
 			},
-			args:    requestArgs,
-			want:    common.ResultNormal,
-			wantErr: false,
+			args:         requestArgs,
+			want:         common.ResultNormal,
+			wantErr:      false,
+			wantLBStatus: &v1alpha1.VPCInfo{Name: "vpc-name", VPCPath: precreatedVPCPath},
 		},
 		{
 			name: "NSX LB SNAT IP failure",
@@ -1435,6 +1440,11 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("Reconcile() got = %v, want %v", got, tt.want)
+			}
+			if tt.wantLBStatus != nil {
+				nc := &v1alpha1.VPCNetworkConfiguration{}
+				require.NoError(t, r.Client.Get(ctx, types.NamespacedName{Name: precreatedConfigName}, nc))
+				require.Equal(t, []v1alpha1.VPCInfo{*tt.wantLBStatus}, nc.Status.VPCs)
 			}
 		})
 	}
@@ -2403,6 +2413,10 @@ type MockManager struct {
 }
 
 func (m *MockManager) GetClient() client.Client {
+	return m.client
+}
+
+func (m *MockManager) GetAPIReader() client.Reader {
 	return m.client
 }
 

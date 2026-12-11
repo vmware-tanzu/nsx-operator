@@ -58,6 +58,7 @@ const (
 
 var (
 	nsMsgVPCNetCfgGetError        = newNsUnreadyMessage("Error happened to get VPC network configuration: %v", NSReasonVPCNetConfigNotReady)
+	nsMsgVPCNetCfgLBStatusError   = newNsUnreadyMessage("Failed to publish VPC load balancer status: %v", NSReasonVPCNetConfigNotReady)
 	nsMsgSystemVPCNetCfgNotFound  = newNsUnreadyMessage("Error happened to get system VPC network configuration: %v", NSReasonVPCNetConfigNotReady)
 	nsMsgVPCGwConnectionGetError  = newNsUnreadyMessage("Error happened to validate system VPC gateway connection readiness: %v", NSReasonVPCNetConfigNotReady)
 	nsMsgVPCConnectionNotReady    = newNsUnreadyMessage("Neither System VPC gateway nor service cluster is ready", NSReasonVPCNetConfigNotReady)
@@ -101,6 +102,7 @@ func (m *nsUnreadyMessage) getNSNetworkCondition(options ...interface{}) *corev1
 // Actually it is more like a shell, which is used to manage nsx VPC
 type NetworkInfoReconciler struct {
 	Client              client.Client
+	APIReader           client.Reader
 	Scheme              *apimachineryruntime.Scheme
 	Service             *vpc.VPCService
 	IPBlocksInfoService *ipblocksinfo.IPBlocksInfoService
@@ -398,7 +400,7 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// nsx bug, if set LoadBalancerVpcEndpoint.Enabled to false, when read this VPC back,
 	// LoadBalancerVpcEndpoint.Enabled will become a nil pointer.
 	if lbProvider == vpc.AVILB && createdVpc.LoadBalancerVpcEndpoint != nil && createdVpc.LoadBalancerVpcEndpoint.Enabled != nil && *createdVpc.LoadBalancerVpcEndpoint.Enabled {
-		aviSubnetPath, aviSECIDR, err = r.Service.GetAVISubnetInfo(*createdVpc)
+		aviSubnetPath, aviSECIDR, err = r.Service.GetAVISubnetInfo(ctx, *createdVpc, r.restoreMode)
 		if err != nil {
 			log.Error(err, "Failed to read AVI LB Subnet path and CIDR", "VPC", createdVpc.Id)
 			state := &v1alpha1.VPCState{
@@ -439,8 +441,10 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	// AKO needs to know the AVI subnet path created by NSX
-	if err := setVPCNetworkConfigurationStatusWithLBS(ctx, r.Client, ncName, state.Name, aviSubnetPath, nsxLBSPath, *createdVpc.Path); err != nil {
-		return common.ResultRequeue, err
+	if err := setVPCNetworkConfigurationStatusWithLBS(ctx, r.APIReader, r.Client, ncName, state.Name, aviSubnetPath, nsxLBSPath, *createdVpc.Path); err != nil {
+		r.StatusUpdater.UpdateFail(ctx, networkInfoCR, err, "Failed to publish VPC load balancer status", nil)
+		setNSNetworkReadyCondition(ctx, r.Client, req.Namespace, nsMsgVPCNetCfgLBStatusError.getNSNetworkCondition(err))
+		return common.ResultRequeueAfter10sec, err
 	}
 	r.StatusUpdater.UpdateSuccess(ctx, networkInfoCR, setNetworkInfoVPCStatus, state)
 
@@ -817,9 +821,10 @@ func (r *NetworkInfoReconciler) StartController(mgr ctrl.Manager, _ webhook.Serv
 
 func NewNetworkInfoReconciler(mgr ctrl.Manager, vpcService *vpc.VPCService, ipblocksInfoService *ipblocksinfo.IPBlocksInfoService) *NetworkInfoReconciler {
 	networkInfoReconciler := &NetworkInfoReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor("networkinfo-controller"), //nolint:staticcheck // record.EventRecorder; StatusUpdater not on events.EventRecorder yet
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Scheme:    mgr.GetScheme(),
+		Recorder:  mgr.GetEventRecorderFor("networkinfo-controller"), //nolint:staticcheck // record.EventRecorder; StatusUpdater not on events.EventRecorder yet
 	}
 	networkInfoReconciler.Service = vpcService
 	networkInfoReconciler.IPBlocksInfoService = ipblocksInfoService
