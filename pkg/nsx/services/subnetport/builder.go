@@ -33,6 +33,7 @@ var (
 
 func (service *SubnetPortService) buildSubnetPort(obj interface{}, nsxSubnet *model.VpcSubnet, contextID string, labelTags *map[string]string, isVmSubnetPort bool, restoreMode bool, interfaceIPType v1alpha1.IPAddressType) (*model.VpcSubnetPort, error) {
 	var objNamespace, appId, allocateAddresses, podName, stsName, stsUID string
+	var virtualPodPort *v1alpha1.SubnetPort
 	objMeta := getObjectMeta(obj)
 	if objMeta == nil {
 		return nil, fmt.Errorf("unsupported object: %v", obj)
@@ -52,6 +53,9 @@ func (service *SubnetPortService) buildSubnetPort(obj interface{}, nsxSubnet *mo
 			return nil, err
 		}
 		if pod != nil {
+			if controllercommon.IsVirtualNodePod(pod) && nsx.PodV2FeatureEnabled(service.NSXClient, service.NSXConfig) {
+				virtualPodPort = sp
+			}
 			appId = string(pod.UID)
 			podName = pod.Name
 			stsUID = GetStatefulSetUID(pod)
@@ -77,17 +81,7 @@ func (service *SubnetPortService) buildSubnetPort(obj interface{}, nsxSubnet *mo
 			return nil, err
 		}
 		if restoreMode && len(o.Status.NetworkInterfaceConfig.IPAddresses) > 0 {
-			// Restore mode: build address bindings from all IPAddresses in status
-			macAddress := o.Status.NetworkInterfaceConfig.MACAddress
-			for _, ipConfig := range o.Status.NetworkInterfaceConfig.IPAddresses {
-				if ipConfig.IPAddress != "" {
-					ip := strings.Split(ipConfig.IPAddress, "/")[0]
-					addressBindings = append(addressBindings, model.PortAddressBindingEntry{
-						IpAddress:  &ip,
-						MacAddress: &macAddress,
-					})
-				}
-			}
+			addressBindings = savedNSXAddressBindings(o.Status.NetworkInterfaceConfig)
 			if len(o.Spec.AddressBindings) > 0 && len(o.Spec.AddressBindings[0].MACAddress) > 0 {
 				hasMacSpecified = true
 			}
@@ -256,6 +250,17 @@ func (service *SubnetPortService) buildSubnetPort(obj interface{}, nsxSubnet *mo
 	if service.NSXClient.NSXCheckVersion(nsx.IPv6) {
 		nsxSubnetPort.StaticIpAllocationType = &staticIpAllocationType
 	}
+	// A failed restore can leave only the Pod and CR. Treat rebuilding the
+	// backend port as a retry of its saved allocation, even in normal mode.
+	if virtualPodPort != nil && !restoreMode && virtualPodPort.Status.NetworkInterfaceConfig.MACAddress != "" &&
+		service.SubnetPortStore != nil && service.SubnetPortStore.GetByKey(nsxSubnetPortID) == nil {
+		if saved := savedNSXAddressBindings(virtualPodPort.Status.NetworkInterfaceConfig); len(saved) > 0 {
+			addressBindings = saved
+			if id := virtualPodPort.Status.Attachment.ID; id != "" && nsx.RestoreVifFeatureEnabled(service.NSXClient, service.NSXConfig) {
+				nsxSubnetPort.Attachment.Id = &id
+			}
+		}
+	}
 	if appId != "" {
 		nsxSubnetPort.Attachment.AppId = &appId
 		if contextID != "" {
@@ -301,6 +306,26 @@ func (service *SubnetPortService) buildPortSettingPath(sp *v1alpha1.SubnetPort, 
 		return nil, fmt.Errorf("SubnetPortSetting %s has invalid source port setting ID %q", key, portSettingID)
 	}
 	return common.String(fmt.Sprintf("%s/port-settings/%s", *nsxSubnet.Path, portSettingID)), nil
+}
+
+// SavedPortAddressBindings translates SubnetPort status to address bindings without CIDR prefixes.
+func SavedPortAddressBindings(network v1alpha1.NetworkInterfaceConfig) []v1alpha1.PortAddressBinding {
+	var bindings []v1alpha1.PortAddressBinding
+	for _, address := range network.IPAddresses {
+		if address.IPAddress != "" {
+			ip, _, _ := strings.Cut(address.IPAddress, "/")
+			bindings = append(bindings, v1alpha1.PortAddressBinding{IPAddress: ip, MACAddress: network.MACAddress})
+		}
+	}
+	return bindings
+}
+
+func savedNSXAddressBindings(network v1alpha1.NetworkInterfaceConfig) []model.PortAddressBindingEntry {
+	var bindings []model.PortAddressBindingEntry
+	for _, binding := range SavedPortAddressBindings(network) {
+		bindings = append(bindings, model.PortAddressBindingEntry{IpAddress: &binding.IPAddress, MacAddress: &binding.MACAddress})
+	}
+	return bindings
 }
 
 // GetPodRestoreStatus translates the network state persisted on a realized Pod.

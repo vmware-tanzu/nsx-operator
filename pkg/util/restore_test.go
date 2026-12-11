@@ -70,10 +70,7 @@ func TestCompareNSXRestore(t *testing.T) {
 		{
 			name: "NCPConfigUpdateFailure",
 			prepareFunc: func() *gomonkey.Patches {
-				k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Do(func(_ context.Context, _ client.ObjectKey, obj client.Object, option ...client.GetOption) error {
-					obj.SetAnnotations(map[string]string{})
-					return nil
-				})
+				k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 				k8sClient.EXPECT().Update(gomock.Any(), gomock.Any()).Return(errors.New("failed to update ncpconfig"))
 				return nil
 			},

@@ -143,7 +143,7 @@ func TestPodV2RestoreThenNormalReconcileKeepsOnePort(t *testing.T) {
 				require.NoError(t, v1alpha1.AddToScheme(scheme))
 				pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{
 					Name: "workload", Namespace: "ns", UID: "12345678-1234-1234-1234-123456789abc",
-					Annotations: map[string]string{servicecommon.AnnotationPodMAC: "02:50:56:00:00:01", servicecommon.AnnotationAttachment: "original-attachment"},
+					Annotations: map[string]string{servicecommon.AnnotationPodNodeType: servicecommon.PodNodeTypeVirtualNode, servicecommon.AnnotationPodMAC: "02:50:56:00:00:01", servicecommon.AnnotationAttachment: "original-attachment"},
 				}, Spec: v1.PodSpec{NodeName: "esx1"}, Status: v1.PodStatus{Phase: v1.PodRunning, PodIP: "10.0.0.10", PodIPs: []v1.PodIP{{IP: "10.0.0.10"}}}}
 				ss := &v1alpha1.SubnetSet{ObjectMeta: metav1.ObjectMeta{Name: "pod-default", Namespace: "ns", UID: "subnetset-uid", Labels: map[string]string{servicecommon.LabelDefaultNetwork: servicecommon.DefaultPodNetwork}}, Spec: v1alpha1.SubnetSetSpec{IPAddressType: tc.ipAddressType}}
 				statusUnavailable := tc.failStatus

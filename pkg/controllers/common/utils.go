@@ -828,6 +828,11 @@ func IsTepLessMode(k8sClient k8sclient.Client, ctx context.Context, ns string) (
 	return false, nil
 }
 
+// IsVirtualNodePod checks the node type published on the Pod before its first reconcile.
+func IsVirtualNodePod(pod *v1.Pod) bool {
+	return pod.Annotations[servicecommon.AnnotationPodNodeType] == servicecommon.PodNodeTypeVirtualNode
+}
+
 // PodIsDeleted reports whether the Pod has reached a terminal phase (Succeeded / Failed).
 func PodIsDeleted(pod *v1.Pod) bool {
 	if pod == nil {
@@ -1143,7 +1148,18 @@ func GetNodeByName(nodeServiceReader servicecommon.NodeServiceReader, nodeName s
 	if nodeServiceReader == nil {
 		return nil, fmt.Errorf("nodeServiceReader is nil")
 	}
-	nodes := nodeServiceReader.GetNodeByName(nodeName)
+	var nodes []*model.HostTransportNode
+	if resolver, ok := nodeServiceReader.(servicecommon.NodeServiceResolver); ok {
+		node, err := resolver.ResolveNodeByName(nodeName)
+		if err != nil {
+			return nil, err
+		}
+		if node != nil {
+			nodes = []*model.HostTransportNode{node}
+		}
+	} else {
+		nodes = nodeServiceReader.GetNodeByName(nodeName)
+	}
 	if len(nodes) == 0 {
 		return nil, &NodeNotFoundError{NodeName: nodeName}
 	}
@@ -1157,6 +1173,9 @@ func GetNodeByName(nodeServiceReader servicecommon.NodeServiceReader, nodeName s
 			nodeIDs = append(nodeIDs, *node.UniqueId)
 		}
 		return nil, fmt.Errorf("multiple node IDs found for node %s: %v", nodeName, nodeIDs)
+	}
+	if nodes[0] == nil || nodes[0].UniqueId == nil || strings.TrimSpace(*nodes[0].UniqueId) == "" {
+		return nil, fmt.Errorf("transport node %s has no unique ID", nodeName)
 	}
 	return nodes[0], nil
 }

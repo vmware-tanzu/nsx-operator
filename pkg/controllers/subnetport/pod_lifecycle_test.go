@@ -26,7 +26,7 @@ import (
 	serviceport "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/subnetport"
 )
 
-func TestPodPortCleanupPreservesStatefulSetPorts(t *testing.T) {
+func TestPodPortCleanupByOwner(t *testing.T) {
 	for _, enabled := range []bool{true, false} {
 		for _, operation := range []string{"subnetport-gc", "pod-gc", "subnetport-delete", "pod-delete"} {
 			t.Run(fmt.Sprintf("%s/enabled=%v", operation, enabled), func(t *testing.T) {
@@ -35,22 +35,25 @@ func TestPodPortCleanupPreservesStatefulSetPorts(t *testing.T) {
 				require.NoError(t, v1.AddToScheme(scheme))
 				require.NoError(t, v1alpha1.AddToScheme(scheme))
 				api := fake.NewClientBuilder().WithScheme(scheme).Build()
-				cfg := &config.NSXOperatorConfig{NsxConfig: &config.NsxConfig{VpcWcpEnhance: &enabled}}
+				cfg := &config.NSXOperatorConfig{NsxConfig: &config.NsxConfig{VpcWcpEnhance: &enabled}, K8sConfig: &config.K8sConfig{PodV2: servicecommon.Bool(true)}}
 				backend := &podRestorePortsClient{ports: map[string]model.VpcSubnetPort{}}
 				svc := &serviceport.SubnetPortService{Service: servicecommon.Service{
 					Client: api, NSXConfig: cfg, NSXClient: &nsx.Client{PortClient: backend},
 				}, SubnetPortStore: newPodRestorePortStore()}
-				for _, id := range []string{"ordinary", "stateful"} {
+				for _, id := range []string{"v1", "v2", "v1-stateful", "v2-stateful"} {
 					parent := "/orgs/default/projects/default/vpcs/vpc/subnets/subnet"
 					port := &model.VpcSubnetPort{Id: servicecommon.String(id), DisplayName: servicecommon.String(id),
 						ParentPath: &parent, Path: servicecommon.String(parent + "/ports/" + id), Tags: []model.Tag{
 							{Scope: servicecommon.String(servicecommon.TagScopeNamespace), Tag: servicecommon.String("ns")},
 							{Scope: servicecommon.String(servicecommon.TagScopePodName), Tag: servicecommon.String("gone")},
 							{Scope: servicecommon.String(servicecommon.TagScopePodUID), Tag: servicecommon.String(id + "-pod")},
-							{Scope: servicecommon.String(servicecommon.TagScopeSubnetPortCRName), Tag: servicecommon.String("gone")},
-							{Scope: servicecommon.String(servicecommon.TagScopeSubnetPortCRUID), Tag: servicecommon.String(id + "-cr")},
 						}}
-					if id == "stateful" {
+					if id == "v2" || id == "v2-stateful" {
+						port.Tags = append(port.Tags,
+							model.Tag{Scope: servicecommon.String(servicecommon.TagScopeSubnetPortCRName), Tag: servicecommon.String("gone")},
+							model.Tag{Scope: servicecommon.String(servicecommon.TagScopeSubnetPortCRUID), Tag: servicecommon.String(id + "-cr")})
+					}
+					if id == "v1-stateful" || id == "v2-stateful" {
 						port.Tags = append(port.Tags, model.Tag{Scope: servicecommon.String(servicecommon.TagScopeStatefulSetUID), Tag: servicecommon.String("sts-uid")})
 					}
 					require.NoError(t, svc.SubnetPortStore.Apply(port))
@@ -74,14 +77,18 @@ func TestPodPortCleanupPreservesStatefulSetPorts(t *testing.T) {
 					_, err = p.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "gone"}})
 				}
 				require.NoError(t, err)
-				require.NotContains(t, backend.ports, "ordinary")
-				require.Nil(t, svc.SubnetPortStore.GetByKey("ordinary"))
+				owned, other := "v1", "v2"
+				if operation == "subnetport-gc" || operation == "subnetport-delete" {
+					owned, other = "v2", "v1"
+				}
+				require.NotContains(t, backend.ports, owned)
+				require.Nil(t, svc.SubnetPortStore.GetByKey(owned))
+				require.Contains(t, backend.ports, other)
+				require.Contains(t, backend.ports, other+"-stateful")
 				if enabled {
-					require.Contains(t, backend.ports, "stateful")
-					require.NotNil(t, svc.SubnetPortStore.GetByKey("stateful"))
+					require.Contains(t, backend.ports, owned+"-stateful")
 				} else {
-					require.Empty(t, backend.ports)
-					require.Nil(t, svc.SubnetPortStore.GetByKey("stateful"))
+					require.NotContains(t, backend.ports, owned+"-stateful")
 				}
 			})
 		}
@@ -159,11 +166,12 @@ func TestPodRestoreListRequiresRealizedCurrentOwner(t *testing.T) {
 		name, ownerUID                             string
 		realized, terminal, wantRestore, wantError bool
 		terminating                                bool
-		v2mode                                     bool
+		v2mode, unmarked                           bool
 		staticAlloc                                v1alpha1.StaticIPAllocationType
 		savedState, gatewayOnly                    bool
 		readyMismatch                              bool
 	}{
+		{name: "unmarked-v1-with-v2-enabled", v2mode: true, unmarked: true, ownerUID: "pod-uid", realized: true, savedState: true},
 		{name: "realized", v2mode: true, ownerUID: "pod-uid", realized: true, wantRestore: true},
 		{name: "legacy-mac-v2-disabled", ownerUID: "pod-uid", realized: true},
 		{name: "saved-cr-state-v2-disabled", ownerUID: "pod-uid", savedState: true},
@@ -188,9 +196,12 @@ func TestPodRestoreListRequiresRealizedCurrentOwner(t *testing.T) {
 			scheme := runtime.NewScheme()
 			require.NoError(t, v1.AddToScheme(scheme))
 			require.NoError(t, v1alpha1.AddToScheme(scheme))
-			pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns", UID: "pod-uid"}}
+			pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns", UID: "pod-uid", Annotations: map[string]string{}}}
+			if !tc.unmarked {
+				pod.Annotations[servicecommon.AnnotationPodNodeType] = servicecommon.PodNodeTypeVirtualNode
+			}
 			if tc.realized {
-				pod.Annotations = map[string]string{servicecommon.AnnotationPodMAC: "02:50:56:00:00:01"}
+				pod.Annotations[servicecommon.AnnotationPodMAC] = "02:50:56:00:00:01"
 			}
 			if tc.terminal {
 				pod.Status.Phase = v1.PodSucceeded

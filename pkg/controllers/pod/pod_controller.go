@@ -67,10 +67,6 @@ func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 
 	r.StatusUpdater.IncreaseSyncTotal()
 
-	if nsx.PodV2FeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig) {
-		return r.reconcilePodV2(ctx, req)
-	}
-
 	pod := &v1.Pod{}
 	if err := r.Client.Get(ctx, req.NamespacedName, pod); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -84,6 +80,9 @@ func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		log.Error(err, "Unable to fetch Pod", "Pod", req.NamespacedName)
 		return common.ResultRequeue, err
 	}
+	if common.IsVirtualNodePod(pod) && nsx.PodV2FeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig) {
+		return r.reconcilePodV2(ctx, req, pod)
+	}
 	if len(pod.Spec.NodeName) == 0 {
 		log.Info("Pod is not scheduled on Node yet, skipping", "Pod", req.NamespacedName)
 		return common.ResultNormal, nil
@@ -92,20 +91,8 @@ func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 	return r.reconcileLegacy(ctx, req, pod)
 }
 
-// reconcilePodV2 handles pod reconciliation when Pod 2.0 (pod_v2) is enabled.
-// For Pod 2.0, the Pod controller only creates/manages the SubnetPort CR, while
-// the SubnetPort controller takes care of the NSX SubnetPort lifecycle.
-func (r *PodReconciler) reconcilePodV2(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	pod := &v1.Pod{}
-	if err := r.Client.Get(ctx, req.NamespacedName, pod); err != nil {
-		if apierrors.IsNotFound(err) {
-			r.StatusUpdater.DeleteSuccess(req.NamespacedName, nil)
-			return common.ResultNormal, nil
-		}
-		log.Error(err, "Unable to fetch Pod", "Pod", req.NamespacedName)
-		return common.ResultNormal, err
-	}
-
+// reconcilePodV2 manages the Kubernetes CR. The SubnetPort controller manages its NSX port.
+func (r *PodReconciler) reconcilePodV2(ctx context.Context, req ctrl.Request, pod *v1.Pod) (ctrl.Result, error) {
 	if common.PodIsDeleted(pod) {
 		subnetPort, err := common.GetSubnetPortForPod(ctx, r.Client, pod)
 		if err != nil {
@@ -268,7 +255,6 @@ func (r *PodReconciler) reconcileLegacy(ctx context.Context, req ctrl.Request, p
 		log.Info("Got NSX Subnet for Pod", "NSX Subnet path", nsxSubnetPath, "pod.Name", pod.Name, "pod.UID", pod.UID)
 		node, err := r.GetNodeByName(pod.Spec.NodeName)
 		if err != nil {
-			// The error at the very beginning of the operator startup is expected because at that time the node may be not cached yet. We can expect the retry to become normal.
 			log.Error(err, "Failed to get Node ID for Pod", "pod.Name", req.NamespacedName, "pod.UID", pod.UID, "node", pod.Spec.NodeName)
 			return common.ResultRequeue, err
 		}
@@ -317,7 +303,7 @@ func (r *PodReconciler) reconcileLegacy(ctx context.Context, req ctrl.Request, p
 			return common.ResultRequeue, err
 		}
 		if subnetPort != nil {
-			skip, err := r.shouldSkipStatefulSetSubnetPortDeletion(ctx, req.Namespace, subnetPort)
+			skip, err := r.shouldSkipPodPortDeletion(ctx, req.Namespace, subnetPort)
 			if err != nil {
 				r.StatusUpdater.DeleteFail(req.NamespacedName, pod, err)
 				return common.ResultRequeue, err
@@ -475,15 +461,15 @@ func (r *PodReconciler) CollectGarbage(ctx context.Context) error {
 	var errList []error
 	diffSet := nsxSubnetPortSet.Difference(PodSet)
 	for elem := range diffSet {
-		// StatefulSet pod ports are keyed in the pod-UID index but may briefly outlive the old Pod
-		// object (crash/replace window). STS SubnetPort lifecycle is owned by the StatefulSet
-		// reconciler when the feature is enabled; do not delete here (same as deleteSubnetPortByPodName).
+		// Both CR-managed and StatefulSet ports can outlive the Pod in this index.
 		store := r.SubnetPortService.SubnetPortStore
 		if store != nil && store.Indexer != nil {
-			if nsxSubnetPort := store.GetByKey(elem); nsxSubnetPort != nil &&
-				r.SubnetPortService.NSXClient != nil &&
-				nsx.StatefulSetPodSubnetPortFeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig) && common.IsStatefulSetSubnetPort(nsxSubnetPort) {
-				log.Info("Skipping pod GC for StatefulSet pod subnet port", "NSXSubnetPortID", elem, "statefulset-uid", common.GetStsUID(nsxSubnetPort))
+			port := store.GetByKey(elem)
+			if port == nil || hasSubnetPortCROwner(port) {
+				continue
+			}
+			if common.IsStatefulSetSubnetPort(port) && nsx.StatefulSetPodSubnetPortFeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig) {
+				log.Info("Skipping pod GC for StatefulSet pod subnet port", "NSXSubnetPortID", elem, "statefulset-uid", common.GetStsUID(port))
 				continue
 			}
 		}
@@ -580,7 +566,7 @@ func (r *PodReconciler) deleteSubnetPortByPodName(ctx context.Context, ns string
 	nsxSubnetPorts := r.SubnetPortService.ListSubnetPortByPodName(ns, name)
 
 	for _, nsxSubnetPort := range nsxSubnetPorts {
-		skip, err := r.shouldSkipStatefulSetSubnetPortDeletion(ctx, ns, nsxSubnetPort)
+		skip, err := r.shouldSkipPodPortDeletion(ctx, ns, nsxSubnetPort)
 		if err != nil {
 			return err
 		}
@@ -597,7 +583,16 @@ func (r *PodReconciler) deleteSubnetPortByPodName(ctx context.Context, ns string
 	return nil
 }
 
-func (r *PodReconciler) shouldSkipStatefulSetSubnetPortDeletion(ctx context.Context, ns string, subnetPort *model.VpcSubnetPort) (bool, error) {
+func hasSubnetPortCROwner(port *model.VpcSubnetPort) bool {
+	return nsxutil.FindTag(port.Tags, servicecommon.TagScopeSubnetPortCRUID) != ""
+}
+
+func (r *PodReconciler) shouldSkipPodPortDeletion(ctx context.Context, ns string, subnetPort *model.VpcSubnetPort) (bool, error) {
+	// A Pod-owned CR also tags its NSX port with the Pod UID and name.
+	// Its SubnetPort controller handles deletion even after the Pod disappears.
+	if hasSubnetPortCROwner(subnetPort) {
+		return true, nil
+	}
 	if !nsx.StatefulSetPodSubnetPortFeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig) || !r.isStatefulSetSubnetPort(subnetPort) {
 		return false, nil
 	}
