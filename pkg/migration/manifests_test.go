@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -133,7 +134,15 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 	}
 	sourcePermissions := map[string]map[string]bool{}
 	statusPatches := false
+	stagingShare := false
 	for _, rule := range role.Rules {
+		if slices.Contains(rule.Resources, "supervisornamespaces") && slices.Contains(rule.Verbs, "patch") {
+			stagingShare = true
+			require.Equal(t, []string{"iaas.vmware.com"}, rule.APIGroups)
+			require.Equal(t, []string{"vmware-system-net-staging"}, rule.ResourceNames)
+			require.ElementsMatch(t, []string{"get", "patch"}, rule.Verbs)
+		}
+		require.NotContains(t, rule.Resources, "vpcnetworkconfigurations")
 		for _, group := range rule.APIGroups {
 			if group == "netoperator.vmware.com" {
 				for _, resource := range rule.Resources {
@@ -160,6 +169,7 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 	}
 	expectedSourcePermissions := map[string][]string{
 		"networks":                      {"get", "list"},
+		"vdnsubnetlinks":                {"create", "get", "list"},
 		"vspheredistributednetworks":    {"get", "list"},
 		"ippools":                       {"get", "list"},
 		"ipaddressallocations":          {"get", "list", "create", "delete"},
@@ -182,4 +192,5 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 		require.ElementsMatch(t, expectedVerbs, actualVerbs, "unexpected verbs for %s", resource)
 	}
 	require.True(t, statusPatches)
+	require.True(t, stagingShare)
 }

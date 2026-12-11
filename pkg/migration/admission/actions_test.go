@@ -78,6 +78,11 @@ func TestActionPrerequisites(t *testing.T) {
 				{"namespace successful rollback reopens Evaluate", admissionv1.Update, "Rollback", "Evaluate", "Rollback", "Succeeded", 5, 5, "", true, isNamespace},
 				{"namespace unverified rollback cannot reopen Evaluate", admissionv1.Update, "Rollback", "Evaluate", "Rollback", "Succeeded", 5, 5, "", false, false},
 				{"namespace failed rollback cannot reopen Evaluate", admissionv1.Update, "Rollback", "Evaluate", "Rollback", "Failed", 5, 5, "", false, false},
+				{"namespace rollback from queued Commit", admissionv1.Update, "Commit", "Rollback", "Execute", "Succeeded", 5, 4, "", false, isNamespace},
+				{"namespace rollback from running Commit preflight", admissionv1.Update, "Commit", "Rollback", "Commit", "Running", 5, 5, "", false, isNamespace},
+				{"namespace rollback from failed Commit preflight", admissionv1.Update, "Commit", "Rollback", "Commit", "Failed", 5, 5, "", false, isNamespace},
+				{"namespace rollback denies stale Commit", admissionv1.Update, "Commit", "Rollback", "Commit", "Failed", 5, 4, "", false, false},
+				{"namespace rollback denies irreversible Commit", admissionv1.Update, "Commit", "Rollback", "Commit", "Failed", 5, 5, "Commit", false, false},
 				{"namespace Execute to Commit", admissionv1.Update, "Execute", "Commit", "Execute", "Succeeded", 4, 4, "", false, isNamespace},
 				{"infrastructure Execute to Finalize", admissionv1.Update, "Execute", "Finalize", "Execute", "Succeeded", 4, 4, "", false, !isNamespace},
 			}
@@ -116,6 +121,9 @@ func TestDeleteDuringExecuteOrRollback(t *testing.T) {
 			} {
 				t.Run(tc.action+"/"+tc.state+"/"+tc.phase, func(t *testing.T) {
 					old := map[string]any{"metadata": map[string]any{"generation": 4}, "spec": map[string]any{"action": tc.action}, "status": map[string]any{"lastAction": tc.action, "actionState": tc.state, "actionGeneration": tc.generation, "observedGeneration": tc.generation, "phase": tc.phase}}
+					if tc.action == "Rollback" && tc.allowed {
+						old["status"].(map[string]any)["rollbackComplete"] = true
+					}
 					if tc.irreversible != "" {
 						old["status"].(map[string]any)["irreversibleAction"] = tc.irreversible
 					}

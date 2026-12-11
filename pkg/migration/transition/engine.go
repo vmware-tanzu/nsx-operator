@@ -154,7 +154,8 @@ func (e *Engine) Reconcile(ctx context.Context, req Request) (Result, error) {
 		Block(req.Status, req.Generation, "InvalidAction", "Requested action is not supported by this transition kind")
 		return Result{}, nil
 	}
-	if req.Status.ActionState == api.ActionStateSucceeded && req.Status.ActionGeneration == req.Generation && req.Status.LastAction == req.Action {
+	if req.Status.ActionState == api.ActionStateSucceeded && req.Status.ActionGeneration == req.Generation &&
+		req.Status.LastAction == req.Action && rollbackCheckpointVerified(req) {
 		req.Status.Phase = completedPhase(req.Stage, req.Action)
 		commitCondition(req, metav1.ConditionTrue, "CommitCompleted", "Namespace migration commit completed")
 		infraCondition(req, metav1.ConditionTrue, "CutoverVerified", "Control plane infrastructure transition completed")
@@ -266,6 +267,16 @@ func (e *Engine) Reconcile(ctx context.Context, req Request) (Result, error) {
 	infraCondition(req, metav1.ConditionTrue, "CutoverVerified", "Control plane infrastructure transition completed")
 	condition(req.Status, req.Generation, metav1.ConditionTrue, "ActionCompleted", "Requested migration action completed")
 	return Result{Outcome: OutcomeSucceeded}, nil
+}
+
+// An old success marker without restoration proof cannot release the batch
+// slot. Re-run the idempotent Rollback handler to verify the live state.
+func rollbackCheckpointVerified(req Request) bool {
+	if req.Stage != Namespaces || req.Action != api.ActionRollback {
+		return true
+	}
+	batch, ok := req.Object.(*api.NamespaceNetworkTransition)
+	return ok && batch.Status != nil && batch.Status.RollbackComplete
 }
 
 // updateRollbackCheckpoint clears restored-state evidence when a new mutation

@@ -25,6 +25,7 @@ import (
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
+	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/config"
 	"github.com/vmware-tanzu/nsx-operator/pkg/logger"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration"
@@ -158,6 +159,9 @@ func startManager(ctx context.Context, opts *options, deps managerDependencies) 
 		return err
 	}
 	if err := netop.AddToScheme(scheme); err != nil {
+		return err
+	}
+	if err := vpc.AddToScheme(scheme); err != nil {
 		return err
 	}
 	// Disabled startup only needs local REST configuration to construct the

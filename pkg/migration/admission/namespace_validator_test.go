@@ -319,6 +319,58 @@ func supervisorNamespaceRequest(operation admissionv1.Operation, object, usernam
 	}}
 }
 
+func TestStageOneAllowsOnlyMigrationControllerToAddStagingShares(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	batch := &api.NamespaceNetworkTransition{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 2},
+		Spec:       api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}},
+		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+			LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 2, ObservedGeneration: 2,
+		}},
+	}
+	validator := NamespaceLifecycleValidator{Reader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch).Build(), ControllerUser: "controller"}
+	const before = `{"spec":{"networking":{"vpcNetworkConfig":{"vpc":"vpc","sharedSubnets":[{"path":"first","vmDefault":"True"}]}}}}`
+	const after = `{"spec":{"networking":{"vpcNetworkConfig":{"vpc":"vpc","sharedSubnets":[{"path":"first","vmDefault":"True"},{"path":"second"}]}}}}`
+	for _, tc := range []struct {
+		name, namespace, user, spec string
+		allowed                     bool
+	}{
+		{"migration staging share", "vmware-system-net-staging", "controller", after, true},
+		{"tenant namespace", "tenant", "controller", after, false},
+		{"ordinary user", "vmware-system-net-staging", "user", after, false},
+		{"replace share", "vmware-system-net-staging", "controller",
+			`{"spec":{"networking":{"vpcNetworkConfig":{"vpc":"vpc","sharedSubnets":[{"path":"second"}]}}}}`, false},
+		{"change VPC", "vmware-system-net-staging", "controller",
+			`{"spec":{"networking":{"vpcNetworkConfig":{"vpc":"other","sharedSubnets":[{"path":"first","vmDefault":"True"},{"path":"second"}]}}}}`, false},
+		{"change labels", "vmware-system-net-staging", "controller",
+			`{"metadata":{"labels":{"changed":"true"}},"spec":{"networking":{"vpcNetworkConfig":{"vpc":"vpc","sharedSubnets":[{"path":"first","vmDefault":"True"},{"path":"second"}]}}}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := supervisorNamespaceRequest(admissionv1.Update, tc.spec, tc.user)
+			req.Name = tc.namespace
+			req.OldObject = runtime.RawExtension{Raw: []byte(before)}
+			require.Equal(t, tc.allowed, validator.Handle(context.Background(), req).Allowed)
+		})
+	}
+	req := supervisorNamespaceRequest(admissionv1.Update, after, "controller")
+	req.Name = "vmware-system-net-staging"
+	req.OldObject = runtime.RawExtension{Raw: []byte(before)}
+	validator.Reader = fake.NewClientBuilder().WithScheme(scheme).Build()
+	require.False(t, validator.Handle(context.Background(), req).Allowed)
+	stale := batch.DeepCopy()
+	stale.Status.ActionGeneration = 1
+	validator.Reader = fake.NewClientBuilder().WithScheme(scheme).WithObjects(stale).Build()
+	require.False(t, validator.Handle(context.Background(), req).Allowed)
+	validator.Reader = fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch).Build()
+	req.OldObject.Raw = []byte(`{"spec":{"vpcNetworkConfig":{"sharedSubnets":[]}}}`)
+	req.Object.Raw = []byte(`{"spec":{"vpcNetworkConfig":{"sharedSubnets":[{"path":"second"}]}}}`)
+	require.True(t, validator.Handle(context.Background(), req).Allowed)
+	req.Object.Raw = []byte(`{"metadata":{"deletionTimestamp":"2026-01-01T00:00:00Z"},"spec":{"networking":{"vpcNetworkConfig":{"vpc":"vpc","sharedSubnets":[{"path":"first","vmDefault":"True"},{"path":"second"}]}}}}`)
+	req.OldObject.Raw = []byte(`{"metadata":{"deletionTimestamp":"2026-01-01T00:00:00Z"},"spec":{"networking":{"vpcNetworkConfig":{"vpc":"vpc","sharedSubnets":[{"path":"first","vmDefault":"True"}]}}}}`)
+	require.False(t, validator.Handle(context.Background(), req).Allowed)
+}
+
 func TestNamespaceProviderDetectionHelpers(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
