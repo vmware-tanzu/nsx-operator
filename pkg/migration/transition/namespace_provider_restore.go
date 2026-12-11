@@ -1,0 +1,133 @@
+// Copyright © 2026 Broadcom, Inc. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package transition
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
+)
+
+// NamespaceProviderRestore handles the configuration step of batch Rollback.
+// The Rollback reconciler calls it after restoring source attachments and address ownership.
+type NamespaceProviderRestore struct {
+	Reader client.Reader
+	Writer client.Writer
+}
+
+func (h NamespaceProviderRestore) Reconcile(ctx context.Context, req Request) (Result, error) {
+	batch, ok := req.Object.(*api.NamespaceNetworkTransition)
+	if !ok || batch == nil || batch.Status == nil || batch.UID == "" || len(batch.Spec.Namespaces) == 0 ||
+		req.Status == nil || req.Stage != Namespaces || req.Action != api.ActionRollback || h.Reader == nil || h.Writer == nil {
+		return Result{}, fmt.Errorf("provider restoration requires a live Namespace Rollback request, reader, and writer")
+	}
+	if err := checkNamespaceActionCheckpoint(ctx, h.Reader, batch, req.Generation, api.ActionRollback); err != nil {
+		return Result{}, err
+	}
+	checkpoints := make(map[string]*api.NamespaceProviderConfiguration, len(batch.Status.NamespaceStatuses))
+	for _, entry := range batch.Status.NamespaceStatuses {
+		checkpoint := entry.ProviderConfiguration
+		// Admission allows Rollback directly after Execute or after one Commit attempt.
+		if checkpoint != nil && checkpoint.ExecuteGeneration > 0 &&
+			(checkpoint.ExecuteGeneration == req.Generation-1 || checkpoint.ExecuteGeneration == req.Generation-2) {
+			checkpoints[entry.Name] = checkpoint
+		}
+	}
+	type change struct {
+		intent namespaceProviderIntent
+		source map[string]any
+	}
+	var changes []change
+	waiting := false
+	for _, name := range batch.Spec.Namespaces {
+		intent, err := readNamespaceProviderIntent(ctx, h.Reader, name)
+		if err != nil {
+			return Result{}, fmt.Errorf("reading provider intent for namespace %q: %w", name, err)
+		}
+		checkpoint := checkpoints[name]
+		if checkpoint == nil {
+			if intent.vpc != nil {
+				return Result{}, fmt.Errorf("SupervisorNamespace %q has VPC intent without a provider checkpoint for this Rollback", name)
+			}
+			if err := requireVDSProvider(ctx, h.Reader, name); err != nil {
+				return Result{}, fmt.Errorf("verifying untouched namespace %q: %w", name, err)
+			}
+			continue
+		}
+		if checkpoint.SupervisorNamespaceUID != string(intent.supervisor.GetUID()) {
+			return Result{}, fmt.Errorf("SupervisorNamespace %q identity differs from the provider checkpoint", name)
+		}
+		source, err := savedVDSConfiguration(checkpoint)
+		if err != nil {
+			return Result{}, fmt.Errorf("SupervisorNamespace %q: %w", name, err)
+		}
+		if intent.vpc == nil {
+			if !equality.Semantic.DeepEqual(intent.vds, source) {
+				return Result{}, fmt.Errorf("SupervisorNamespace %q VDS configuration differs from the saved source", name)
+			}
+			ready, err := h.vdsProviderRestored(ctx, intent.supervisor)
+			if err != nil {
+				return Result{}, fmt.Errorf("verifying restored provider in namespace %q: %w", name, err)
+			}
+			waiting = waiting || !ready
+			continue
+		}
+		matches, err := intent.matchesVPC(checkpoint.Target)
+		if err != nil {
+			return Result{}, err
+		}
+		if !matches {
+			return Result{}, fmt.Errorf("SupervisorNamespace %q VPC configuration differs from the recorded target", name)
+		}
+		changes = append(changes, change{intent: intent, source: source})
+	}
+	for _, change := range changes {
+		if err := checkNamespaceActionCheckpoint(ctx, h.Reader, batch, req.Generation, api.ActionRollback); err != nil {
+			return Result{}, err
+		}
+		intent := change.intent
+		updated := intent.supervisor.DeepCopy()
+		unstructured.RemoveNestedField(updated.Object, append(intent.parent, "vpcNetworkConfig")...)
+		if err := unstructured.SetNestedMap(updated.Object, change.source, append(intent.parent, "vsphereNetworkConfig")...); err != nil {
+			return Result{}, err
+		}
+		if err := h.Writer.Patch(ctx, updated, client.MergeFromWithOptions(intent.supervisor, client.MergeFromWithOptimisticLock{})); err != nil {
+			return Result{}, fmt.Errorf("restoring SupervisorNamespace %q: %w", updated.GetName(), err)
+		}
+	}
+	if waiting || len(changes) != 0 {
+		return Result{Outcome: OutcomeInProgress, RequeueAfter: 15 * time.Second}, nil
+	}
+	setNamespaceProviderCondition(req, metav1.ConditionFalse, "VDSProviderRestored", "All namespaces have restored the source VDS provider configuration")
+	return Result{Outcome: OutcomeSucceeded}, nil
+}
+
+func (h NamespaceProviderRestore) vdsProviderRestored(ctx context.Context, supervisor *unstructured.Unstructured) (bool, error) {
+	_, nnc, err := readReconciledNamespaceConfiguration(ctx, h.Reader, supervisor)
+	if _, pending := err.(namespaceProviderPending); pending || apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil || nnc.Spec.Type != netop.NetworkProviderVSphereDistributed {
+		return false, err
+	}
+	var settings netop.NetworkSettings
+	err = h.Reader.Get(ctx, client.ObjectKey{Namespace: supervisor.GetName(), Name: "default"}, &settings)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return settings.DeletionTimestamp.IsZero() && metav1.IsControlledBy(&settings, nnc) &&
+		settings.Provider == netop.NetworkProviderVSphereDistributed && settings.LegacyProvider == "", nil
+}

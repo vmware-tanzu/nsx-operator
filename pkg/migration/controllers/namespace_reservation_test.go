@@ -51,15 +51,21 @@ func TestNamespaceControllerBlocksUnstagedWorkloadBeforeHandoff(t *testing.T) {
 	supervisorNamespace := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace",
 		"metadata": map[string]any{"name": "tenant", "uid": "supervisor-namespace-uid"},
+		"spec":     map[string]any{"networking": map[string]any{"vsphereNetworkConfig": map[string]any{}}},
 	}}
+	settings := &netop.NetworkSettings{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "tenant"}, Provider: netop.NetworkProviderVSphereDistributed}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "tenant", UID: "pod-uid"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.10"}}
-	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, batch).WithObjects(infra, batch, namespace, supervisorNamespace, pod).Build()
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, batch).WithObjects(infra, batch, namespace, supervisorNamespace, pod, settings).Build()
 	handoffs := 0
 	handler := transition.NamespaceExecuteHandler{
 		Staging: reservation.StagingObserver{Reader: kube},
+		Writer:  kube,
 		ReadState: func(context.Context, *api.NamespaceNetworkTransition) (transition.NamespaceCutoverState, error) {
-			return transition.NamespaceCutoverState{Prepared: true}, nil
+			const vpcPath = "/orgs/default/projects/default/vpcs/tenant"
+			return transition.NamespaceCutoverState{Prepared: true, Targets: map[string]api.NamespaceVPCTarget{
+				"tenant": {VPC: vpcPath, SharedSubnets: []api.NamespaceSharedSubnet{{Name: "workload-network", Path: vpcPath + "/subnets/workload"}}},
+			}}, nil
 		},
 		Cutover: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
 			handoffs++
@@ -83,4 +89,5 @@ func TestNamespaceControllerBlocksUnstagedWorkloadBeforeHandoff(t *testing.T) {
 	require.NotNil(t, condition)
 	require.Equal(t, "ReservationsPending", condition.Reason)
 	require.Equal(t, api.ActionStateRunning, batch.Status.ActionState)
+	require.Empty(t, batch.Status.NamespaceStatuses)
 }

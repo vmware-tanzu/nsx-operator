@@ -14,15 +14,6 @@ rules:
   - create
   - patch
 - apiGroups:
-  - iaas.vmware.com
-  resourceNames:
-  - vmware-system-net-staging
-  resources:
-  - supervisornamespaces
-  verbs:
-  - get
-  - patch
-- apiGroups:
   - ""
   resources:
   - namespaces
@@ -91,6 +82,7 @@ rules:
   - supervisornamespaces
   verbs:
   - get
+  - patch
 - apiGroups:
   - netoperator.vmware.com
   resources:
@@ -118,7 +110,16 @@ rules:
   - list
 - apiGroups:
   - netoperator.vmware.com
+  resourceNames:
+  - default
   resources:
+  - networksettings
+  verbs:
+  - get
+- apiGroups:
+  - netoperator.vmware.com
+  resources:
+  - namespacenetworkconfigurations
   - workloadnetworkconfigurations
   verbs:
   - get

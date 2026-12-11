@@ -374,6 +374,68 @@ spec:
                       maxLength: 64
                       minLength: 1
                       type: string
+                    providerConfiguration:
+                      description: ProviderConfiguration records the source intent
+                        and approved target before the provider changes.
+                      properties:
+                        executeGeneration:
+                          format: int64
+                          minimum: 1
+                          type: integer
+                        supervisorNamespaceUID:
+                          maxLength: 128
+                          minLength: 1
+                          type: string
+                        target:
+                          description: NamespaceVPCTarget is the existing VPC and
+                            workload Subnets selected by the verified mapping.
+                          properties:
+                            sharedSubnets:
+                              items:
+                                description: NamespaceSharedSubnet identifies a Subnet
+                                  to expose in the namespace.
+                                properties:
+                                  name:
+                                    maxLength: 253
+                                    minLength: 1
+                                    type: string
+                                  path:
+                                    maxLength: 2048
+                                    minLength: 1
+                                    type: string
+                                  podDefault:
+                                    type: boolean
+                                  vmDefault:
+                                    type: boolean
+                                required:
+                                - name
+                                - path
+                                type: object
+                              maxItems: 32
+                              minItems: 1
+                              type: array
+                              x-kubernetes-list-map-keys:
+                              - path
+                              x-kubernetes-list-type: map
+                            vpc:
+                              maxLength: 2048
+                              minLength: 1
+                              type: string
+                          required:
+                          - sharedSubnets
+                          - vpc
+                          type: object
+                        vsphereNetworkConfig:
+                          description: VSphereNetworkConfig is the exact source provider
+                            configuration.
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                      required:
+                      - executeGeneration
+                      - supervisorNamespaceUID
+                      - target
+                      - vsphereNetworkConfig
+                      type: object
                     reason:
                       description: Reason identifies the machine-readable cause of
                         the Namespace outcome.

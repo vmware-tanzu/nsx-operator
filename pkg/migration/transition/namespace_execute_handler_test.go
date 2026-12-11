@@ -30,25 +30,44 @@ import (
 )
 
 func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	scheme := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, api.AddToScheme, vpc.AddToScheme, netop.AddToScheme, vmapi.AddToScheme} {
 		require.NoError(t, add(scheme))
 	}
+	registerProviderSupervisorNamespaces(scheme)
 	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", UID: "batch-uid", Generation: 2}}
 	batch.Spec.Action = api.ActionExecute
 	batch.Spec.Namespaces = []string{"tenant", "second-tenant"}
-	status := &api.TransitionStatus{LastAction: api.ActionExecute, ActionGeneration: 2, ObservedGeneration: 2, ActionState: api.ActionStateRunning}
-	batch.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: *status}
+	batch.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+		LastAction: api.ActionExecute, ActionGeneration: 2, ObservedGeneration: 2, ActionState: api.ActionStateRunning,
+	}}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "tenant", UID: "pod-uid"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.10"}}
-	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(batch).WithObjects(batch, pod,
-		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}},
-		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "second-tenant"}}).Build()
+	tenant := newProviderFixture("tenant")
+	second := newProviderFixture("second-tenant")
+	tenant.useVDS()
+	second.useVDS()
+
+	var written []string
+	interrupt := true
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(batch).WithObjects(batch, pod).
+		WithObjects(tenant.objects()...).WithObjects(second.objects()...).
+		WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if obj.GetName() == second.ns.Name && interrupt {
+				interrupt = false
+				return apierrors.NewTimeoutError("simulated partial batch write", 0)
+			}
+			written = append(written, obj.GetName())
+			return c.Patch(ctx, obj, patch, opts...)
+		}}).Build()
+	target := mappedNamespaceTarget()
+	state := NamespaceCutoverState{Prepared: true, Frontend: reservation.VIPFrontend{VPCPath: testLBVPC},
+		Targets: map[string]api.NamespaceVPCTarget{tenant.ns.Name: target, second.ns.Name: target}}
 	handoffs := 0
-	state := NamespaceCutoverState{Prepared: true}
 	handler := NamespaceExecuteHandler{
 		Staging: reservation.StagingObserver{Reader: kube},
+		Writer:  kube,
 		ReadState: func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error) {
 			return state, nil
 		},
@@ -58,58 +77,87 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 		}),
 	}
 	engine := Engine{Enabled: true, Handlers: map[Key]Handler{{Namespaces, api.ActionExecute}: handler}}
-	req := Request{Stage: Namespaces, Object: batch, Action: api.ActionExecute, Generation: batch.Generation, Status: status}
-	result, err := engine.Reconcile(ctx, req)
+	reconcile := func() (Result, error) {
+		t.Helper()
+		require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(batch), batch))
+		req := Request{Stage: Namespaces, Object: batch, Action: api.ActionExecute, Generation: batch.Generation, Status: &batch.Status.TransitionStatus}
+		result, err := engine.Reconcile(ctx, req)
+		require.NoError(t, kube.Status().Update(ctx, batch))
+		return result, err
+	}
+	result, err := reconcile()
 	require.NoError(t, err)
 	require.Equal(t, OutcomeInProgress, result.Outcome)
-	require.Equal(t, 0, handoffs)
-	require.Equal(t, "ReservationsPending", meta.FindStatusCondition(status.Conditions, "StagedReservationsReady").Reason)
+	require.Empty(t, written)
+	require.Empty(t, batch.Status.NamespaceStatuses)
+	require.Equal(t, "ReservationsPending", meta.FindStatusCondition(batch.Status.Conditions, "StagedReservationsReady").Reason)
 
 	require.NoError(t, kube.Delete(ctx, pod))
-	_, err = engine.Reconcile(ctx, req)
+	result, err = reconcile()
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	require.Empty(t, written, "the original desired configuration must be persisted first")
+	require.Len(t, batch.Status.NamespaceStatuses, 2)
+	for _, entry := range batch.Status.NamespaceStatuses {
+		require.JSONEq(t, `{"networks":[{"name":"workload-network"}]}`, string(entry.ProviderConfiguration.VSphereNetworkConfig.Raw))
+		require.Equal(t, target, entry.ProviderConfiguration.Target)
+	}
+
+	result, err = reconcile()
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	require.Equal(t, []string{tenant.ns.Name}, written)
+	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(tenant.supervisor), tenant.supervisor))
+	require.Equal(t, map[string]any{"keep": "unchanged", "networking": map[string]any{
+		"vpcNetworkConfig": map[string]any{"vpc": testTenantVPC, "sharedSubnets": []any{
+			map[string]any{"name": "workload-network", "path": testTenantVPC + "/subnets/workload", "vmDefault": "True"},
+		}},
+	}}, tenant.supervisor.Object["spec"])
+
+	require.NoError(t, kube.Create(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "post-switch", Namespace: tenant.ns.Name, UID: "new-pod-uid"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.11"}}))
+	blocked := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "before-switch", Namespace: second.ns.Name, UID: "pending-pod-uid"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.12"}}
+	require.NoError(t, kube.Create(ctx, blocked))
+	_, err = reconcile()
+	require.NoError(t, err)
+	require.Equal(t, []string{tenant.ns.Name}, written, "a partial switch still gates untouched members")
+	require.NoError(t, kube.Delete(ctx, blocked))
+	_, err = reconcile()
+	require.NoError(t, err)
+	require.Equal(t, []string{tenant.ns.Name, second.ns.Name}, written, "retry only patches pending intent")
+	require.Zero(t, handoffs)
+
+	for _, fixture := range []providerFixture{tenant, second} {
+		require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(fixture.settings), fixture.settings))
+		fixture.settings.Provider = netop.NetworkProviderVPC
+		fixture.settings.LegacyProvider = netop.NetworkProviderVSphereDistributed
+		require.NoError(t, kube.Update(ctx, fixture.settings))
+	}
+	_, err = reconcile()
+	require.NoError(t, err)
+	require.Zero(t, handoffs, "the workload subnet mapping must also propagate")
+	for _, fixture := range []providerFixture{tenant, second} {
+		require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(fixture.nnc), fixture.nnc))
+		fixture.nnc.Spec.VPCConfig.SharedSubnets = []netop.SharedSubnet{{Path: testTenantVPC + "/subnets/workload", Name: "workload-network", VMDefault: netop.SharedSubnetDefaultTrue}}
+		require.NoError(t, kube.Update(ctx, fixture.nnc))
+		require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(fixture.config), fixture.config))
+		fixture.config.Spec.Subnets = []vpc.SharedSubnet{{Path: testTenantVPC + "/subnets/workload", Name: "workload-network", VMDefault: true}}
+		require.NoError(t, kube.Update(ctx, fixture.config))
+	}
+	_, err = reconcile()
 	require.NoError(t, err)
 	require.Equal(t, 1, handoffs)
-	require.True(t, meta.IsStatusConditionTrue(status.Conditions, "StagedReservationsReady"))
+	require.True(t, meta.IsStatusConditionTrue(batch.Status.Conditions, api.ConditionNetworkProviderTransitioned))
 
-	state.SwitchingNamespaces = []string{"tenant"}
-	require.NoError(t, kube.Create(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "post-switch", Namespace: "tenant", UID: "new-pod-uid"},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.11"}}))
-	_, err = engine.Reconcile(ctx, req)
-	require.NoError(t, err)
-	require.Equal(t, 2, handoffs, "resume follows observed switch state")
-
-	require.NoError(t, kube.Create(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "before-switch", Namespace: "second-tenant", UID: "pending-pod-uid"},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.12"}}))
-	_, err = engine.Reconcile(ctx, req)
-	require.NoError(t, err)
-	require.Equal(t, 2, handoffs, "a started switch never bypasses the gate for another namespace")
-
-	cause := errors.New("frontend VPC is unavailable")
-	handler.ReadState = func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error) {
-		return NamespaceCutoverState{}, cause
+	state.Targets[tenant.ns.Name] = api.NamespaceVPCTarget{
+		VPC:           testTenantVPC,
+		SharedSubnets: []api.NamespaceSharedSubnet{{Name: "different", Path: testTenantVPC + "/subnets/different"}},
 	}
-	engine.Handlers[Key{Namespaces, api.ActionExecute}] = handler
-	_, err = engine.Reconcile(ctx, req)
-	require.ErrorIs(t, err, cause)
-	stage := meta.FindStatusCondition(status.Conditions, "StagedReservationsReady")
-	require.Equal(t, "PreparationCheckFailed", stage.Reason)
-	ready := meta.FindStatusCondition(status.Conditions, "Ready")
-	require.Equal(t, "ActionFailed", ready.Reason)
-	require.ErrorContains(t, err, "verifying provider and preparation state")
-	require.Contains(t, ready.Message, cause.Error())
-	require.Equal(t, 2, handoffs)
-
-	require.NoError(t, kube.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "before-switch", Namespace: "second-tenant"}}))
-	handler.ReadState = func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error) {
-		// Invalidate the checkpoint after the initial read but before handoff.
-		batch.Status.ActionGeneration = 1
-		require.NoError(t, kube.Status().Update(ctx, batch))
-		return state, nil
-	}
-	_, err = handler.Reconcile(ctx, req)
-	require.ErrorContains(t, err, "has no active checkpoint")
-	require.False(t, meta.IsStatusConditionTrue(status.Conditions, "StagedReservationsReady"))
-	require.Equal(t, 2, handoffs, "a stale checkpoint cannot resume provider cutover")
+	_, err = reconcile()
+	require.ErrorContains(t, err, "approved target changed")
+	require.Len(t, written, 2)
+	require.Equal(t, 1, handoffs)
 }
 
 func TestNamespaceExecuteReadErrors(t *testing.T) {
@@ -142,8 +190,11 @@ func TestNamespaceExecuteReadErrors(t *testing.T) {
 			status := &api.TransitionStatus{LastAction: api.ActionExecute, ActionGeneration: 2, ObservedGeneration: 2, ActionState: api.ActionStateRunning}
 			batch.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: *status}
 			checkpoints := 0
+			registerProviderSupervisorNamespaces(scheme)
+			tenant := newProviderFixture("tenant")
+			tenant.useVDS()
 			kube := fake.NewClientBuilder().WithScheme(scheme).
-				WithObjects(batch, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}}).
+				WithObjects(batch).WithObjects(tenant.objects()...).
 				WithInterceptorFuncs(interceptor.Funcs{
 					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 						switch obj.(type) {
@@ -169,8 +220,10 @@ func TestNamespaceExecuteReadErrors(t *testing.T) {
 			handler := NamespaceExecuteHandler{
 				Staging: reservation.StagingObserver{Reader: kube},
 				ReadState: func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error) {
-					return NamespaceCutoverState{Prepared: true}, tc.preparation
+					return NamespaceCutoverState{Prepared: true, Frontend: reservation.VIPFrontend{VPCPath: testLBVPC},
+						Targets: map[string]api.NamespaceVPCTarget{"tenant": mappedNamespaceTarget()}}, tc.preparation
 				},
+				Writer: kube,
 				Cutover: handlerFunc(func(context.Context, Request) (Result, error) {
 					t.Fatal("handed off despite a failed read")
 					return Result{}, nil

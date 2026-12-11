@@ -47,7 +47,7 @@ func Validate(ctx context.Context, reader client.Reader, names []string) error {
 		if !namespace.DeletionTimestamp.IsZero() {
 			return unavailable(fmt.Errorf("Kubernetes Namespace %q is terminating", name))
 		}
-		supervisorNamespace, err := getSupervisorNamespace(ctx, reader, name)
+		supervisorNamespace, err := GetSupervisorNamespace(ctx, reader, name)
 		if err != nil {
 			return err
 		}
@@ -72,7 +72,8 @@ func validateNames(names []string) error {
 	return nil
 }
 
-func getSupervisorNamespace(ctx context.Context, reader client.Reader, name string) (*unstructured.Unstructured, error) {
+// GetSupervisorNamespace reads the live SupervisorNamespace and handles both served API versions.
+func GetSupervisorNamespace(ctx context.Context, reader client.Reader, name string) (*unstructured.Unstructured, error) {
 	var lastErr, notFoundErr error
 	for _, version := range []string{"v1alpha2", "v1alpha1"} {
 		object := &unstructured.Unstructured{}

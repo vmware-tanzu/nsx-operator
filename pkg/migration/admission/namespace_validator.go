@@ -130,9 +130,8 @@ func (v NamespaceLifecycleValidator) Handle(ctx context.Context, req admission.R
 		}
 		return admission.Allowed("new namespace defaults to VDS during Stage 1")
 	}
-	if req.Operation == admissionv1.Update && namespaceProviderConfigurationChanged(oldObject, object) {
-		if req.Name == "vmware-system-net-staging" && v.ControllerUser != "" && req.UserInfo.Username == v.ControllerUser &&
-			onlyStagingSharesAdded(oldObject, object) {
+	if req.Operation == admissionv1.Update && v.ControllerUser != "" && req.UserInfo.Username == v.ControllerUser {
+		if name == "vmware-system-net-staging" && onlyStagingSharesAdded(oldObject, object) {
 			if !oldObject.GetDeletionTimestamp().IsZero() || !object.GetDeletionTimestamp().IsZero() {
 				return admission.Denied("staging SupervisorNamespace is being deleted")
 			}
@@ -148,6 +147,9 @@ func (v NamespaceLifecycleValidator) Handle(ctx context.Context, req admission.R
 			}
 			return admission.Denied("staging subnet shares require an active Namespace Execute checkpoint")
 		}
+		return admission.Denied("migration controller updates require an active NamespaceNetworkTransition or an eligible staging subnet share")
+	}
+	if req.Operation == admissionv1.Update && namespaceProviderConfigurationChanged(oldObject, object) {
 		coexistence, err := v.inCoexistenceMode(ctx)
 		if err != nil {
 			return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("checking namespace provider update: %w", err))

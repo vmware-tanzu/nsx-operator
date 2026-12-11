@@ -112,6 +112,9 @@ func RecordNamespace(batch []string, status *api.NamespaceNetworkTransitionStatu
 	}
 	for i := range status.NamespaceStatuses {
 		if status.NamespaceStatuses[i].Name == entry.Name {
+			if entry.ProviderConfiguration == nil {
+				entry.ProviderConfiguration = status.NamespaceStatuses[i].ProviderConfiguration
+			}
 			status.NamespaceStatuses[i] = entry
 			return nil
 		}
