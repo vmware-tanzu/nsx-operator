@@ -9,7 +9,6 @@ import (
 	"time"
 
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -35,15 +34,6 @@ func (h NamespaceProviderRestore) Reconcile(ctx context.Context, req Request) (R
 	if err := checkNamespaceActionCheckpoint(ctx, h.Reader, batch, req.Generation, api.ActionRollback); err != nil {
 		return Result{}, err
 	}
-	checkpoints := make(map[string]*api.NamespaceProviderConfiguration, len(batch.Status.NamespaceStatuses))
-	for _, entry := range batch.Status.NamespaceStatuses {
-		checkpoint := entry.ProviderConfiguration
-		// Admission allows Rollback directly after Execute or after one Commit attempt.
-		if checkpoint != nil && checkpoint.ExecuteGeneration > 0 &&
-			(checkpoint.ExecuteGeneration == req.Generation-1 || checkpoint.ExecuteGeneration == req.Generation-2) {
-			checkpoints[entry.Name] = checkpoint
-		}
-	}
 	type change struct {
 		intent namespaceProviderIntent
 		source map[string]any
@@ -55,26 +45,13 @@ func (h NamespaceProviderRestore) Reconcile(ctx context.Context, req Request) (R
 		if err != nil {
 			return Result{}, fmt.Errorf("reading provider intent for namespace %q: %w", name, err)
 		}
-		checkpoint := checkpoints[name]
-		if checkpoint == nil {
-			if intent.vpc != nil {
-				return Result{}, fmt.Errorf("SupervisorNamespace %q has VPC intent without a provider checkpoint for this Rollback", name)
-			}
-			if err := requireVDSProvider(ctx, h.Reader, name); err != nil {
-				return Result{}, fmt.Errorf("verifying untouched namespace %q: %w", name, err)
-			}
-			continue
-		}
-		if checkpoint.SupervisorNamespaceUID != string(intent.supervisor.GetUID()) {
-			return Result{}, fmt.Errorf("SupervisorNamespace %q identity differs from the provider checkpoint", name)
-		}
-		source, err := savedVDSConfiguration(checkpoint)
+		source, err := retainedVDSConfiguration(ctx, h.Reader, name)
 		if err != nil {
-			return Result{}, fmt.Errorf("SupervisorNamespace %q: %w", name, err)
+			return Result{}, fmt.Errorf("reconstructing source for namespace %q: %w", name, err)
 		}
 		if intent.vpc == nil {
-			if !equality.Semantic.DeepEqual(intent.vds, source) {
-				return Result{}, fmt.Errorf("SupervisorNamespace %q VDS configuration differs from the saved source", name)
+			if !sameVDSConfiguration(intent.vds, source) {
+				return Result{}, fmt.Errorf("SupervisorNamespace %q VDS configuration differs from retained Networks", name)
 			}
 			ready, err := h.vdsProviderRestored(ctx, intent.supervisor, source)
 			if err != nil {
@@ -83,12 +60,8 @@ func (h NamespaceProviderRestore) Reconcile(ctx context.Context, req Request) (R
 			waiting = waiting || !ready
 			continue
 		}
-		matches, err := intent.matchesVPC(checkpoint.Target)
-		if err != nil {
+		if err := requireMigrationProvider(ctx, h.Reader, name); err != nil {
 			return Result{}, err
-		}
-		if !matches {
-			return Result{}, fmt.Errorf("SupervisorNamespace %q VPC configuration differs from the recorded target", name)
 		}
 		changes = append(changes, change{intent: intent, source: source})
 	}
@@ -123,21 +96,21 @@ func (h NamespaceProviderRestore) vdsProviderRestored(ctx context.Context, super
 	}
 	defaultNetwork, _, err := unstructured.NestedString(source, "defaultWorkloadNetwork")
 	if err != nil {
-		return false, fmt.Errorf("reading saved default workload network: %w", err)
+		return false, fmt.Errorf("reading retained default workload network: %w", err)
 	}
 	networks, _, err := unstructured.NestedSlice(source, "networks")
 	if err != nil {
-		return false, fmt.Errorf("reading saved workload networks: %w", err)
+		return false, fmt.Errorf("reading retained workload networks: %w", err)
 	}
 	expected := sets.New[string]()
 	for _, network := range networks {
 		ref, ok := network.(map[string]any)
 		if !ok {
-			return false, fmt.Errorf("saved workload network is invalid")
+			return false, fmt.Errorf("retained workload network is invalid")
 		}
 		name, ok := ref["name"].(string)
 		if !ok || name == "" || expected.Has(name) {
-			return false, fmt.Errorf("saved workload network name is missing or duplicated")
+			return false, fmt.Errorf("retained workload network name is missing or duplicated")
 		}
 		expected.Insert(name)
 	}

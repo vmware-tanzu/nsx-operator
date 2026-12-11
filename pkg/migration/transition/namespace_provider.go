@@ -33,7 +33,7 @@ func (e namespaceProviderPending) Error() string { return string(e) }
 
 // observeNamespaceProvider follows the per-namespace configuration through the
 // controller references and the associations published on the core Namespace.
-func observeNamespaceProvider(ctx context.Context, reader client.Reader, name, lbVPC string, expected *api.NamespaceVPCTarget) error {
+func observeNamespaceProvider(ctx context.Context, reader client.Reader, name, lbVPC string, expected *NamespaceVPCTarget) error {
 	supervisor, err := namespaces.GetSupervisorNamespace(ctx, reader, name)
 	if err != nil {
 		return err

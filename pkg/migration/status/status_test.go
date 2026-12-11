@@ -64,9 +64,7 @@ func TestCheckpointAndWorkflowRecovery(t *testing.T) {
 
 func TestNamespaceProgressRetainsOtherRecords(t *testing.T) {
 	obj := &api.NamespaceNetworkTransition{Spec: api.NamespaceNetworkTransitionSpec{Namespaces: []string{"one", "two", "three"}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{Phase: api.PhaseExecuting}}}
-	checkpoint := &api.NamespaceProviderConfiguration{ExecuteGeneration: 2, SupervisorNamespaceUID: "one-uid"}
 	entry := api.NamespaceStatus{Name: "one", Phase: api.PhaseCompleted, Reason: "CutoverVerified", Message: "Workloads and VIPs verified"}
-	require.NoError(t, RecordNamespace(obj.Spec.Namespaces, obj.Status, api.NamespaceStatus{Name: "one", ProviderConfiguration: checkpoint}))
 	require.NoError(t, RecordNamespace(obj.Spec.Namespaces, obj.Status, entry))
 	require.NoError(t, RecordNamespace(obj.Spec.Namespaces, obj.Status, api.NamespaceStatus{Name: "two", Phase: api.PhaseFailed, Reason: "RebindFailed", Message: "VM timeout"}))
 	require.NoError(t, RecordNamespace(obj.Spec.Namespaces, obj.Status, entry))
@@ -75,7 +73,6 @@ func TestNamespaceProgressRetainsOtherRecords(t *testing.T) {
 	require.Equal(t, api.PhaseExecuting, obj.Status.Phase, "per-namespace progress must not promote batch success")
 	require.Error(t, RecordNamespace(obj.Spec.Namespaces, obj.Status, api.NamespaceStatus{Name: "other"}))
 	require.Len(t, obj.Status.NamespaceStatuses, 2)
-	entry.ProviderConfiguration = checkpoint
 	require.Equal(t, entry, obj.Status.NamespaceStatuses[0])
 }
 
