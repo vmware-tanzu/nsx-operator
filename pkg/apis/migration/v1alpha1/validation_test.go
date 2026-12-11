@@ -53,7 +53,8 @@ func TestInputAdmission(t *testing.T) {
 				require.Contains(t, statusProperties, "lbSNATIPAllocations")
 				require.Contains(t, statusProperties, "sourceLBProvider")
 				workflowProperties := statusProperties["nsxWorkflows"].Items.Schema.Properties
-				require.Contains(t, workflowProperties, "workflowID")
+				require.Contains(t, workflowProperties, "workflowIDs")
+				require.NotContains(t, workflowProperties, "workflowID")
 				allocationStatus := properties["status"].Properties["lbSNATIPAllocations"].Items.Schema
 				require.ElementsMatch(t, []string{"ipAddress"}, allocationStatus.Required)
 			}
@@ -114,6 +115,18 @@ func TestInputAdmission(t *testing.T) {
 					}
 				})
 			}
+			check("accepts grouped workflow status", nil, func(o map[string]any) {
+				o["status"] = map[string]any{"nsxWorkflows": []any{
+					map[string]any{"vdnName": "single-vdn", "workflowIDs": []any{"single-workflow"}},
+					map[string]any{"vdnName": "grouped-vdn", "workflowIDs": []any{"shared-workflow", "another-workflow"}},
+					map[string]any{"vdnName": "alias-vdn", "workflowIDs": []any{"shared-workflow"}},
+				}}
+			}, true)
+			check("requires plural workflow IDs", nil, func(o map[string]any) {
+				o["status"] = map[string]any{"nsxWorkflows": []any{
+					map[string]any{"vdnName": "legacy-vdn", "workflowID": "legacy-workflow"},
+				}}
+			}, false)
 			legacyAction := "Rollback"
 			if stage == "namespaces" {
 				legacyAction = "Finalize"

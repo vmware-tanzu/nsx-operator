@@ -39,13 +39,13 @@ func TestObservationPreservesActionAndMilestones(t *testing.T) {
 
 func TestCheckpointAndWorkflowRecovery(t *testing.T) {
 	s := &api.TransitionStatus{}
-	first := api.NSXWorkflowStatus{VDNName: "vdn-a", WorkflowID: "workflow-a"}
-	second := api.NSXWorkflowStatus{VDNName: "vdn-b", WorkflowID: "workflow-b"}
+	first := api.NSXWorkflowStatus{VDNName: "vdn-a", WorkflowIDs: []string{"workflow-a"}}
+	second := api.NSXWorkflowStatus{VDNName: "vdn-b", WorkflowIDs: []string{"workflow-b"}}
 	require.NoError(t, RecordWorkflow(s, first))
 	require.NoError(t, RecordWorkflow(s, second))
 	require.NoError(t, RecordWorkflow(s, first))
 	require.Equal(t, []api.NSXWorkflowStatus{first, second}, s.NSXWorkflows)
-	require.Error(t, RecordWorkflow(s, api.NSXWorkflowStatus{VDNName: "vdn-a", WorkflowID: "replacement"}))
+	require.Error(t, RecordWorkflow(s, api.NSXWorkflowStatus{VDNName: "vdn-a"}))
 	for i, action := range []api.Action{api.ActionEvaluate, api.ActionExecute, api.ActionRollback} {
 		require.NoError(t, RecordAction(s, action, api.ActionStateRunning, int64(i+1)))
 		require.NoError(t, RecordAction(s, action, api.ActionStateFailed, int64(i+1)))
@@ -93,4 +93,12 @@ func TestInvalidReportsDoNotMutateStatus(t *testing.T) {
 		require.Error(t, update(s))
 		require.Equal(t, &api.TransitionStatus{}, s)
 	}
+}
+
+func TestRecordWorkflowAppendsHandlesToExistingVDN(t *testing.T) {
+	state := &api.TransitionStatus{NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "vdn-a", WorkflowIDs: []string{"old"}}}}
+	expanded := api.NSXWorkflowStatus{VDNName: "vdn-a", WorkflowIDs: []string{"old", "group"}}
+	require.NoError(t, RecordWorkflow(state, expanded))
+	require.NoError(t, RecordWorkflow(state, expanded))
+	require.Equal(t, []api.NSXWorkflowStatus{{VDNName: "vdn-a", WorkflowIDs: []string{"group", "old"}}}, state.NSXWorkflows)
 }

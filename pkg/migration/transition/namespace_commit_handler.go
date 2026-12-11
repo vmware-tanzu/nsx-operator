@@ -6,7 +6,6 @@ package transition
 import (
 	"context"
 	"fmt"
-	"sort"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -36,13 +35,12 @@ func (h *NamespaceCommitHandler) Reconcile(ctx context.Context, req Request) (Re
 	if !ok || batch == nil || req.Status == nil {
 		return Result{}, fmt.Errorf("namespace Commit requires a NamespaceNetworkTransition and status")
 	}
-	if h.Workflows == nil {
-		return Result{}, fmt.Errorf("NSX workflow deletion is unavailable")
-	}
-
-	workflowIDs, err := validateCommitWorkflowIDs(req.Status.NSXWorkflows)
+	workflowIDs, err := namespaceWorkflowIDs(req)
 	if err != nil {
 		return Result{}, err
+	}
+	if len(workflowIDs) > 0 && h.Workflows == nil {
+		return Result{}, fmt.Errorf("NSX workflow deletion is unavailable")
 	}
 	if req.Status.IrreversibleAction == "" {
 		if batch.Status == nil {
@@ -78,87 +76,5 @@ func (h *NamespaceCommitHandler) validateCommit(ctx context.Context, batch *api.
 			return fmt.Errorf("namespace %q has not completed verified network execution", namespace)
 		}
 	}
-	if h.Reader == nil {
-		return fmt.Errorf("namespace Commit requires a live reader for shared-workflow checks")
-	}
-	var batches api.NamespaceNetworkTransitionList
-	if err := h.Reader.List(ctx, &batches); err != nil {
-		return fmt.Errorf("listing namespace workflow consumers: %w", err)
-	}
-	for i := range batches.Items {
-		other := &batches.Items[i]
-		if other.Name == batch.Name || other.Status == nil {
-			continue
-		}
-		for _, workflow := range other.Status.NSXWorkflows {
-			if !containsWorkflow(workflowIDs, workflow.WorkflowID) {
-				continue
-			}
-			if !namespaceBatchStillUsesWorkflow(other) {
-				continue
-			}
-			return fmt.Errorf("workflow %q is still referenced by namespace transition %q", workflow.WorkflowID, other.Name)
-		}
-	}
-	return nil
-}
-
-// namespaceBatchStillUsesWorkflow reports whether a batch that recorded a
-// workflow may still need it. Workflow identities are retained after rollback
-// for history, so a verified rollback releases the reference. An Evaluate
-// requested after rollback also leaves RollbackComplete set. Execute and an
-// in-progress Rollback remain active references.
-func namespaceBatchStillUsesWorkflow(batch *api.NamespaceNetworkTransition) bool {
-	if batch == nil || batch.Status == nil {
-		return false
-	}
-	status := batch.Status
-	if status.IrreversibleAction == string(api.ActionCommit) &&
-		status.Phase == api.PhaseCommitted && status.ActionState == api.ActionStateSucceeded {
-		return false
-	}
-	if status.RollbackComplete && batch.Spec.Action == api.ActionEvaluate {
-		return false
-	}
-	if status.RollbackComplete && batch.Spec.Action == api.ActionRollback &&
-		status.LastAction == api.ActionRollback &&
-		status.ActionState == api.ActionStateSucceeded &&
-		status.Phase == api.PhaseRolledBack &&
-		status.ActionGeneration == batch.Generation &&
-		status.ObservedGeneration == batch.Generation {
-		return false
-	}
-	return true
-}
-
-func validateCommitWorkflowIDs(workflows []api.NSXWorkflowStatus) ([]string, error) {
-	if len(workflows) == 0 {
-		return nil, fmt.Errorf("namespace Commit has no recorded NSX workflows")
-	}
-	if len(workflows) > 1000 {
-		return nil, fmt.Errorf("namespace Commit exceeds the workflow limit")
-	}
-	ids := make([]string, 0, len(workflows))
-	seen := make(map[string]struct{}, len(workflows))
-	for _, workflow := range workflows {
-		if workflow.VDNName == "" || workflow.WorkflowID == "" {
-			return nil, fmt.Errorf("namespace Commit contains an incomplete workflow identity")
-		}
-		if _, exists := seen[workflow.WorkflowID]; exists {
-			return nil, fmt.Errorf("namespace Commit contains duplicate workflow ID %q", workflow.WorkflowID)
-		}
-		seen[workflow.WorkflowID] = struct{}{}
-		ids = append(ids, workflow.WorkflowID)
-	}
-	sort.Strings(ids)
-	return ids, nil
-}
-
-func containsWorkflow(ids []string, candidate string) bool {
-	for _, id := range ids {
-		if id == candidate {
-			return true
-		}
-	}
-	return false
+	return checkOtherWorkflowConsumers(ctx, h.Reader, batch.Name, workflowIDs)
 }

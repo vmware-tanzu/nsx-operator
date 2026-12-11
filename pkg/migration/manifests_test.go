@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -133,22 +132,30 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 		}
 	}
 	sourcePermissions := map[string]map[string]bool{}
+	corePermissions := map[string][]string{}
+	stagingPermissions := map[string][]string{}
 	statusPatches := false
 	stagingShare := false
-	stagingVPCConfig := false
 	for _, rule := range role.Rules {
-		if slices.Contains(rule.Resources, "supervisornamespaces") && slices.Contains(rule.Verbs, "patch") {
-			stagingShare = true
-			require.Equal(t, []string{"iaas.vmware.com"}, rule.APIGroups)
-			require.Equal(t, []string{"vmware-system-net-staging"}, rule.ResourceNames)
-			require.ElementsMatch(t, []string{"get", "patch"}, rule.Verbs)
-		}
-		if slices.Contains(rule.Resources, "vpcnetworkconfigurations") {
-			stagingVPCConfig = true
-			require.Equal(t, []string{"crd.nsx.vmware.com"}, rule.APIGroups)
-			require.ElementsMatch(t, []string{"get"}, rule.Verbs)
+		for _, resource := range rule.Resources {
+			if resource == "supervisornamespaces" && len(rule.ResourceNames) != 0 {
+				stagingShare = true
+				require.Equal(t, []string{"iaas.vmware.com"}, rule.APIGroups)
+				require.Equal(t, []string{"vmware-system-net-staging"}, rule.ResourceNames)
+				require.ElementsMatch(t, []string{"get", "patch"}, rule.Verbs)
+			}
 		}
 		for _, group := range rule.APIGroups {
+			if group == "crd.nsx.vmware.com" {
+				for _, resource := range rule.Resources {
+					stagingPermissions[resource] = append(stagingPermissions[resource], rule.Verbs...)
+				}
+			}
+			if group == "" {
+				for _, resource := range rule.Resources {
+					corePermissions[resource] = append(corePermissions[resource], rule.Verbs...)
+				}
+			}
 			if group == "netoperator.vmware.com" {
 				for _, resource := range rule.Resources {
 					if sourcePermissions[resource] == nil {
@@ -199,5 +206,13 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 	}
 	require.True(t, statusPatches)
 	require.True(t, stagingShare)
-	require.True(t, stagingVPCConfig)
+	require.ElementsMatch(t, []string{"get", "list"}, corePermissions["namespaces"])
+	require.Equal(t, []string{"list"}, corePermissions["services"])
+	require.Equal(t, []string{"list"}, corePermissions["pods"])
+	require.Equal(t, map[string][]string{
+		"ipaddressallocations":     {"get"},
+		"subnetipreservations":     {"get"},
+		"subnets":                  {"get"},
+		"vpcnetworkconfigurations": {"get"},
+	}, stagingPermissions)
 }

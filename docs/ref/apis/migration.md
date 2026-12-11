@@ -144,7 +144,7 @@ _Appears in:_
 | `actionState` _[ActionState](#actionstate)_ | ActionState reports whether lastAction is running, succeeded, or failed. |  | Enum: [Running Succeeded Failed] <br /> |
 | `actionGeneration` _integer_ | ActionGeneration is the desired-state generation checkpointed for lastAction.<br />It stays unchanged when a newer request is blocked, so previous success cannot satisfy that request. |  | Minimum: 1 <br /> |
 | `irreversibleAction` _string_ | IrreversibleAction identifies the action whose point of no return has been persisted.<br />It is set only after prerequisite checks and before irreversible external changes.<br />Once set, only that action may be resumed and this checkpoint cannot be cleared. |  | Enum: [Commit Finalize] <br /> |
-| `nsxWorkflows` _[NSXWorkflowStatus](#nsxworkflowstatus) array_ | NSXWorkflows records the exact external workflow handle for each source VDN. |  | MaxItems: 1000 <br /> |
+| `nsxWorkflows` _[NSXWorkflowStatus](#nsxworkflowstatus) array_ | NSXWorkflows records the external workflow handles for each source VDN. |  | MaxItems: 1000 <br /> |
 | `requiredInputs` _[RequiredInput](#requiredinput) array_ | RequiredInputs describe administrator inputs required before proceeding. |  | MaxItems: 1000 <br /> |
 | `optionalInputs` _[OptionalInput](#optionalinput) array_ | OptionalInputs describe optional overrides the UI may offer during Evaluate.<br />Omitting these inputs uses defaults and does not block evaluation. Handlers<br />publish/clear them with RequiredInputs for ObservedGeneration, remove frozen<br />resource names, and revalidate live eligibility before accepting overrides.<br />This is advisory UI information, not a resource inventory or a review gate. |  | MaxItems: 5000 <br /> |
 | `lbSNATIPAllocations` _[IPAllocationStatus](#ipallocationstatus) array_ | LBSNATIPAllocations records the accepted IPv4 LB SNAT address. Once recorded,<br />spec.networkConfiguration.lbSNATIPs cannot be added, changed, or removed<br />during Evaluate. spec.targetLBProvider and spec.nsxProjectID must also<br />remain unchanged. The accepted allocation cannot be changed or removed;<br />recording it does not itself allocate or release an address. |  | MaxItems: 1 <br />MinItems: 1 <br /> |
@@ -308,7 +308,7 @@ _Appears in:_
 
 
 
-NSXWorkflowStatus records a resumable NSX conversion workflow for one source VDN.
+NSXWorkflowStatus records resumable NSX conversion workflows for one source VDN.
 
 
 
@@ -320,7 +320,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `vdnName` _string_ | VDNName identifies the source VSphereDistributedNetwork for this workflow. |  | MaxLength: 256 <br />MinLength: 1 <br /> |
-| `workflowID` _string_ | WorkflowID is the persisted NSX handle used for retries, rollback, and cleanup. |  | MaxLength: 256 <br />MinLength: 1 <br /> |
+| `workflowIDs` _string array_ | WorkflowIDs lists the NSX workflow handles for the backing DVPGs that required conversion. A workflow can occur on several VDNs. |  | MinItems: 1 <br />MaxItems: 1000 <br /> |
 
 
 #### NamespaceNetworkConfiguration
@@ -399,7 +399,7 @@ _Appears in:_
 | `actionState` _[ActionState](#actionstate)_ | ActionState reports whether lastAction is running, succeeded, or failed. |  | Enum: [Running Succeeded Failed] <br /> |
 | `actionGeneration` _integer_ | ActionGeneration is the desired-state generation checkpointed for lastAction.<br />It stays unchanged when a newer request is blocked, so previous success cannot satisfy that request. |  | Minimum: 1 <br /> |
 | `irreversibleAction` _string_ | IrreversibleAction identifies the action whose point of no return has been persisted.<br />It is set only after prerequisite checks and before irreversible external changes.<br />Once set, only that action may be resumed and this checkpoint cannot be cleared. |  | Enum: [Commit Finalize] <br /> |
-| `nsxWorkflows` _[NSXWorkflowStatus](#nsxworkflowstatus) array_ | NSXWorkflows records the exact external workflow handle for each source VDN. |  | MaxItems: 1000 <br /> |
+| `nsxWorkflows` _[NSXWorkflowStatus](#nsxworkflowstatus) array_ | NSXWorkflows records the external workflow handles for each source VDN. |  | MaxItems: 1000 <br /> |
 | `requiredInputs` _[RequiredInput](#requiredinput) array_ | RequiredInputs describe administrator inputs required before proceeding. |  | MaxItems: 1000 <br /> |
 | `optionalInputs` _[OptionalInput](#optionalinput) array_ | OptionalInputs describe optional overrides the UI may offer during Evaluate.<br />Omitting these inputs uses defaults and does not block evaluation. Handlers<br />publish/clear them with RequiredInputs for ObservedGeneration, remove frozen<br />resource names, and revalidate live eligibility before accepting overrides.<br />This is advisory UI information, not a resource inventory or a review gate. |  | MaxItems: 5000 <br /> |
 | `rollbackComplete` _boolean_ | RollbackComplete records that a successful Rollback fully restored the batch.<br />It remains true during Evaluate so infrastructure Finalize can recognize the<br />batch as closed while inputs are re-evaluated. A new Execute, Rollback, or<br />Commit action clears it. |  |  |
@@ -713,7 +713,7 @@ _Appears in:_
 | `actionState` _[ActionState](#actionstate)_ | ActionState reports whether lastAction is running, succeeded, or failed. |  | Enum: [Running Succeeded Failed] <br /> |
 | `actionGeneration` _integer_ | ActionGeneration is the desired-state generation checkpointed for lastAction.<br />It stays unchanged when a newer request is blocked, so previous success cannot satisfy that request. |  | Minimum: 1 <br /> |
 | `irreversibleAction` _string_ | IrreversibleAction identifies the action whose point of no return has been persisted.<br />It is set only after prerequisite checks and before irreversible external changes.<br />Once set, only that action may be resumed and this checkpoint cannot be cleared. |  | Enum: [Commit Finalize] <br /> |
-| `nsxWorkflows` _[NSXWorkflowStatus](#nsxworkflowstatus) array_ | NSXWorkflows records the exact external workflow handle for each source VDN. |  | MaxItems: 1000 <br /> |
+| `nsxWorkflows` _[NSXWorkflowStatus](#nsxworkflowstatus) array_ | NSXWorkflows records the external workflow handles for each source VDN. |  | MaxItems: 1000 <br /> |
 | `requiredInputs` _[RequiredInput](#requiredinput) array_ | RequiredInputs describe administrator inputs required before proceeding. |  | MaxItems: 1000 <br /> |
 | `optionalInputs` _[OptionalInput](#optionalinput) array_ | OptionalInputs describe optional overrides the UI may offer during Evaluate.<br />Omitting these inputs uses defaults and does not block evaluation. Handlers<br />publish/clear them with RequiredInputs for ObservedGeneration, remove frozen<br />resource names, and revalidate live eligibility before accepting overrides.<br />This is advisory UI information, not a resource inventory or a review gate. |  | MaxItems: 5000 <br /> |
 

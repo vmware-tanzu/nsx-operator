@@ -31,16 +31,32 @@ type Preparation struct {
 	WorkflowIDs map[string]string // Keyed by plain DVPG MoID within this VDN.
 }
 
+// WorkflowCheckpoint returns whether the exact workflow ID has been durably
+// recorded. A false result pauses that workflow until the next reconcile.
+type WorkflowCheckpoint func(string) (bool, error)
+
 // Preparer is the VDN mapping step of Execute. Its caller retains the returned
 // workflow IDs for the duration of cutover and rollback, including on retries.
 type Preparer struct {
 	Converter *Converter
 	Publisher Publisher
+	// checkpoint applies only to this reconciliation.
+	checkpoint WorkflowCheckpoint
 }
 
 func (p Preparer) Reconcile(ctx context.Context, plan VDNPlan) (Preparation, error) {
 	results, err := p.ReconcileBatch(ctx, plan.SourceUID, []VDNPlan{plan})
 	return results[plan.SourceName], err
+}
+
+// ReconcileBatchWithCheckpoint fences Namespace conversion writes on a
+// persisted workflow identity.
+func (p Preparer) ReconcileBatchWithCheckpoint(ctx context.Context, transitionUID types.UID, plans []VDNPlan, checkpoint WorkflowCheckpoint) (map[string]Preparation, error) {
+	if checkpoint == nil {
+		return nil, fmt.Errorf("batch preparation requires a workflow checkpoint")
+	}
+	p.checkpoint = checkpoint
+	return p.ReconcileBatch(ctx, transitionUID, plans)
 }
 
 // ReconcileBatch prepares the complete, approved set of VDNs for one Namespace
@@ -120,7 +136,7 @@ func (p Preparer) ReconcileBatch(ctx context.Context, transitionUID types.UID, p
 		if pendingSubnets[subnet] {
 			continue
 		}
-		if conversionErr = p.Converter.reconcileGroup(ctx, transitionUID, group, converted); conversionErr != nil {
+		if conversionErr = p.Converter.reconcileGroup(ctx, transitionUID, group, converted, p.checkpoint); conversionErr != nil {
 			break
 		}
 		pendingSubnets[subnet] = converted[*group[0].tag.Tag].PortSettingPath == ""
