@@ -5166,6 +5166,7 @@ func TestSubnetPortReconciler_updateSubnetPortStatusConditions(t *testing.T) {
 		newConditions    []v1alpha1.Condition
 		expectErr        bool
 		expectConditions bool
+		notFound         bool
 	}{
 		{
 			name: "conditions updated",
@@ -5201,14 +5202,28 @@ func TestSubnetPortReconciler_updateSubnetPortStatusConditions(t *testing.T) {
 			expectErr:        false,
 			expectConditions: false,
 		},
+		{
+			name: "deleted SubnetPort stops status retry",
+			subnetPort: &v1alpha1.SubnetPort{
+				ObjectMeta: metav1.ObjectMeta{Name: "sp-3", Namespace: "ns-1"},
+				Status: v1alpha1.SubnetPortStatus{
+					Conditions: []v1alpha1.Condition{{Type: v1alpha1.Ready, Status: corev1.ConditionTrue}},
+				},
+			},
+			newConditions: []v1alpha1.Condition{{Type: v1alpha1.Ready, Status: corev1.ConditionFalse}},
+			notFound:      true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, key types.NamespacedName, obj *v1alpha1.SubnetPort, opts ...client.GetOption) error {
+				if tt.notFound {
+					return apierrors.NewNotFound(corev1.Resource("subnetports"), tt.subnetPort.Name)
+				}
 				obj.Status = tt.latestSubnetPort.Status
 				return nil
-			})
+			}).Times(1)
 			if tt.expectConditions {
 				fakewriter := fakeStatusWriter{}
 				k8sClient.EXPECT().Status().Return(fakewriter)
