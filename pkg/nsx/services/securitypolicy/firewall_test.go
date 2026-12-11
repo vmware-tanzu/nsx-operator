@@ -2734,6 +2734,102 @@ func TestNativePeerGroupRejectionIsReported(t *testing.T) {
 	require.Empty(t, service.projectGroupStore.ListKeys())
 }
 
+func TestNonDefaultProjectPeerGroupUpgrade(t *testing.T) {
+	service, policy := setupNonDefaultProjectPolicy(t)
+	service.NSXConfig.NsxConfig.VpcWcpEnhance = ptr.To(false)
+	info, err := service.getVPCInfo(policy.Namespace)
+	require.NoError(t, err)
+	storedPolicy, _, _, err := service.buildSecurityPolicy(policy, common.ResourceTypeSecurityPolicy, info, false)
+	require.NoError(t, err)
+	storedPolicy.Path = ptr.To(info.GetVPCPath() + "/security-policies/" + *storedPolicy.Id)
+	storedPolicy.Rules = nil // GET returns the policy without its child rules.
+	patches := gomonkey.ApplyMethodReturn(service.NSXClient.VPCSecurityClient, "Get", *storedPolicy, nil)
+	patches.ApplyPrivateMethod(service, "checkSecurityPolicyRealizationState", func(*SecurityPolicyService, *model.SecurityPolicy, string) error { return nil })
+	t.Cleanup(patches.Reset)
+
+	reconcile := func() error {
+		return service.createOrUpdateVPCSecurityPolicy(policy, common.ResourceTypeSecurityPolicy)
+	}
+	require.NoError(t, reconcile())
+	owner := string(policy.UID)
+	index := common.TagScopeSecurityPolicyUID
+	oldGroups := service.projectGroupStore.GetByIndex(index, owner)
+	oldShares := service.projectShareStore.GetByIndex(index, owner)
+	require.Len(t, oldGroups, 1)
+	require.Len(t, oldShares, 1)
+	oldRules := service.ruleStore.GetByIndex(index, owner)
+	require.Len(t, oldRules, 1)
+	require.Equal(t, []string{*oldGroups[0].Path}, oldRules[0].SourceGroups)
+
+	// Capture the actual Project subtree. Its deletions must be in the same
+	// OrgRoot patch as the rule that now references the Infra group.
+	group, share := *oldGroups[0], *oldShares[0]
+	otherTags := []model.Tag{{Scope: ptr.To(index), Tag: ptr.To("other-uid")}}
+	require.NoError(t, service.projectGroupStore.Add(&model.Group{Id: ptr.To("other-group"), Tags: otherTags}))
+	require.NoError(t, service.projectShareStore.Add(&model.Share{Id: ptr.To("other-share"), Tags: otherTags}))
+	group.MarkedForDelete, share.MarkedForDelete = ptr.To(true), ptr.To(true)
+	expectedDeletes, err := service.wrapHierarchyProjectResources([]model.Share{share}, []model.Group{group})
+	require.NoError(t, err)
+	var calls []string
+	patches.ApplyMethodFunc(service.NSXClient.InfraClient, "Patch", func(model.Infra, *bool) error {
+		calls = append(calls, "infra")
+		return nil
+	})
+	orgError := errors.New("updating rule references failed")
+	patches.ApplyMethodFunc(service.NSXClient.OrgRootClient, "Patch", func(root model.OrgRoot, _ *bool) error {
+		calls = append(calls, "org")
+		org, errs := NewConverter().ConvertToGolang(root.Children[0], model.ChildResourceReferenceBindingType())
+		require.Empty(t, errs)
+		project, errs := NewConverter().ConvertToGolang(org.(model.ChildResourceReference).Children[0], model.ChildResourceReferenceBindingType())
+		require.Empty(t, errs)
+		projectRef := project.(model.ChildResourceReference)
+		require.Equal(t, info.ProjectID, *projectRef.Id)
+		require.Contains(t, projectRef.Children, expectedDeletes[0])
+		return orgError
+	})
+
+	service.NSXConfig.NsxConfig.VpcWcpEnhance = ptr.To(true)
+	require.ErrorIs(t, reconcile(), orgError)
+	require.Equal(t, []string{"infra", "org"}, calls)
+	require.Len(t, service.projectGroupStore.GetByIndex(index, owner), 1)
+	require.Len(t, service.projectShareStore.GetByIndex(index, owner), 1)
+	require.Nil(t, oldGroups[0].MarkedForDelete)
+	require.Nil(t, oldShares[0].MarkedForDelete)
+
+	orgError = nil
+	calls = nil
+	require.NoError(t, reconcile())
+	require.Equal(t, []string{"infra", "org"}, calls)
+	require.Empty(t, service.projectGroupStore.GetByIndex(index, owner))
+	require.Empty(t, service.projectShareStore.GetByIndex(index, owner))
+	groups := service.infraGroupStore.GetByIndex(index, owner)
+	shares := service.infraShareStore.GetByIndex(index, owner)
+	require.Len(t, groups, 1)
+	require.Len(t, shares, 1)
+	require.Equal(t, "/infra/domains/default/groups/"+*groups[0].Id, *groups[0].Path)
+	require.Equal(t, []string{"/orgs/" + info.OrgID + "/projects/" + info.ProjectID}, shares[0].SharedWith)
+	rules := service.ruleStore.GetByIndex(index, owner)
+	require.Len(t, rules, 1)
+	require.Equal(t, []string{*groups[0].Path}, rules[0].SourceGroups)
+
+	// Restarting after an older upgrade can leave only a Project group.
+	// It must still be removed when the desired policy and Infra scope match.
+	require.NoError(t, service.projectGroupStore.Add(oldGroups[0]))
+	expectedDeletes, err = service.wrapHierarchyProjectResources(nil, []model.Group{group})
+	require.NoError(t, err)
+	calls = nil
+	require.NoError(t, reconcile())
+	require.Equal(t, []string{"org"}, calls)
+	require.Empty(t, service.projectGroupStore.GetByIndex(index, owner))
+	require.Len(t, service.infraGroupStore.GetByIndex(index, owner), 1)
+
+	calls = nil
+	require.NoError(t, reconcile())
+	require.Empty(t, calls)
+	require.Equal(t, []string{"other-group"}, service.projectGroupStore.ListKeys())
+	require.Equal(t, []string{"other-share"}, service.projectShareStore.ListKeys())
+}
+
 func Test_createOrUpdateVPCSecurityPolicy(t *testing.T) {
 	config.SetMixedModeStateForTest(false, true)
 	VPCInfo := make([]common.VPCResourceInfo, 1)
@@ -3152,12 +3248,11 @@ func Test_GetFinalSecurityPolicyResourceForT1(t *testing.T) {
 
 			var finalSecurityPolicy *model.SecurityPolicy
 			var finalGroups []model.Group
-			var finalShares []model.Share
-			var finalShareGroups []model.Group
+			var shares vpcShareResources
 			var isChanged bool
 			var err error
 
-			if finalSecurityPolicy, finalGroups, finalShares, finalShareGroups, isChanged, err = fakeService.getFinalSecurityPolicyResource(tt.args.spObj, tt.args.createdFor, nil, false); (err != nil) != tt.wantErr {
+			if finalSecurityPolicy, finalGroups, shares, isChanged, err = fakeService.getFinalSecurityPolicyResource(tt.args.spObj, tt.args.createdFor, nil, false); (err != nil) != tt.wantErr {
 				t.Errorf("getFinalSecurityPolicyResource error = %v, wantErr %v", err, tt.wantErr)
 			}
 
@@ -3168,10 +3263,10 @@ func Test_GetFinalSecurityPolicyResourceForT1(t *testing.T) {
 			assert.Equal(t, tt.wantRuleStoreCount, len(finalSecurityPolicy.Rules))
 
 			if fakeService.NSXConfig.EnableVPCNetwork {
-				assert.Equal(t, tt.wantShareStoreCount, len(finalShares))
-				assert.Equal(t, tt.wantShareGroupStoreCount, len(finalShareGroups))
+				assert.Equal(t, tt.wantShareStoreCount, len(shares.project.shares))
+				assert.Equal(t, tt.wantShareGroupStoreCount, len(shares.project.groups))
 			} else {
-				assert.Equal(t, ([]model.Share)(nil), finalShares)
+				assert.Equal(t, vpcShareResources{}, shares)
 			}
 		})
 	}
@@ -3283,12 +3378,11 @@ func Test_GetFinalSecurityPolicyResourceForVPC(t *testing.T) {
 
 			var finalSecurityPolicy *model.SecurityPolicy
 			var finalGroups []model.Group
-			var finalShares []model.Share
-			var finalShareGroups []model.Group
+			var shares vpcShareResources
 			var isChanged bool
 			var err error
 
-			if finalSecurityPolicy, finalGroups, finalShares, finalShareGroups, isChanged, err = fakeService.getFinalSecurityPolicyResource(tt.args.spObj, tt.args.createdFor, &VPCInfo[0], false); (err != nil) != tt.wantErr {
+			if finalSecurityPolicy, finalGroups, shares, isChanged, err = fakeService.getFinalSecurityPolicyResource(tt.args.spObj, tt.args.createdFor, &VPCInfo[0], false); (err != nil) != tt.wantErr {
 				t.Errorf("getFinalSecurityPolicyResource error = %v, wantErr %v", err, tt.wantErr)
 			}
 
@@ -3299,10 +3393,10 @@ func Test_GetFinalSecurityPolicyResourceForVPC(t *testing.T) {
 			assert.Equal(t, tt.wantRuleStoreCount, len(finalSecurityPolicy.Rules))
 
 			if fakeService.NSXConfig.EnableVPCNetwork {
-				assert.Equal(t, tt.wantShareStoreCount, len(finalShares))
-				assert.Equal(t, tt.wantShareGroupStoreCount, len(finalShareGroups))
+				assert.Equal(t, tt.wantShareStoreCount, len(shares.project.shares))
+				assert.Equal(t, tt.wantShareGroupStoreCount, len(shares.project.groups))
 			} else {
-				assert.Equal(t, ([]model.Share)(nil), finalShares)
+				assert.Equal(t, vpcShareResources{}, shares)
 			}
 			assert.ElementsMatch(t, tt.expectedPolicy.Rules, finalSecurityPolicy.Rules)
 		})
@@ -3568,14 +3662,13 @@ func Test_GetFinalSecurityPolicyResourceFromNetworkPolicy(t *testing.T) {
 			var finalAllowSecurityPolicy *model.SecurityPolicy
 			var finalIsolationSecurityPolicy *model.SecurityPolicy
 			var finalGroups []model.Group
-			var finalShares []model.Share
-			var finalShareGroups []model.Group
+			var shares vpcShareResources
 			var isChanged bool
 
 			convertSecurityPolicy, err := fakeService.convertNetworkPolicyToInternalSecurityPolicies(tt.npObj)
 			assert.Equal(t, nil, err)
 
-			if finalAllowSecurityPolicy, finalGroups, finalShares, finalShareGroups, isChanged, err = fakeService.getFinalSecurityPolicyResource(convertSecurityPolicy[0], common.ResourceTypeNetworkPolicy, &VPCInfo[0], false); (err != nil) != tt.wantErr {
+			if finalAllowSecurityPolicy, finalGroups, shares, isChanged, err = fakeService.getFinalSecurityPolicyResource(convertSecurityPolicy[0], common.ResourceTypeNetworkPolicy, &VPCInfo[0], false); (err != nil) != tt.wantErr {
 				t.Errorf("getFinalSecurityPolicyResource error = %v, wantErr %v", err, tt.wantErr)
 			}
 			assert.Equal(t, *tt.expAllowPolicy.Id, *finalAllowSecurityPolicy.Id)
@@ -3583,11 +3676,11 @@ func Test_GetFinalSecurityPolicyResourceFromNetworkPolicy(t *testing.T) {
 			assert.Equal(t, true, isChanged)
 			assert.Equal(t, tt.wantRuleStoreCount, len(finalAllowSecurityPolicy.Rules))
 			assert.Equal(t, tt.wantAllowPolicyGroupStoreCount, len(finalGroups))
-			assert.Equal(t, tt.wantAllowPolicyShareStoreCount, len(finalShares))
-			assert.Equal(t, tt.wantAllowPolicyShareGroupStoreCount, len(finalShareGroups))
+			assert.Equal(t, tt.wantAllowPolicyShareStoreCount, len(shares.project.shares))
+			assert.Equal(t, tt.wantAllowPolicyShareGroupStoreCount, len(shares.project.groups))
 			assert.ElementsMatch(t, tt.expAllowPolicy.Rules, finalAllowSecurityPolicy.Rules)
 
-			if finalIsolationSecurityPolicy, finalGroups, finalShares, finalShareGroups, isChanged, err = fakeService.getFinalSecurityPolicyResource(convertSecurityPolicy[1], common.ResourceTypeNetworkPolicy, &VPCInfo[0], false); (err != nil) != tt.wantErr {
+			if finalIsolationSecurityPolicy, finalGroups, shares, isChanged, err = fakeService.getFinalSecurityPolicyResource(convertSecurityPolicy[1], common.ResourceTypeNetworkPolicy, &VPCInfo[0], false); (err != nil) != tt.wantErr {
 				t.Errorf("getFinalSecurityPolicyResource error = %v, wantErr %v", err, tt.wantErr)
 			}
 			assert.Equal(t, *tt.expIsolationPolicy.Id, *finalIsolationSecurityPolicy.Id)
@@ -3595,8 +3688,8 @@ func Test_GetFinalSecurityPolicyResourceFromNetworkPolicy(t *testing.T) {
 			assert.Equal(t, true, isChanged)
 			assert.Equal(t, tt.wantRuleStoreCount, len(finalIsolationSecurityPolicy.Rules))
 			assert.Equal(t, tt.wantIsolationPolicyGroupStoreCount, len(finalGroups))
-			assert.Equal(t, tt.wantIsolationPolicyShareStoreCount, len(finalShares))
-			assert.Equal(t, tt.wantIsolationPolicyShareGroupStoreCount, len(finalShareGroups))
+			assert.Equal(t, tt.wantIsolationPolicyShareStoreCount, len(shares.project.shares))
+			assert.Equal(t, tt.wantIsolationPolicyShareGroupStoreCount, len(shares.project.groups))
 			assert.ElementsMatch(t, tt.expIsolationPolicy.Rules, finalIsolationSecurityPolicy.Rules)
 		})
 	}
@@ -4141,7 +4234,12 @@ func Test_applyVPCGroupShareStore(t *testing.T) {
 
 			fakeService.setUpStore(common.TagValueScopeSecurityPolicyUID, false)
 
-			if err := fakeService.applyVPCGroupShareStore(tt.args.groups, tt.args.shares, tt.args.shareGoups, tt.args.isDefaultProject); (err != nil) != tt.wantErr {
+			resources := shareResources{shares: tt.args.shares, groups: tt.args.shareGoups}
+			shares := vpcShareResources{project: resources}
+			if tt.args.isDefaultProject {
+				shares = vpcShareResources{infra: resources}
+			}
+			if err := fakeService.applyVPCGroupShareStore(tt.args.groups, shares); (err != nil) != tt.wantErr {
 				t.Errorf("applyVPCGroupShareStore error = %v, wantErr %v", err, tt.wantErr)
 			}
 

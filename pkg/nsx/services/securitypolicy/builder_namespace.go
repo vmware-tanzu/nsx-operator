@@ -572,16 +572,13 @@ func (service *SecurityPolicyService) buildNativeRulePeerGroup(
 	// In inventory-based model, groups are under Project/Infra scope.
 	// If VPC SecurityPolicy needs to reference this group, a Share is needed.
 	if IsVPCEnabled(service) {
-		var groupShare GroupShare
-		groupShare.shareGroup = &rulePeerGroup
 		sharedWith := service.buildSharedWith(vpcInfo, groupScope)
 		nsxShare, err := service.buildGroupShare(obj, &rulePeerGroup, []string{rulePeerGroupPath}, *sharedWith, vpcInfo, groupScope, createdFor)
 		if err != nil {
 			log.Error(err, "Failed to build NSX share for native group", "ruleGroupName", rulePeerGroupName)
 			return nil, "", nil, err
 		}
-		groupShare.share = nsxShare
-		return nil, rulePeerGroupPath, &groupShare, nil
+		return nil, rulePeerGroupPath, &GroupShare{scope: groupScope, shareGroup: &rulePeerGroup, share: nsxShare}, nil
 	}
 
 	return &rulePeerGroup, rulePeerGroupPath, nil, nil
