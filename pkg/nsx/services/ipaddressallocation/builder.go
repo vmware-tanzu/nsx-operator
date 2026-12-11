@@ -76,25 +76,6 @@ func (service *IPAddressAllocationService) getVPCInfoForCR(o *v1alpha1.IPAddress
 	return service.getVPCInfo(o.Namespace, service.isLBAllocation(o))
 }
 
-func buildIPBlockPath(rawBlock, orgID string) (*string, error) {
-	rawBlock = strings.TrimSpace(rawBlock)
-	if rawBlock == "" {
-		return nil, nil
-	}
-
-	projectID, ipBlockID, found := strings.Cut(rawBlock, ":")
-	projectID = strings.TrimSpace(projectID)
-	ipBlockID = strings.TrimSpace(ipBlockID)
-	if !found || ipBlockID == "" || strings.ContainsAny(projectID+ipBlockID, ":/") {
-		return nil, fmt.Errorf("invalid IPBlockName format %q, expected ':<ipBlockID>' or '<project ID>:<ipBlockID>'", rawBlock)
-	}
-
-	if projectID == "" {
-		return String("/infra/ip-blocks/" + ipBlockID), nil
-	}
-	return String(fmt.Sprintf("/orgs/%s/projects/%s/infra/ip-blocks/%s", orgID, projectID, ipBlockID)), nil
-}
-
 func (service *IPAddressAllocationService) BuildIPAddressAllocation(obj metav1.Object, subnetPortCR *v1alpha1.SubnetPort, restoreMode bool) (*model.VpcIpAddressAllocation, []common.VPCResourceInfo, error) {
 	ipAddressBlockVisibility := v1alpha1.IPAddressVisibilityPrivate
 	var allocationIps *string
@@ -138,7 +119,7 @@ func (service *IPAddressAllocationService) BuildIPAddressAllocation(obj metav1.O
 			}
 		}
 		var errBlock error
-		ipBlock, errBlock = buildIPBlockPath(o.Spec.IPBlockName, vpcInfo[0].OrgID)
+		ipBlock, errBlock = common.BuildIPBlockPath(o.Spec.IPBlockName, vpcInfo[0].OrgID)
 		if errBlock != nil {
 			return nil, nil, errBlock
 		}

@@ -746,7 +746,7 @@ func TestBuildIPBlockPath(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := buildIPBlockPath(tt.input, "org1")
+			got, err := common.BuildIPBlockPath(tt.input, "org1")
 			if tt.invalid {
 				assert.Nil(t, got)
 				assert.ErrorContains(t, err, "expected ':<ipBlockID>' or '<project ID>:<ipBlockID>'")

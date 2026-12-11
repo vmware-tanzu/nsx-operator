@@ -28,6 +28,27 @@ rules:
   - namespaces
   verbs:
   - get
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  - services
+  verbs:
+  - list
+- apiGroups:
+  - crd.nsx.vmware.com
+  resources:
+  - ipaddressallocations
+  - subnetipreservations
+  - subnets
+  - vpcnetworkconfigurations
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
+  - namespaces
+  verbs:
   - list
 - apiGroups:
   - migration.network.vmware.com
@@ -73,6 +94,14 @@ rules:
 - apiGroups:
   - netoperator.vmware.com
   resources:
+  - ipaddressallocations
+  - networkinterfaces
+  - vdnsubnetlinks
+  verbs:
+  - list
+- apiGroups:
+  - netoperator.vmware.com
+  resources:
   - ippools
   - networks
   - vspheredistributednetworks
@@ -93,6 +122,12 @@ rules:
   - workloadnetworkconfigurations
   verbs:
   - get
+- apiGroups:
+  - vmoperator.vmware.com
+  resources:
+  - virtualmachines
+  verbs:
+  - list
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

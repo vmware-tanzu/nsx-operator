@@ -135,6 +135,7 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 	sourcePermissions := map[string]map[string]bool{}
 	statusPatches := false
 	stagingShare := false
+	stagingVPCConfig := false
 	for _, rule := range role.Rules {
 		if slices.Contains(rule.Resources, "supervisornamespaces") && slices.Contains(rule.Verbs, "patch") {
 			stagingShare = true
@@ -142,7 +143,11 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 			require.Equal(t, []string{"vmware-system-net-staging"}, rule.ResourceNames)
 			require.ElementsMatch(t, []string{"get", "patch"}, rule.Verbs)
 		}
-		require.NotContains(t, rule.Resources, "vpcnetworkconfigurations")
+		if slices.Contains(rule.Resources, "vpcnetworkconfigurations") {
+			stagingVPCConfig = true
+			require.Equal(t, []string{"crd.nsx.vmware.com"}, rule.APIGroups)
+			require.ElementsMatch(t, []string{"get"}, rule.Verbs)
+		}
 		for _, group := range rule.APIGroups {
 			if group == "netoperator.vmware.com" {
 				for _, resource := range rule.Resources {
@@ -169,6 +174,7 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 	}
 	expectedSourcePermissions := map[string][]string{
 		"networks":                      {"get", "list"},
+		"networkinterfaces":             {"list"},
 		"vdnsubnetlinks":                {"create", "get", "list"},
 		"vspheredistributednetworks":    {"get", "list"},
 		"ippools":                       {"get", "list"},
@@ -193,4 +199,5 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 	}
 	require.True(t, statusPatches)
 	require.True(t, stagingShare)
+	require.True(t, stagingVPCConfig)
 }

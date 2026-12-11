@@ -707,7 +707,8 @@ Production registration of the VDN mapping preparer depends on the WBS 1.4.9
 namespace Execute integration.
 WBS 1.4.5 checks live source and staging reservations for the owning batch
 before its provider switch. Net Operator continues staging eligible source
-addresses during coexistence.
+addresses during coexistence. Production registration of the reservation gate
+depends on the WBS 1.4.9 live preparation reader and provider-switch handler.
 
 Admission webhooks validate requests before Kubernetes accepts them: the
 transition and namespace lifecycle guards are wired for WBS 1.1.4. The workload
