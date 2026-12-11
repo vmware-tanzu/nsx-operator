@@ -61,6 +61,8 @@ func Test_keyFunc(t *testing.T) {
 	}{
 		{"1", args{obj: &ccp}, Id, false},
 		{"2", args{obj: &pi}, Id, false},
+		{"CCP without ID", args{obj: &model.ClusterControlPlane{}}, "", true},
+		{"PI without name", args{obj: &mpmodel.PrincipalIdentity{}}, "", true},
 		{"0", args{obj: o}, "", true},
 		{"typednil", args{obj: o2}, "", true},
 		{"nil", args{obj: nil}, "", true},

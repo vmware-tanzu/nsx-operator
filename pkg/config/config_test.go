@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 )
 
@@ -104,6 +105,32 @@ func TestConfig_NewNSXOperatorConfigFromFile(t *testing.T) {
 	configFilePath = "../mock/nsxop_err.ini"
 	_, err = NewNSXOperatorConfigFromFile()
 	assert.NotNil(t, err)
+}
+
+func TestConfig_LegacyNSXServiceAccountNames(t *testing.T) {
+	base, err := os.ReadFile("../mock/nsxop.ini")
+	require.NoError(t, err)
+	originalPath := configFilePath
+	t.Cleanup(func() { configFilePath = originalPath })
+
+	loadWithLegacyNames := func(entries string) (*NSXOperatorConfig, error) {
+		file, err := os.CreateTemp(t.TempDir(), "nsxop-*.ini")
+		require.NoError(t, err)
+		_, err = file.Write(base)
+		require.NoError(t, err)
+		_, err = file.WriteString("\n[nsx_service_account_legacy_names]\n" + entries)
+		require.NoError(t, err)
+		require.NoError(t, file.Close())
+		configFilePath = file.Name()
+		return LoadConfigFromFile()
+	}
+
+	cfg, err := loadWithLegacyNames("account-uid = supervisor-legacy-account\n")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"account-uid": "supervisor-legacy-account"}, cfg.LegacyNSXServiceAccountNames)
+
+	_, err = loadWithLegacyNames("account-uid = duplicate\nother-uid = duplicate\n")
+	require.ErrorContains(t, err, "configured for both")
 }
 
 func TestConfig_GetTokenProvider(t *testing.T) {
