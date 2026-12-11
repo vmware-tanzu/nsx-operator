@@ -4,6 +4,7 @@
 package securitypolicy
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/legacy/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/config"
 	"github.com/vmware-tanzu/nsx-operator/pkg/mock"
+	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/vpc"
 	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
@@ -2684,6 +2686,52 @@ func Test_createOrUpdateT1SecurityPolicy(t *testing.T) {
 			assert.Equal(t, tt.wantInfraShareStoreCount, len(fakeService.infraShareStore.ListKeys()))
 		})
 	}
+}
+
+func setupNonDefaultProjectPolicy(t *testing.T) (*SecurityPolicyService, *v1alpha1.SecurityPolicy) {
+	t.Helper()
+	service := fakeSecurityPolicyService()
+	service.VPCMode = true
+	service.NSXClient.Cluster = &nsx.Cluster{}
+	service.NSXConfig.NsxConfig = &config.NsxConfig{VpcWcpEnhance: ptr.To(true)}
+	service.setUpStore(common.TagScopeSecurityPolicyUID, false)
+
+	info := common.VPCResourceInfo{OrgID: "default", ProjectID: "project-one", VPCID: "vpc-one"}
+	provider := &mock.MockVPCServiceProvider{}
+	provider.On("ListVPCInfo", "ns1").Return([]common.VPCResourceInfo{info})
+	provider.On("IsDefaultNSXProject", info.OrgID, info.ProjectID).Return(false, nil)
+	service.vpcService = provider
+
+	patches := gomonkey.ApplyMethodReturn(service.NSXClient, "NSXCheckVersion", true)
+	patches.ApplyMethodReturn(&service.Service, "GetNamespaceUID", types.UID("namespace-uid"))
+	t.Cleanup(patches.Reset)
+
+	policy := &v1alpha1.SecurityPolicy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "policy", UID: "policy-uid"},
+		Spec: v1alpha1.SecurityPolicySpec{
+			AppliedTo: []v1alpha1.SecurityPolicyTarget{{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "server"}}}},
+			Rules: []v1alpha1.SecurityPolicyRule{{
+				Action: &allowAction, Direction: &directionIn,
+				From: []v1alpha1.SecurityPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"team": "one"}}}},
+			}},
+		},
+	}
+	return service, policy
+}
+
+func TestNativePeerGroupRejectionIsReported(t *testing.T) {
+	service, policy := setupNonDefaultProjectPolicy(t)
+	rejection := errors.New("nsx error code: 500059, message: Member type used across all conditions in a nested expression should be of compatible type")
+	patches := gomonkey.ApplyMethodReturn(service.NSXClient.InfraClient, "Patch", rejection)
+	t.Cleanup(patches.Reset)
+
+	for _, name := range []string{"first", "second"} {
+		policy.Name, policy.UID = name, types.UID(name)
+		require.ErrorIs(t, service.createOrUpdateVPCSecurityPolicy(policy, common.ResourceTypeSecurityPolicy), rejection)
+		require.True(t, service.isNamespaceGroupSupported())
+	}
+	require.Empty(t, service.securityPolicyStore.ListKeys())
+	require.Empty(t, service.projectGroupStore.ListKeys())
 }
 
 func Test_createOrUpdateVPCSecurityPolicy(t *testing.T) {
