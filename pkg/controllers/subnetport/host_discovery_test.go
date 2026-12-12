@@ -23,6 +23,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/config"
@@ -341,7 +342,14 @@ func TestRestoreWithoutHostHintThenBind(t *testing.T) {
 }
 
 func TestPodPortRetriesSavedAddressesAfterFailedRestore(t *testing.T) {
+	t.Run("original attachment", func(t *testing.T) { testPodPortRestoreRetry(t, true) })
+	t.Run("replacement attachment", func(t *testing.T) { testPodPortRestoreRetry(t, false) })
+}
+
+func testPodPortRestoreRetry(t *testing.T, restoreVIF bool) {
+	t.Helper()
 	f := newHostDiscoveryFixture(t)
+	f.r.SubnetPortService.NSXConfig.NsxConfig.RestoreVif = ptr.To(restoreVIF)
 	ctx := context.Background()
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.sp)}
 	delete(f.sp.Annotations, servicecommon.AnnotationESXHostName)
@@ -390,7 +398,7 @@ func TestPodPortRetriesSavedAddressesAfterFailedRestore(t *testing.T) {
 	require.ErrorContains(t, err, "10.0.0.10")
 	port := f.port(t)
 	require.Equal(t, "/orgs/default/projects/default/vpcs/vpc/subnets/subnet", *port.ParentPath)
-	require.Equal(t, saved.Attachment.ID, *port.Attachment.Id)
+	require.Equal(t, restoreVIF, saved.Attachment.ID == *port.Attachment.Id)
 	require.Empty(t, ptr.Deref(port.Attachment.ContextId, ""))
 	require.Len(t, port.AddressBindings, 1)
 	require.Equal(t, "10.0.0.10", *port.AddressBindings[0].IpAddress)
@@ -408,10 +416,46 @@ func TestPodPortRetriesSavedAddressesAfterFailedRestore(t *testing.T) {
 	require.Equal(t, saved.NetworkInterfaceConfig, f.sp.Status.NetworkInterfaceConfig)
 	require.False(t, common.IsObjectReady(f.sp.Status.Conditions))
 
+	readOwner := func() *v1.Pod {
+		t.Helper()
+		owner := &v1.Pod{}
+		require.NoError(t, f.api.Get(ctx, client.ObjectKeyFromObject(f.pod), owner))
+		return owner
+	}
+	const reconfig = v1.PodConditionType("PodNetworkReconfigRequired")
+	require.Nil(t, common.GetExistingPodConditionOfType(reconfig, readOwner().Status.Conditions))
 	mac = saved.NetworkInterfaceConfig.MACAddress
+	if !restoreVIF {
+		// Fail the first notification after the new attachment has been persisted.
+		api := f.api.(client.WithWatch)
+		f.r.Client = interceptor.NewClient(api, interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if _, ok := obj.(*v1.Pod); ok {
+				require.NoError(t, f.api.Get(ctx, req.NamespacedName, f.sp))
+				require.Equal(t, *port.Attachment.Id, f.sp.Status.Attachment.ID)
+				require.True(t, common.IsObjectReady(f.sp.Status.Conditions))
+				return fmt.Errorf("Pod status unavailable")
+			}
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		}})
+		_, err = f.r.Reconcile(ctx, req)
+		require.ErrorContains(t, err, "Pod status unavailable")
+		require.Nil(t, common.GetExistingPodConditionOfType(reconfig, readOwner().Status.Conditions))
+		f.r.Client = api
+	}
 	res, err = f.r.Reconcile(ctx, req)
 	require.NoError(t, err)
-	require.False(t, common.IsReconcileResultRequeue(res))
+	require.Equal(t, !restoreVIF, common.IsReconcileResultRequeue(res))
+	owner := readOwner()
+	condition := common.GetExistingPodConditionOfType(reconfig, owner.Status.Conditions)
+	if restoreVIF {
+		require.Nil(t, condition)
+	} else {
+		require.NotNil(t, condition)
+		require.Equal(t, v1.ConditionTrue, condition.Status)
+		// Simulate spherelet consuming the request before the host hint changes.
+		condition.Status = v1.ConditionFalse
+		require.NoError(t, f.api.Status().Update(ctx, owner))
+	}
 	require.NoError(t, f.api.Get(ctx, req.NamespacedName, f.sp))
 	require.True(t, common.IsObjectReady(f.sp.Status.Conditions))
 	require.Empty(t, ptr.Deref(f.port(t).Attachment.ContextId, ""))
@@ -430,6 +474,10 @@ func TestPodPortRetriesSavedAddressesAfterFailedRestore(t *testing.T) {
 	require.True(t, common.IsObjectReady(f.sp.Status.Conditions))
 	require.Equal(t, "10.0.0.10/24", f.sp.Status.NetworkInterfaceConfig.IPAddresses[0].IPAddress)
 	require.Equal(t, mac, f.sp.Status.NetworkInterfaceConfig.MACAddress)
+	condition = common.GetExistingPodConditionOfType(reconfig, readOwner().Status.Conditions)
+	if condition != nil {
+		require.Equal(t, v1.ConditionFalse, condition.Status)
+	}
 }
 
 func TestPodPortRecreatedFromPodStatusWithNetworkMigration(t *testing.T) {

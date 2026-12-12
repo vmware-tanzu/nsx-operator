@@ -59,6 +59,8 @@ const resourceTypeAddressBinding = "AddressBinding"
 
 const subnetPortReuseTargetIndexKey = "subnetport.reuseTarget"
 
+const podNICReconfigurationPending = "PodNICReconfigurationPending"
+
 var (
 	log                     = logger.Log
 	MetricResTypeSubnetPort = common.MetricResTypeSubnetPort
@@ -147,6 +149,9 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		r.StatusUpdater.IncreaseUpdateTotal()
 
+		if ready := getExistingConditionOfType(v1alpha1.Ready, subnetPort.Status.Conditions); ready != nil && ready.Reason == podNICReconfigurationPending {
+			return r.finishPodNICReconfiguration(ctx, subnetPort)
+		}
 		pod, err := common.GetPodForSubnetPort(ctx, reader, subnetPort)
 		if err != nil {
 			r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to get owner Pod", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
@@ -545,10 +550,11 @@ func (r *SubnetPortReconciler) reconcileSubnetPort(
 		subnetPort.Status.NetworkInterfaceConfig.LogicalSwitchUUID = switchID
 	}
 
+	var podNeedsNewAttachment bool
 	if nsxPortState != nil {
 		saved := old_status.NetworkInterfaceConfig
-		preservePodAddresses := pod != nil && common.IsVirtualNodePod(pod) && nsx.PodV2FeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig) &&
-			saved.MACAddress != "" && hasIPAddress(saved.IPAddresses)
+		isVirtualPod := pod != nil && common.IsVirtualNodePod(pod) && nsx.PodV2FeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig)
+		preservePodAddresses := isVirtualPod && saved.MACAddress != "" && hasIPAddress(saved.IPAddresses)
 		if !isSegmentTracking {
 			if preservePodAddresses {
 				if err := verifyPodPortAddresses(saved, nsxPortState.RealizedBindings); err != nil {
@@ -580,7 +586,10 @@ func (r *SubnetPortReconciler) reconcileSubnetPort(
 		}
 
 		if nsxPortState.Attachment != nil && nsxPortState.Attachment.Id != nil {
-			subnetPort.Status.Attachment = v1alpha1.PortAttachment{ID: *nsxPortState.Attachment.Id}
+			newID := *nsxPortState.Attachment.Id
+			podNeedsNewAttachment = !r.restoreMode && !isSegmentTracking && isVirtualPod &&
+				old_status.Attachment.ID != "" && newID != "" && newID != old_status.Attachment.ID
+			subnetPort.Status.Attachment = v1alpha1.PortAttachment{ID: newID}
 		}
 
 		if !isSegmentTracking {
@@ -601,6 +610,22 @@ func (r *SubnetPortReconciler) reconcileSubnetPort(
 		if dnsErr := r.populateSubnetPortFQDNs(subnetPort, nsxSubnet); dnsErr != nil {
 			log.Error(dnsErr, "Failed to populate SubnetPort FQDNs", "SubnetPort", req.NamespacedName)
 		}
+	}
+
+	if podNeedsNewAttachment {
+		// Spherelet reads the new attachment from status. Persist it together with
+		// the outstanding notification so a restart between the two writes is safe.
+		mergeSubnetPortStatusCondition(subnetPort, &v1alpha1.Condition{
+			Type:               v1alpha1.Ready,
+			Status:             v1.ConditionTrue,
+			Reason:             podNICReconfigurationPending,
+			Message:            "The new attachment is ready and the Pod NIC reconfiguration notification is pending",
+			LastTransitionTime: metav1.Now(),
+		})
+		if err := r.Status().Update(ctx, subnetPort); err != nil {
+			return common.ResultNormal, err
+		}
+		return r.finishPodNICReconfiguration(ctx, subnetPort)
 	}
 
 	if reflect.DeepEqual(*old_status, subnetPort.Status) {
@@ -624,6 +649,37 @@ func (r *SubnetPortReconciler) reconcileSubnetPort(
 		return common.ResultNormal, nil
 	}
 	return r.handleVMAnnotationsIfInRestoreMode(ctx, req, subnetPort, vm, nicName, pod, reader)
+}
+
+func (r *SubnetPortReconciler) finishPodNICReconfiguration(ctx context.Context, subnetPort *v1alpha1.SubnetPort) (ctrl.Result, error) {
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	current := &v1alpha1.SubnetPort{}
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(subnetPort), current); err != nil {
+		return common.ResultNormal, client.IgnoreNotFound(err)
+	}
+	ready := getExistingConditionOfType(v1alpha1.Ready, current.Status.Conditions)
+	if current.UID != subnetPort.UID || !current.DeletionTimestamp.IsZero() || ready == nil || ready.Reason != podNICReconfigurationPending {
+		return common.ResultRequeue, nil
+	}
+	pod, err := common.GetPodForSubnetPort(ctx, reader, current)
+	if err != nil {
+		return common.ResultNormal, err
+	}
+	if pod != nil && common.IsVirtualNodePod(pod) && !common.PodIsDeleted(pod) && pod.DeletionTimestamp.IsZero() {
+		if err := common.SetReconfigureNicStatus(r.Client, reader, ctx, pod); err != nil {
+			return common.ResultNormal, err
+		}
+	}
+	*ready = subnetPortReadyCondition(ready.LastTransitionTime)
+	if err := r.Status().Update(ctx, current); err != nil {
+		return common.ResultNormal, err
+	}
+	// Process ordinary reconciliation, including changes received while the
+	// notification was pending.
+	return common.ResultRequeue, nil
 }
 
 // A successful policy write does not guarantee that NSX realized the saved
@@ -1951,16 +2007,17 @@ func setReadyStatusTrue(client client.Client, ctx context.Context, obj client.Ob
 
 func setSubnetPortReadyStatusTrue(client client.Client, ctx context.Context, obj client.Object, transitionTime metav1.Time) {
 	subnetPort := obj.(*v1alpha1.SubnetPort)
-	newConditions := []v1alpha1.Condition{
-		{
-			Type:               v1alpha1.Ready,
-			Status:             v1.ConditionTrue,
-			Message:            "NSX subnet port has been successfully created/updated",
-			Reason:             "SubnetPortReady",
-			LastTransitionTime: transitionTime,
-		},
+	updateSubnetPortStatusConditions(client, ctx, subnetPort, []v1alpha1.Condition{subnetPortReadyCondition(transitionTime)})
+}
+
+func subnetPortReadyCondition(transitionTime metav1.Time) v1alpha1.Condition {
+	return v1alpha1.Condition{
+		Type:               v1alpha1.Ready,
+		Status:             v1.ConditionTrue,
+		Message:            "NSX subnet port has been successfully created/updated",
+		Reason:             "SubnetPortReady",
+		LastTransitionTime: transitionTime,
 	}
-	updateSubnetPortStatusConditions(client, ctx, subnetPort, newConditions)
 }
 
 func (r *SubnetPortReconciler) setSubnetPortReadyStatusFalse(c client.Client, ctx context.Context, obj client.Object, transitionTime metav1.Time, err error, args ...interface{}) {
@@ -2014,6 +2071,10 @@ func updateSubnetPortStatusConditions(client client.Client, ctx context.Context,
 		}
 		if latestSubnetPort.UID != subnetPort.UID {
 			log.Debug("SubnetPort was replaced, skip status update", "Namespace", subnetPort.Namespace, "SubnetPort", subnetPort.Name)
+			return nil
+		}
+		// A stale reconcile must not clear a notification still owed to the Pod.
+		if ready := getExistingConditionOfType(v1alpha1.Ready, latestSubnetPort.Status.Conditions); ready != nil && ready.Reason == podNICReconfigurationPending {
 			return nil
 		}
 		// subnetPort might be cleared to indicate a change in other fields in status, keep it to make sure
