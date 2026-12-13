@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -42,16 +41,15 @@ var (
 
 type SecurityPolicyService struct {
 	common.Service
-	VPCMode              bool
-	nativeGroupsRejected atomic.Bool
-	securityPolicyStore  *SecurityPolicyStore
-	ruleStore            *RuleStore
-	groupStore           *GroupStore
-	infraGroupStore      *GroupStore
-	infraShareStore      *ShareStore
-	projectGroupStore    *GroupStore
-	projectShareStore    *ShareStore
-	vpcService           common.VPCServiceProvider
+	VPCMode             bool
+	securityPolicyStore *SecurityPolicyStore
+	ruleStore           *RuleStore
+	groupStore          *GroupStore
+	infraGroupStore     *GroupStore
+	infraShareStore     *ShareStore
+	projectGroupStore   *GroupStore
+	projectShareStore   *ShareStore
+	vpcService          common.VPCServiceProvider
 
 	securityPolicyBuilder *common.PolicyTreeBuilder[*model.SecurityPolicy]
 	ruleBuilder           *common.PolicyTreeBuilder[*model.Rule]
@@ -540,9 +538,18 @@ func (service *SecurityPolicyService) getVPCShareResourceStores() (*GroupStore, 
 	return service.infraGroupStore, service.infraShareStore, service.projectGroupStore, service.projectShareStore
 }
 
-func (service *SecurityPolicyService) getFinalVPCShareResources(obj *v1alpha1.SecurityPolicy, indexScope string, nsxGroupShares *[]GroupShare, isDefaultProject bool) ([]model.Share, []model.Group) {
+// getFinalVPCShareResources compares the desired shares and share groups with the
+// existing ones in the selected scope (Infra scope for the default Project and
+// native inventory groups, Project scope otherwise). Resources left in the other
+// scope by an earlier implementation (for example Project-scoped resources created
+// before native inventory groups were adopted) are no longer referenced after the
+// update, so all of them are returned as staleShares/staleShareGroups marked for
+// deletion.
+func (service *SecurityPolicyService) getFinalVPCShareResources(obj *v1alpha1.SecurityPolicy, indexScope string, nsxGroupShares *[]GroupShare, isDefaultProject bool) ([]model.Share, []model.Group, []model.Share, []model.Group) {
 	var finalShares []model.Share
 	var finalShareGroups []model.Group
+	var staleShares []model.Share
+	var staleShareGroups []model.Group
 	nsxShares := make([]model.Share, 0)
 	nsxShareGroups := make([]model.Group, 0)
 
@@ -559,18 +566,24 @@ func (service *SecurityPolicyService) getFinalVPCShareResources(obj *v1alpha1.Se
 
 		existingNsxShares := infraShareStore.GetByIndex(indexScope, string(obj.UID))
 		finalShares = service.getUpdateShares(existingNsxShares, nsxShares)
+
+		staleShareGroups = service.getMarkDeleteGroups(projectGroupStore.GetByIndex(indexScope, string(obj.UID)), obj.UID)
+		staleShares = service.getMarkDeleteShares(projectShareStore.GetByIndex(indexScope, string(obj.UID)), obj.UID)
 	} else {
 		existingNsxShareGroups := projectGroupStore.GetByIndex(indexScope, string(obj.UID))
 		finalShareGroups = service.getUpdateGroups(existingNsxShareGroups, nsxShareGroups)
 
 		existingNsxShares := projectShareStore.GetByIndex(indexScope, string(obj.UID))
 		finalShares = service.getUpdateShares(existingNsxShares, nsxShares)
+
+		staleShareGroups = service.getMarkDeleteGroups(infraGroupStore.GetByIndex(indexScope, string(obj.UID)), obj.UID)
+		staleShares = service.getMarkDeleteShares(infraShareStore.GetByIndex(indexScope, string(obj.UID)), obj.UID)
 	}
 
-	return finalShares, finalShareGroups
+	return finalShares, finalShareGroups, staleShares, staleShareGroups
 }
 
-func (service *SecurityPolicyService) getFinalSecurityPolicyResource(obj *v1alpha1.SecurityPolicy, createdFor string, vpcInfo *common.VPCResourceInfo, isDefaultProject bool) (*model.SecurityPolicy, []model.Group, []model.Share, []model.Group, bool, error) {
+func (service *SecurityPolicyService) getFinalSecurityPolicyResource(obj *v1alpha1.SecurityPolicy, createdFor string, vpcInfo *common.VPCResourceInfo, isDefaultProject bool) (*model.SecurityPolicy, []model.Group, []model.Share, []model.Group, []model.Share, []model.Group, bool, error) {
 	securityPolicyStore, ruleStore, groupStore := service.getSecurityPolicyResourceStores()
 
 	// Normalize rule peers so that deprecated Sources/Destinations are migrated into From/To
@@ -579,7 +592,7 @@ func (service *SecurityPolicyService) getFinalSecurityPolicyResource(obj *v1alph
 	nsxSecurityPolicy, nsxGroups, nsxGroupShares, err := service.buildSecurityPolicy(obj, createdFor, vpcInfo, isDefaultProject)
 	if err != nil {
 		log.Error(err, "Failed to build SecurityPolicy from CR", "securityPolicyUID", obj.UID)
-		return nil, nil, nil, nil, false, err
+		return nil, nil, nil, nil, nil, nil, false, err
 	}
 
 	if len(nsxSecurityPolicy.Scope) == 0 {
@@ -609,10 +622,10 @@ func (service *SecurityPolicyService) getFinalSecurityPolicyResource(obj *v1alph
 	finalGroups := service.getUpdateGroups(existingGroups, *nsxGroups)
 
 	if IsVPCEnabled(service) {
-		finalShares, finalShareGroups := service.getFinalVPCShareResources(obj, indexScope, nsxGroupShares, isDefaultProject)
-		return finalSecurityPolicy, finalGroups, finalShares, finalShareGroups, isChanged, nil
+		finalShares, finalShareGroups, staleShares, staleShareGroups := service.getFinalVPCShareResources(obj, indexScope, nsxGroupShares, isDefaultProject)
+		return finalSecurityPolicy, finalGroups, finalShares, finalShareGroups, staleShares, staleShareGroups, isChanged, nil
 	} else {
-		return finalSecurityPolicy, finalGroups, nil, nil, isChanged, nil
+		return finalSecurityPolicy, finalGroups, nil, nil, nil, nil, isChanged, nil
 	}
 }
 
@@ -642,7 +655,7 @@ func normalizeSecurityPolicyRules(obj *v1alpha1.SecurityPolicy) {
 }
 
 func (service *SecurityPolicyService) createOrUpdateT1SecurityPolicy(obj *v1alpha1.SecurityPolicy, createdFor string) error {
-	finalSecurityPolicy, finalGroups, _, _, isChanged, err := service.getFinalSecurityPolicyResource(obj, createdFor, nil, false)
+	finalSecurityPolicy, finalGroups, _, _, _, _, isChanged, err := service.getFinalSecurityPolicyResource(obj, createdFor, nil, false)
 	if err != nil {
 		log.Error(err, "Failed to get SecurityPolicy resources from CR", "securityPolicyUID", obj.UID)
 		return err
@@ -717,9 +730,8 @@ func (service *SecurityPolicyService) createOrUpdateVPCSecurityPolicy(obj *v1alp
 	// Native inventory peer groups use Infra scope for every Project because
 	// NSX rejects Namespace conditions in Project groups. The Infra lifecycle
 	// creates shares before VPC references and removes them after references.
-	usingNativeGroups := service.isNamespaceGroupSupported()
-	isDefaultProject = isDefaultProject || usingNativeGroups
-	finalSecurityPolicy, finalGroups, finalShares, finalShareGroups, isChanged, err := service.getFinalSecurityPolicyResource(obj, createdFor, vpcInfo, isDefaultProject)
+	isDefaultProject = isDefaultProject || service.isNamespaceGroupSupported()
+	finalSecurityPolicy, finalGroups, finalShares, finalShareGroups, staleShares, staleShareGroups, isChanged, err := service.getFinalSecurityPolicyResource(obj, createdFor, vpcInfo, isDefaultProject)
 	if err != nil {
 		log.Error(err, "Failed to get SecurityPolicy resources from CR", "securityPolicyUID", obj.UID)
 		return err
@@ -729,7 +741,8 @@ func (service *SecurityPolicyService) createOrUpdateVPCSecurityPolicy(obj *v1alp
 	// so we need to make a copy for the rules store update.
 	finalRules := finalSecurityPolicy.Rules
 
-	if !isChanged && len(finalSecurityPolicy.Rules) == 0 && len(finalGroups) == 0 && len(finalShares) == 0 {
+	if !isChanged && len(finalSecurityPolicy.Rules) == 0 && len(finalGroups) == 0 && len(finalShares) == 0 &&
+		len(staleShares) == 0 && len(staleShareGroups) == 0 {
 		log.Info("SecurityPolicy, rules, groups and shares are not changed, skip updating them", "nsxSecurityPolicyId", finalSecurityPolicy.Id)
 		return nil
 	}
@@ -738,16 +751,24 @@ func (service *SecurityPolicyService) createOrUpdateVPCSecurityPolicy(obj *v1alp
 	} else {
 		finalGetNSXSecurityPolicy, err = service.createOrUpdateNSXSecurityPolicyForDefaultProject(finalSecurityPolicy, finalGroups, finalShares, finalShareGroups, vpcInfo)
 	}
-	if usingNativeGroups && isNativeGroupCompatibilityError(err) {
-		// Version gating is insufficient on builds that reject mixed inventory
-		// conditions. Cache the rejection and rebuild with the existing selector
-		// implementation, preserving namespace isolation and policy semantics.
-		service.nativeGroupsRejected.Store(true)
-		log.Error(err, "NSX rejected native inventory groups; retrying with compatible selector groups")
-		return service.createOrUpdateVPCSecurityPolicy(obj, createdFor)
-	}
 	if err != nil {
 		return err
+	}
+
+	// The update above removed rule references to the groups and shares left in
+	// the other scope by an earlier implementation (for example Project-scoped
+	// resources created before native inventory groups were adopted), so they
+	// can now be deleted.
+	if len(staleShares) != 0 || len(staleShareGroups) != 0 {
+		if isDefaultProject {
+			err = service.deleteNSXSecurityPolicyGroupShare(nil, staleShares, staleShareGroups, vpcInfo)
+		} else {
+			err = service.deleteNSXSecurityPolicyGroupShareForDefaultProject(nil, staleShares, staleShareGroups, vpcInfo)
+		}
+		if err != nil {
+			log.Error(err, "Failed to delete stale NSX groups and shares after group scope switch", "nsxSecurityPolicyId", finalSecurityPolicy.Id)
+			return err
+		}
 	}
 
 	err = service.applySecurityPolicyStore(finalGetNSXSecurityPolicy, finalRules, isChanged)
@@ -758,18 +779,16 @@ func (service *SecurityPolicyService) createOrUpdateVPCSecurityPolicy(obj *v1alp
 	if err != nil {
 		return err
 	}
+	if len(staleShares) != 0 || len(staleShareGroups) != 0 {
+		// Remove the deleted cross-scope resources from their stores.
+		err = service.applyVPCGroupShareStore(nil, staleShares, staleShareGroups, !isDefaultProject)
+		if err != nil {
+			return err
+		}
+	}
 
 	log.Info("Successfully created or updated NSX SecurityPolicy resources in VPC", "nsxSecurityPolicy", *finalGetNSXSecurityPolicy)
 	return nil
-}
-
-func isNativeGroupCompatibilityError(err error) bool {
-	if err == nil {
-		return false
-	}
-	message := err.Error()
-	return strings.Contains(message, "nsx error code: 500059") &&
-		strings.Contains(message, "Member type used across all conditions in a nested expression")
 }
 
 func (service *SecurityPolicyService) DeleteSecurityPolicy(spUid types.UID, isGC bool, createdFor string) error {

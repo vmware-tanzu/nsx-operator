@@ -24,7 +24,7 @@ import (
 // isNamespaceGroupSupported checks whether the NSX backend supports inventory-based
 // Namespace/VirtualMachine member types for group expressions.
 func (service *SecurityPolicyService) isNamespaceGroupSupported() bool {
-	if service.nativeGroupsRejected.Load() || service.NSXClient == nil || service.NSXClient.Cluster == nil {
+	if service.NSXClient == nil || service.NSXClient.Cluster == nil {
 		return false
 	}
 	return nsx.NamespaceGroupFeatureEnabled(service.NSXClient, service.NSXConfig)
