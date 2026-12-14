@@ -88,6 +88,45 @@ func TestUpgradedPodKeepsSinglePortOwner(t *testing.T) {
 	require.Equal(t, 1, f.ports.patches)
 }
 
+func TestPodRestoreKeepsExistingAttachment(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		labels      map[string]string
+		wantPatches int
+	}{
+		{name: "unchanged port"},
+		{name: "update tags", labels: map[string]string{"app": "web"}, wantPatches: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newHostDiscoveryFixture(t)
+			require.NoError(t, f.r.RestoreReconcile())
+			id := *f.port(t).Attachment.Id
+			require.Equal(t, "saved-attachment", id)
+			before := f.ports.patches
+
+			// The restored CR predates the live NSX attachment.
+			key := client.ObjectKeyFromObject(f.sp)
+			require.NoError(t, f.api.Get(ctx, key, f.sp))
+			f.sp.Status.Attachment.ID = "stale-id"
+			require.NoError(t, f.api.Status().Update(ctx, f.sp))
+			if tc.labels != nil {
+				f.pod.Labels = tc.labels
+				require.NoError(t, f.api.Update(ctx, f.pod))
+			}
+
+			require.NoError(t, f.r.RestoreReconcile())
+			port := f.port(t)
+			require.Equal(t, tc.wantPatches, f.ports.patches-before)
+			require.Equal(t, tc.labels["app"], nsxutil.FindTag(port.Tags, "app"))
+			require.Equal(t, id, *port.Attachment.Id)
+			require.NoError(t, f.api.Get(ctx, key, f.sp))
+			require.Equal(t, id, f.sp.Status.Attachment.ID)
+			require.True(t, common.IsObjectReady(f.sp.Status.Conditions))
+		})
+	}
+}
+
 func TestPodRecoveryWaitsForRequestedAttachment(t *testing.T) {
 	const reconfig = v1.PodConditionType("PodNetworkReconfigRequired")
 	for name, reported := range map[string]*model.SegmentPortAttachmentState{

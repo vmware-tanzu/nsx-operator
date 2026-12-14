@@ -257,8 +257,8 @@ func (service *SubnetPortService) CreateOrUpdateSubnetPort(obj interface{}, nsxS
 			}
 		}
 	}
-	// In restore mode, restore attachment id in k8s CR when NSX >= 9.2
-	if restoreMode && nsx.RestoreVifFeatureEnabled(service.NSXClient, service.NSXConfig) && attachmentID != "" {
+	// Reuse the saved attachment only when recreating a missing port.
+	if existingSubnetPort == nil && restoreMode && nsx.RestoreVifFeatureEnabled(service.NSXClient, service.NSXConfig) && attachmentID != "" {
 		nsxSubnetPort.Attachment.Id = &attachmentID
 	}
 	subnetInfo, err := servicecommon.ParseVPCResourcePath(*nsxSubnet.Path)
