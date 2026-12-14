@@ -256,7 +256,12 @@ func (service *SubnetPortService) buildSubnetPort(obj interface{}, nsxSubnet *mo
 		service.SubnetPortStore != nil && service.SubnetPortStore.GetByKey(nsxSubnetPortID) == nil {
 		if saved := savedNSXAddressBindings(virtualPodPort.Status.NetworkInterfaceConfig); len(saved) > 0 {
 			addressBindings = saved
-			if id := virtualPodPort.Status.Attachment.ID; id != "" && nsx.RestoreVifFeatureEnabled(service.NSXClient, service.NSXConfig) {
+			if id := virtualPodPort.Status.Attachment.ID; id != "" {
+				if !nsx.RestoreVifFeatureEnabled(service.NSXClient, service.NSXConfig) {
+					// The same CR would reproduce the lost attachment ID and skip NIC
+					// reconfiguration. Derive a stable replacement for each lost ID.
+					id = uuid.NewV5(nsxCIFID, id).String()
+				}
 				nsxSubnetPort.Attachment.Id = &id
 			}
 		}

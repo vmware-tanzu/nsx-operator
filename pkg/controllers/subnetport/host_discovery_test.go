@@ -342,11 +342,12 @@ func TestRestoreWithoutHostHintThenBind(t *testing.T) {
 }
 
 func TestPodPortRetriesSavedAddressesAfterFailedRestore(t *testing.T) {
-	t.Run("original attachment", func(t *testing.T) { testPodPortRestoreRetry(t, true) })
-	t.Run("replacement attachment", func(t *testing.T) { testPodPortRestoreRetry(t, false) })
+	t.Run("original attachment", func(t *testing.T) { testPodPortRestoreRetry(t, true, false) })
+	t.Run("replacement attachment", func(t *testing.T) { testPodPortRestoreRetry(t, false, false) })
+	t.Run("same CR after port loss", func(t *testing.T) { testPodPortRestoreRetry(t, false, true) })
 }
 
-func testPodPortRestoreRetry(t *testing.T, restoreVIF bool) {
+func testPodPortRestoreRetry(t *testing.T, restoreVIF, createOriginal bool) {
 	t.Helper()
 	f := newHostDiscoveryFixture(t)
 	f.r.SubnetPortService.NSXConfig.NsxConfig.RestoreVif = ptr.To(restoreVIF)
@@ -354,14 +355,37 @@ func testPodPortRestoreRetry(t *testing.T, restoreVIF bool) {
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.sp)}
 	delete(f.sp.Annotations, servicecommon.AnnotationESXHostName)
 	require.NoError(t, f.api.Update(ctx, f.sp))
+	const reconfig = v1.PodConditionType("PodNetworkReconfigRequired")
+	var initialCondition *v1.PodCondition
+	if createOriginal {
+		// Let normal reconciliation derive the original attachment from this CR's UID.
+		f.sp.Status.Attachment.ID = ""
+		require.NoError(t, f.api.Status().Update(ctx, f.sp))
+		_, err := f.r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		original := f.port(t)
+		require.NoError(t, f.api.Get(ctx, req.NamespacedName, f.sp))
+		require.NotEmpty(t, f.sp.Status.Attachment.ID)
+		require.Equal(t, *original.Attachment.Id, f.sp.Status.Attachment.ID)
+		initialCondition = &v1.PodCondition{Type: reconfig, Status: v1.ConditionFalse}
+		require.NoError(t, f.api.Get(ctx, client.ObjectKeyFromObject(f.pod), f.pod))
+		f.pod.Status.Conditions = []v1.PodCondition{*initialCondition}
+		require.NoError(t, f.api.Status().Update(ctx, f.pod))
+		require.NoError(t, f.r.SubnetPortService.DeleteSubnetPort(&original))
+		require.Empty(t, f.ports.ports)
+	}
 	saved := f.sp.Status.DeepCopy()
 
 	// Use the real realization-error cleanup and inspect the actual NSX requests.
 	f.patches.Reset()
 	f.patches.ApplyFunc((*nsx.Client).NSXCheckVersion, func(*nsx.Client, int) bool { return true })
 	exhausted := true
+	var retryAttachmentID string
 	f.patches.ApplyFunc((*realizestate.RealizeStateService).CheckRealizeState, func(*realizestate.RealizeStateService, wait.Backoff, string, []string) error {
 		if exhausted {
+			if !f.r.restoreMode {
+				retryAttachmentID = *f.port(t).Attachment.Id
+			}
 			return nsxutil.NewRealizeStateError("IP pool exhausted", nsxutil.IPPoolExhaustedErrorCode)
 		}
 		return nil
@@ -399,6 +423,7 @@ func testPodPortRestoreRetry(t *testing.T, restoreVIF bool) {
 	port := f.port(t)
 	require.Equal(t, "/orgs/default/projects/default/vpcs/vpc/subnets/subnet", *port.ParentPath)
 	require.Equal(t, restoreVIF, saved.Attachment.ID == *port.Attachment.Id)
+	require.Equal(t, retryAttachmentID, *port.Attachment.Id)
 	require.Empty(t, ptr.Deref(port.Attachment.ContextId, ""))
 	require.Len(t, port.AddressBindings, 1)
 	require.Equal(t, "10.0.0.10", *port.AddressBindings[0].IpAddress)
@@ -422,8 +447,7 @@ func testPodPortRestoreRetry(t *testing.T, restoreVIF bool) {
 		require.NoError(t, f.api.Get(ctx, client.ObjectKeyFromObject(f.pod), owner))
 		return owner
 	}
-	const reconfig = v1.PodConditionType("PodNetworkReconfigRequired")
-	require.Nil(t, common.GetExistingPodConditionOfType(reconfig, readOwner().Status.Conditions))
+	require.Equal(t, initialCondition, common.GetExistingPodConditionOfType(reconfig, readOwner().Status.Conditions))
 	mac = saved.NetworkInterfaceConfig.MACAddress
 	if !restoreVIF {
 		// Fail the first notification after the new attachment has been persisted.
@@ -439,7 +463,7 @@ func testPodPortRestoreRetry(t *testing.T, restoreVIF bool) {
 		}})
 		_, err = f.r.Reconcile(ctx, req)
 		require.ErrorContains(t, err, "Pod status unavailable")
-		require.Nil(t, common.GetExistingPodConditionOfType(reconfig, readOwner().Status.Conditions))
+		require.Equal(t, initialCondition, common.GetExistingPodConditionOfType(reconfig, readOwner().Status.Conditions))
 		f.r.Client = api
 	}
 	res, err = f.r.Reconcile(ctx, req)
@@ -469,6 +493,7 @@ func testPodPortRestoreRetry(t *testing.T, restoreVIF bool) {
 	bound := f.port(t)
 	require.Equal(t, "first-id", *bound.Attachment.ContextId)
 	require.Equal(t, port.Id, bound.Id)
+	require.Equal(t, *port.Attachment.Id, *bound.Attachment.Id)
 	require.Equal(t, port.AddressBindings, bound.AddressBindings)
 	require.NoError(t, f.api.Get(ctx, req.NamespacedName, f.sp))
 	require.True(t, common.IsObjectReady(f.sp.Status.Conditions))
