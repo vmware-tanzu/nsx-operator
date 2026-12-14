@@ -149,10 +149,10 @@ func testSecurityPolicyBasicTraffic(t *testing.T) {
 
 	// Test traffic from client Pod to server Pod
 	require.True(t, checkTrafficByCurl(ns, clientPodName, containerName, serverPodIP, podPort, false), "Basic traffic should not work")
-	log.Info("Verified traffic from client Pod to the server Pod")
+	log.Info("Verified traffic was blocked from client Pod to the server Pod")
 
 	// Delete security policy
-	_ = deleteYAML(nsIsolationPath, ns)
+	require.NoError(t, deleteYAML(nsIsolationPath, ns))
 	deadlineCtx, deadlineCancel := context.WithTimeout(context.Background(), defaultTimeout)
 	err = wait.PollUntilContextTimeout(deadlineCtx, 1*time.Second, defaultTimeout, false, func(ctx context.Context) (done bool, err error) {
 		resp, err := testData.crdClientset.CrdV1alpha1().SecurityPolicies(ns).Get(ctx, securityPolicyName, v1.GetOptions{})
@@ -161,7 +161,7 @@ func testSecurityPolicyBasicTraffic(t *testing.T) {
 			if errors.IsNotFound(err) {
 				return true, nil
 			}
-			return false, fmt.Errorf("error when waiting for Security Policy %s", securityPolicyName)
+			return false, fmt.Errorf("error when waiting for SecurityPolicy %s/%s to be deleted: %w", ns, securityPolicyName, err)
 		}
 		return false, nil
 	})
