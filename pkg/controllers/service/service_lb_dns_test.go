@@ -327,23 +327,27 @@ func TestServiceLbReconciler_updateServiceDNSReadyCondition_table(t *testing.T) 
 
 	tests := []struct {
 		name       string
+		configured []string
 		err        error
 		wantStatus metav1.ConditionStatus
 		wantReason string
-		msgSub     string
+		wantMsg    string
 	}{
 		{
-			name:       "success_sets_true",
+			name:       "success_sets_true_with_configured_hostnames",
+			configured: []string{"app.example.com", "api.example.com"},
 			err:        nil,
 			wantStatus: metav1.ConditionTrue,
 			wantReason: reasonServiceDNSRecordConfigured,
+			wantMsg:    "app.example.com,api.example.com",
 		},
 		{
-			name:       "error_sets_false",
+			name:       "error_sets_false_with_error_message",
+			configured: []string{"app.example.com"},
 			err:        fmt.Errorf("zone validation failed"),
 			wantStatus: metav1.ConditionFalse,
 			wantReason: reasonServiceDNSRecordFailed,
-			msgSub:     "zone validation failed",
+			wantMsg:    "zone validation failed",
 		},
 	}
 	for _, tt := range tests {
@@ -354,16 +358,14 @@ func TestServiceLbReconciler_updateServiceDNSReadyCondition_table(t *testing.T) 
 			}
 			r := &ServiceLbReconciler{Client: serviceLbFakeClient(scheme, true, svc)}
 			nn := types.NamespacedName{Namespace: "ns1", Name: "lb"}
-			require.NoError(t, r.updateServiceDNSReadyCondition(ctx, svc, tt.err))
+			require.NoError(t, r.updateServiceDNSReadyCondition(ctx, svc, tt.configured, tt.err))
 			got := &v1.Service{}
 			require.NoError(t, r.Client.Get(ctx, nn, got))
 			c := meta.FindStatusCondition(got.Status.Conditions, serviceDNSReadyConditionType)
 			require.NotNil(t, c)
 			assert.Equal(t, tt.wantStatus, c.Status)
 			assert.Equal(t, tt.wantReason, c.Reason)
-			if tt.msgSub != "" {
-				assert.Contains(t, c.Message, tt.msgSub)
-			}
+			assert.Equal(t, tt.wantMsg, c.Message)
 			assert.Equal(t, int64(3), c.ObservedGeneration)
 		})
 	}
@@ -396,13 +398,13 @@ func TestServiceLbReconciler_DNSReadyTracksAppliedHostname(t *testing.T) {
 	}
 	stale := svc.DeepCopy()
 	stale.Annotations[extann.HostnameKey] = "obsolete.example.com"
-	require.NoError(t, r.updateServiceDNSReadyCondition(ctx, stale, nil))
+	require.NoError(t, r.updateServiceDNSReadyCondition(ctx, stale, []string{"obsolete.example.com"}, nil))
 	require.Equal(t, "old.example.com", read().Message)
 
-	require.NoError(t, r.updateServiceDNSReadyCondition(ctx, svc, nil))
+	require.NoError(t, r.updateServiceDNSReadyCondition(ctx, svc, []string{"new.example.com", "second.example.com"}, nil))
 	ready := read()
 	require.Equal(t, metav1.ConditionTrue, ready.Status)
-	require.Equal(t, "new.example.com, second.example.com", ready.Message)
+	require.Equal(t, "new.example.com,second.example.com", ready.Message)
 	require.True(t, ready.LastTransitionTime.Equal(&transition))
 }
 
@@ -442,7 +444,7 @@ func TestServiceLbReconciler_updateServiceDNSReadyCondition_skipsObsoleteResult(
 			r := &ServiceLbReconciler{Client: serviceLbFakeClient(serviceLbTestScheme(t), true, stored)}
 			reconciled := current()
 			tt.reconciled(reconciled)
-			require.NoError(t, r.updateServiceDNSReadyCondition(ctx, reconciled, nil))
+			require.NoError(t, r.updateServiceDNSReadyCondition(ctx, reconciled, []string{"App.example.com"}, nil))
 			got := &v1.Service{}
 			require.NoError(t, r.Client.Get(ctx, key, got))
 			c := meta.FindStatusCondition(got.Status.Conditions, serviceDNSReadyConditionType)
@@ -454,6 +456,130 @@ func TestServiceLbReconciler_updateServiceDNSReadyCondition_skipsObsoleteResult(
 			assert.Equal(t, "App.example.com", c.Message)
 		})
 	}
+}
+
+func TestServiceLbReconciler_updateServiceDNSReadyCondition_legacyHostnameAnnotation(t *testing.T) {
+	ctx := context.Background()
+	key := types.NamespacedName{Namespace: "ns1", Name: "lb"}
+	legacyOnly := func(value string) *v1.Service {
+		return &v1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: key.Namespace, Name: key.Name, UID: "uid-1", Generation: 1,
+				Annotations: map[string]string{extann.LegacyHostnameKey: value},
+			},
+			Spec: v1.ServiceSpec{Type: v1.ServiceTypeLoadBalancer},
+		}
+	}
+	tests := []struct {
+		name        string
+		stored      *v1.Service
+		wantWritten bool
+	}{
+		{name: "unchanged_legacy_annotation_is_written", stored: legacyOnly("legacy.example.com"), wantWritten: true},
+		{name: "changed_legacy_annotation_is_skipped", stored: legacyOnly("other.example.com")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &ServiceLbReconciler{Client: serviceLbFakeClient(serviceLbTestScheme(t), true, tt.stored)}
+			reconciled := legacyOnly("legacy.example.com")
+			require.NoError(t, r.updateServiceDNSReadyCondition(ctx, reconciled, []string{"legacy.example.com"}, nil))
+			got := &v1.Service{}
+			require.NoError(t, r.Client.Get(ctx, key, got))
+			c := meta.FindStatusCondition(got.Status.Conditions, serviceDNSReadyConditionType)
+			if !tt.wantWritten {
+				assert.Nil(t, c)
+				return
+			}
+			require.NotNil(t, c)
+			assert.Equal(t, metav1.ConditionTrue, c.Status)
+			assert.Equal(t, "legacy.example.com", c.Message)
+		})
+	}
+}
+
+func TestConfiguredDNSHostnames(t *testing.T) {
+	const zpath = "/orgs/org1/projects/proj1/dns-services/dns1/zones/t"
+	row := func(name, recordType string) dns.EndpointRow {
+		return *dns.NewEndpointRow(extdns.NewEndpointWithTTL(name, recordType, 0, "203.0.113.5"), zpath, "")
+	}
+	tests := []struct {
+		name  string
+		batch *dns.AggregatedDNSEndpoints
+		want  []string
+	}{
+		{name: "nil_batch", batch: nil, want: nil},
+		{name: "no_rows", batch: &dns.AggregatedDNSEndpoints{}, want: nil},
+		{
+			name: "dedupes_record_types_and_keeps_row_order",
+			batch: &dns.AggregatedDNSEndpoints{Rows: []dns.EndpointRow{
+				row("b.example.com", extdns.RecordTypeA),
+				row("b.example.com", extdns.RecordTypeAAAA),
+				row("a.example.com", extdns.RecordTypeA),
+			}},
+			want: []string{"b.example.com", "a.example.com"},
+		},
+		{
+			name:  "skips_rows_without_endpoint",
+			batch: &dns.AggregatedDNSEndpoints{Rows: []dns.EndpointRow{{}, row("a.example.com", extdns.RecordTypeA)}},
+			want:  []string{"a.example.com"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, configuredDNSHostnames(tt.batch))
+		})
+	}
+}
+
+func TestReconcileLoadBalancerServiceDNS_readyMessageListsOnlyConfiguredHostnames(t *testing.T) {
+	ctx := context.Background()
+	mockCtl := gomock.NewController(t)
+	t.Cleanup(func() { mockCtl.Finish() })
+	m := mockdns.NewMockDNSRecordProvider(mockCtl)
+	assignDNSListStubs(m)
+
+	// A DNS label longer than 63 characters is dropped while building endpoints.
+	tooLong := strings.Repeat("a", 64) + ".example.com"
+	m.EXPECT().ValidateEndpointsByZone(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ string, _ *dns.ResourceRef, eps []*extdns.Endpoint) ([]dns.EndpointRow, map[string]string, error) {
+			// Wildcards are skipped without an error, as in DNSRecordService.ValidateEndpointsByZone.
+			var kept []*extdns.Endpoint
+			for _, ep := range eps {
+				if !strings.HasPrefix(ep.DNSName, "*.") {
+					kept = append(kept, ep)
+				}
+			}
+			return stubValidatedRows(kept)
+		}).Times(1)
+	var applied *dns.AggregatedDNSEndpoints
+	m.EXPECT().CreateOrUpdateRecords(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, batch *dns.AggregatedDNSEndpoints) (bool, error) {
+			applied = batch
+			return true, nil
+		}).Times(1)
+
+	svc := &v1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "ns1", Name: "lb", UID: "u-1", Generation: 1,
+			Annotations: map[string]string{extann.HostnameKey: "app.example.com,*.example.com," + tooLong + ",api.example.com"},
+		},
+		Spec: v1.ServiceSpec{Type: v1.ServiceTypeLoadBalancer},
+		Status: v1.ServiceStatus{
+			LoadBalancer: v1.LoadBalancerStatus{Ingress: []v1.LoadBalancerIngress{{IP: "203.0.113.5"}, {IP: "2001:db8::5"}}},
+		},
+	}
+	r := &ServiceLbReconciler{Client: serviceLbFakeClient(serviceLbTestScheme(t), true, svc), DNS: m}
+	require.NoError(t, r.reconcileLoadBalancerServiceDNS(ctx, svc))
+	require.NotNil(t, applied)
+	require.Len(t, applied.Rows, 4, "A and AAAA rows for each configured hostname")
+
+	got := &v1.Service{}
+	require.NoError(t, r.Client.Get(ctx, types.NamespacedName{Namespace: "ns1", Name: "lb"}, got))
+	c := meta.FindStatusCondition(got.Status.Conditions, serviceDNSReadyConditionType)
+	require.NotNil(t, c)
+	assert.Equal(t, metav1.ConditionTrue, c.Status)
+	assert.Equal(t, reasonServiceDNSRecordConfigured, c.Reason)
+	assert.Equal(t, "app.example.com,api.example.com", c.Message)
 }
 
 func TestServiceLbReconciler_removeServiceDNSReadyCondition(t *testing.T) {

@@ -111,15 +111,35 @@ func buildLoadBalancerServiceDNSBatch(svc *v1.Service, w dns.DNSRecordProvider) 
 	return dns.NewOwnerScopedAggregatedRouteDNS(owner, rows), err
 }
 
-// serviceDNSHostnameAnnotation returns the raw value used to build the DNS batch.
+// serviceDNSHostnameAnnotation returns the raw hostname annotation value used to build the DNS batch.
 func serviceDNSHostnameAnnotation(svc *v1.Service) string {
-	if value, ok := svc.Annotations[extannotations.HostnameKey]; ok {
-		return value
-	}
-	return svc.Annotations[extannotations.LegacyHostnameKey]
+	value, _ := extannotations.HostnameAnnotationValue(svc.GetAnnotations())
+	return value
 }
 
-func buildServiceDNSReadyCondition(hostnames string, err error) metav1.Condition {
+// configuredDNSHostnames returns the distinct DNS names of the batch rows, in row order. Hostnames
+// dropped while building or validating the batch (invalid names, wildcards, names outside the
+// allowed zones) have no row and are therefore not included.
+func configuredDNSHostnames(batch *dns.AggregatedDNSEndpoints) []string {
+	if batch == nil {
+		return nil
+	}
+	seen := sets.New[string]()
+	var hostnames []string
+	for i := range batch.Rows {
+		ep := batch.Rows[i].Endpoint
+		if ep == nil || seen.Has(ep.DNSName) {
+			continue
+		}
+		seen.Insert(ep.DNSName)
+		hostnames = append(hostnames, ep.DNSName)
+	}
+	return hostnames
+}
+
+// buildServiceDNSReadyCondition returns Ready=False with the error as message when err is set, otherwise
+// Ready=True with the comma-separated configured hostnames as message.
+func buildServiceDNSReadyCondition(configured []string, err error) metav1.Condition {
 	cond := metav1.Condition{
 		Type:               serviceDNSReadyConditionType,
 		LastTransitionTime: metav1.Now(),
@@ -131,16 +151,17 @@ func buildServiceDNSReadyCondition(hostnames string, err error) metav1.Condition
 	} else {
 		cond.Status = metav1.ConditionTrue
 		cond.Reason = reasonServiceDNSRecordConfigured
-		cond.Message = hostnames
+		cond.Message = strings.Join(configured, ",")
 	}
 	return cond
 }
 
 // updateServiceDNSReadyCondition sets Service status condition type Ready from DNS reconcile outcome (True when err is nil).
-func (r *ServiceLbReconciler) updateServiceDNSReadyCondition(ctx context.Context, reconciled *v1.Service, err error) error {
+// configured lists the hostnames whose records were applied; it is only used when err is nil.
+func (r *ServiceLbReconciler) updateServiceDNSReadyCondition(ctx context.Context, reconciled *v1.Service, configured []string, err error) error {
 	ownerKey := client.ObjectKeyFromObject(reconciled)
 	hostnames := serviceDNSHostnameAnnotation(reconciled)
-	cond := buildServiceDNSReadyCondition(hostnames, err)
+	cond := buildServiceDNSReadyCondition(configured, err)
 	cond.ObservedGeneration = reconciled.Generation
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		svc := &v1.Service{}
@@ -149,8 +170,8 @@ func (r *ServiceLbReconciler) updateServiceDNSReadyCondition(ctx context.Context
 		}
 		// Skip an obsolete result if the Service changed while we were applying DNS. The hostname
 		// annotation is compared as raw text on purpose, not case-insensitively: this is a staleness
-		// guard rather than a DNS name comparison, and the condition message is that same raw text,
-		// so any edit (even a case-only one) queues a new reconcile that writes the up-to-date message.
+		// guard rather than a DNS name comparison, and any edit (even a case-only one) queues a new
+		// reconcile that writes the up-to-date result.
 		if svc.UID != reconciled.UID || svc.Generation != reconciled.Generation ||
 			serviceDNSHostnameAnnotation(svc) != hostnames {
 			return nil
@@ -185,7 +206,7 @@ func (r *ServiceLbReconciler) reconcileLoadBalancerServiceDNS(ctx context.Contex
 		var zoneValErr *dns.DNSZoneValidationError
 		if errors.As(err, &zoneValErr) {
 			log.Error(err, "Failed to validate DNS records for Service with the allowed DNS zones", "Service", svcNN)
-			if uerr := r.updateServiceDNSReadyCondition(ctx, svc, err); uerr != nil {
+			if uerr := r.updateServiceDNSReadyCondition(ctx, svc, nil, err); uerr != nil {
 				log.Error(uerr, "Failed to update DNS conditions", "Service", svcNN)
 				return uerr
 			}
@@ -206,7 +227,7 @@ func (r *ServiceLbReconciler) reconcileLoadBalancerServiceDNS(ctx context.Contex
 			return nil
 		}
 		log.Error(err, "Failed to build DNS endpoints for Service", "Service", svcNN)
-		if uerr := r.updateServiceDNSReadyCondition(ctx, svc, err); uerr != nil {
+		if uerr := r.updateServiceDNSReadyCondition(ctx, svc, nil, err); uerr != nil {
 			log.Error(uerr, "Failed to update DNS conditions", "Service", svcNN)
 			return uerr
 		}
@@ -221,7 +242,7 @@ func (r *ServiceLbReconciler) reconcileLoadBalancerServiceDNS(ctx context.Contex
 	if uErr != nil {
 		log.Error(uErr, "Failed to reconcile DNS records", "Service", svcNN)
 	}
-	if condErr := r.updateServiceDNSReadyCondition(ctx, svc, uErr); condErr != nil {
+	if condErr := r.updateServiceDNSReadyCondition(ctx, svc, configuredDNSHostnames(batch), uErr); condErr != nil {
 		log.Error(condErr, "Failed to update DNS ready condition", "Service", svcNN)
 		if uErr != nil {
 			return fmt.Errorf("updating condition: %v, reconciling DNS: %w", condErr, uErr)
