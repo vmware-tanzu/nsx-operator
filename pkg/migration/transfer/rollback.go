@@ -46,25 +46,37 @@ type RollbackPlan struct {
 func (p RollbackPlan) Failed() bool { return len(p.Failures) != 0 }
 
 // PlanRollback derives a reverse inventory from identity-bound evidence.
-// The caller verifies backing, ownership and detachment against the actual
-// resources and supplies the mapped reservation on the same backing subnet.
-func PlanRollback(inventoryComplete bool, evidence []RollbackEvidence) RollbackPlan {
+// The caller supplies the independently established forward inventory, verifies
+// backing, ownership and detachment, and supplies the mapped reservation.
+func PlanRollback(inventoryComplete bool, expectedForward []Operation, evidence []RollbackEvidence) RollbackPlan {
 	var plan RollbackPlan
 	if !inventoryComplete {
 		plan.Pending = []string{"protected forward inventory is not complete"}
 		return plan
 	}
-	forward := make([]Operation, 0, len(evidence))
-	for _, e := range evidence {
-		forward = append(forward, e.Forward)
-	}
-	inventory, failures := indexInventory(forward)
+	inventory, failures := indexInventory(expectedForward)
 	if len(failures) != 0 {
 		plan.Failures = failures
 		return plan
 	}
+	seen := make(map[key]bool, len(evidence))
 	for _, e := range evidence {
-		op := inventory[e.Forward.key()]
+		k := e.Forward.key()
+		op, ok := inventory[k]
+		if !ok {
+			plan.Failures = append(plan.Failures, fmt.Sprintf("unexpected forward evidence for %v", k))
+			continue
+		}
+		if seen[k] {
+			plan.Failures = append(plan.Failures, fmt.Sprintf("duplicate forward evidence for %v", k))
+			continue
+		}
+		seen[k] = true
+		ips, err := normalizeIPs(e.Forward.IPs)
+		if err != nil || !equal(ips, op.IPs) {
+			plan.Failures = append(plan.Failures, fmt.Sprintf("forward evidence addresses differ for %v: expected %v, got %v", k, op.IPs, e.Forward.IPs))
+			continue
+		}
 		reverse, pending, err := reverseOperation(op, e)
 		switch {
 		case err != nil:
@@ -73,6 +85,11 @@ func PlanRollback(inventoryComplete bool, evidence []RollbackEvidence) RollbackP
 			plan.Pending = append(plan.Pending, fmt.Sprintf("forward operation %v: %s", op.key(), pending))
 		case reverse.Type != "":
 			plan.Expected = append(plan.Expected, reverse)
+		}
+	}
+	for k := range inventory {
+		if !seen[k] {
+			plan.Pending = append(plan.Pending, fmt.Sprintf("forward operation %v: awaits evidence", k))
 		}
 	}
 	if _, failures := indexInventory(plan.Expected); len(failures) != 0 {
