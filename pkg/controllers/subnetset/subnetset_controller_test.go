@@ -1239,7 +1239,7 @@ func TestSubnetSetReconciler_deleteSubnetForSubnetSet(t *testing.T) {
 			assert.False(t, deleteBindingMaps)
 			return false, nil
 		})
-		err := r.deleteSubnetForSubnetSet(subnetSet, true, false)
+		err := r.deleteSubnetForSubnetSet(context.Background(), subnetSet, true, false)
 		assert.Nil(t, err)
 	})
 
@@ -1260,7 +1260,7 @@ func TestSubnetSetReconciler_deleteSubnetForSubnetSet(t *testing.T) {
 			assert.True(t, deleteBindingMaps)
 			return false, nil
 		})
-		err := r.deleteSubnetForSubnetSet(subnetSet, true, true)
+		err := r.deleteSubnetForSubnetSet(context.Background(), subnetSet, true, true)
 		assert.Nil(t, err)
 	})
 }

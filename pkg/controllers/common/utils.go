@@ -663,6 +663,23 @@ func isPodConditionSemanticEqual(matchedCondition, newCondition *v1.PodCondition
 	return matchedCondition != nil && matchedCondition.Status == newCondition.Status && matchedCondition.Reason == newCondition.Reason && matchedCondition.Message == newCondition.Message
 }
 
+// SubnetPortRestoreIP keeps subnet selection and garbage collection in sync.
+// A CR recreated from Pod status has an IP but may not yet have a gateway.
+func SubnetPortRestoreIP(addresses []v1alpha1.NetworkInterfaceIPAddress) net.IP {
+	for _, address := range addresses {
+		if ip := net.ParseIP(address.Gateway); ip != nil {
+			return ip
+		}
+		if ip := net.ParseIP(strings.SplitN(address.IPAddress, "/", 2)[0]); ip != nil {
+			return ip
+		}
+	}
+	return nil
+}
+
+// ErrNoMatchingSubnet distinguishes an unrelated IP from an invalid subnet CIDR.
+var ErrNoMatchingSubnet = errors.New("failed to find Subnet matching IP")
+
 func GetSubnetByIP(subnets []*model.VpcSubnet, ip net.IP) (string, error) {
 	for _, subnet := range subnets {
 		for _, cidr := range subnet.IpAddresses {
@@ -675,7 +692,7 @@ func GetSubnetByIP(subnets []*model.VpcSubnet, ip net.IP) (string, error) {
 			}
 		}
 	}
-	return "", fmt.Errorf("failed to find Subnet matching IP %s", ip)
+	return "", fmt.Errorf("%w %s", ErrNoMatchingSubnet, ip)
 }
 
 func listSubnetSet(ctx context.Context, client k8sclient.Client, ns string, label k8sclient.MatchingLabels) (*v1alpha1.SubnetSet, error) {
@@ -1067,6 +1084,9 @@ func GetPodNameForSubnetPort(subnetPort *v1alpha1.SubnetPort) string {
 	return ""
 }
 
+// ErrPodOwnerChanged means a different Pod now occupies the owner's name.
+var ErrPodOwnerChanged = errors.New("UID changed")
+
 // GetPodForSubnetPort resolves the owner by UID as well as name. A replacement Pod
 // with the same name must not inherit an orphaned SubnetPort's reconciliation.
 func GetPodForSubnetPort(ctx context.Context, reader k8sclient.Reader, subnetPort *v1alpha1.SubnetPort) (*v1.Pod, error) {
@@ -1082,7 +1102,7 @@ func GetPodForSubnetPort(ctx context.Context, reader k8sclient.Reader, subnetPor
 			return nil, err
 		}
 		if pod.UID != ref.UID {
-			return nil, fmt.Errorf("SubnetPort %s/%s owner Pod %s UID changed from %s to %s", subnetPort.Namespace, subnetPort.Name, ref.Name, ref.UID, pod.UID)
+			return nil, fmt.Errorf("SubnetPort %s/%s owner Pod %s %w from %s to %s", subnetPort.Namespace, subnetPort.Name, ref.Name, ErrPodOwnerChanged, ref.UID, pod.UID)
 		}
 		return pod, nil
 	}

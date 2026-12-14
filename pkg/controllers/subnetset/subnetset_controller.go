@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,9 +28,11 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/controllers/common"
 	"github.com/vmware-tanzu/nsx-operator/pkg/logger"
+	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
 	servicecommon "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/subnet"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/subnetbinding"
+	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/subnetport"
 	"github.com/vmware-tanzu/nsx-operator/pkg/util"
 )
 
@@ -209,7 +212,7 @@ func (r *SubnetSetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			return ResultRequeue, err
 		}
 
-		err := r.deleteSubnetForSubnetSet(*subnetsetCR, false, false)
+		err := r.deleteSubnetForSubnetSet(ctx, *subnetsetCR, false, false)
 		if err != nil {
 			r.StatusUpdater.DeleteFail(req.NamespacedName, nil, err)
 			return ResultRequeue, err
@@ -512,7 +515,7 @@ func (r *SubnetSetReconciler) CollectGarbage(ctx context.Context) error {
 			continue
 		}
 		crdSubnetSetIDsSet.Insert(string(subnetSet.UID))
-		if err := r.deleteSubnetForSubnetSet(subnetSet, true, true); err != nil {
+		if err := r.deleteSubnetForSubnetSet(ctx, subnetSet, true, true); err != nil {
 			errList = append(errList, err)
 			r.StatusUpdater.IncreaseDeleteFailTotal()
 		} else {
@@ -559,13 +562,76 @@ func (r *SubnetSetReconciler) deleteSubnetBySubnetSetName(ctx context.Context, s
 	return nil
 }
 
+// A missing backend port and a failed host lookup can leave an empty subnet
+// between retries. Only consider members that were empty when we checked
+// for pending restores. deleteSubnets checks for newly allocated ports again.
+func (r *SubnetSetReconciler) podScaleDownCandidates(ctx context.Context, set *v1alpha1.SubnetSet, subnets []*model.VpcSubnet) ([]*model.VpcSubnet, error) {
+	var empty []*model.VpcSubnet
+	for _, member := range subnets {
+		if r.SubnetPortService.IsEmptySubnet(*member.Path) {
+			empty = append(empty, member)
+		}
+	}
+	if len(empty) == 0 {
+		return nil, nil
+	}
+	ports := &v1alpha1.SubnetPortList{}
+	if err := r.Client.List(ctx, ports, client.InNamespace(set.Namespace)); err != nil {
+		return nil, err
+	}
+	pending := sets.New[string]()
+	for i := range ports.Items {
+		sp := &ports.Items[i]
+		if !sp.DeletionTimestamp.IsZero() || sp.Spec.Subnet != "" || common.GetPodNameForSubnetPort(sp) == "" {
+			continue
+		}
+		useDefault := sp.Spec.SubnetSet == "" && set.Labels[servicecommon.LabelDefaultNetwork] == servicecommon.DefaultVMNetwork
+		if sp.Spec.SubnetSet != set.Name && !useDefault {
+			continue
+		}
+		if r.SubnetPortService.GetSubnetPathForSubnetPortFromStore(sp.UID) != "" {
+			continue
+		}
+		pod, err := common.GetPodForSubnetPort(ctx, r.Client, sp)
+		if apierrors.IsNotFound(err) || errors.Is(err, common.ErrPodOwnerChanged) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if pod == nil || !pod.DeletionTimestamp.IsZero() || common.PodIsDeleted(pod) {
+			continue
+		}
+		saved := sp.Status.NetworkInterfaceConfig
+		if saved.MACAddress == "" && pod.Annotations[servicecommon.AnnotationPodMAC] == "" {
+			continue
+		}
+		if !slices.ContainsFunc(saved.IPAddresses, func(a v1alpha1.NetworkInterfaceIPAddress) bool { return a.IPAddress != "" }) {
+			saved = subnetport.GetPodRestoreStatus(pod).NetworkInterfaceConfig
+		}
+		ip := common.SubnetPortRestoreIP(saved.IPAddresses)
+		if ip == nil {
+			continue
+		}
+		path, err := common.GetSubnetByIP(empty, ip)
+		if errors.Is(err, common.ErrNoMatchingSubnet) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		pending.Insert(path)
+	}
+	return slices.DeleteFunc(empty, func(s *model.VpcSubnet) bool { return pending.Has(*s.Path) }), nil
+}
+
 // deleteSubnetForSubnetSet deletes NSX Subnets belonging to a SubnetSet.
 // - ignoreStaleSubnetPort indicates the caller's operation:
 //   - true: called during auto scale-down / GC. Empty NSX Subnets without ports can be scaled in,
 //     and any existing stale ports on active subnets are ignored without failing the GC loop.
 //   - false: called during SubnetSet CR deletion. All SubnetPorts must be deleted first,
 //     and the presence of any stale port will return an error to block CR deletion.
-func (r *SubnetSetReconciler) deleteSubnetForSubnetSet(subnetSet v1alpha1.SubnetSet, updateStatus, ignoreStaleSubnetPort bool) error {
+func (r *SubnetSetReconciler) deleteSubnetForSubnetSet(ctx context.Context, subnetSet v1alpha1.SubnetSet, updateStatus, ignoreStaleSubnetPort bool) error {
 	subnetSetLock := common.WLockSubnetSet(subnetSet.GetUID())
 	nsxSubnets := r.SubnetService.SubnetStore.GetByIndex(servicecommon.TagScopeSubnetSetCRUID, string(subnetSet.GetUID()))
 
@@ -590,6 +656,13 @@ func (r *SubnetSetReconciler) deleteSubnetForSubnetSet(subnetSet v1alpha1.Subnet
 		nsxSubnets = revisedNSXSubnet
 		// NSX SubnetPorts under the NSX Subnet not in CR status should be deleted before SubnetSet GC
 		ignoreStaleSubnetPort = false
+	} else if ignoreStaleSubnetPort && subnetSet.DeletionTimestamp.IsZero() && nsx.PodV2FeatureEnabled(r.SubnetService.NSXClient, r.SubnetService.NSXConfig) {
+		var err error
+		nsxSubnets, err = r.podScaleDownCandidates(ctx, &subnetSet, nsxSubnets)
+		if err != nil {
+			common.WUnlockSubnetSet(subnetSet.GetUID(), subnetSetLock)
+			return err
+		}
 	}
 	// If ignoreStaleSubnetPort is true, we will actively delete the existing SubnetConnectionBindingMaps connected to the
 	// corresponding NSX Subnet. This happens in the GC case to scale-in the NSX Subnet if no SubnetPort exists.

@@ -2128,53 +2128,46 @@ func getExistingConditionOfType(conditionType v1alpha1.ConditionType, existingCo
 	return nil
 }
 
-// getNSXSubnetsForSubnetPort returns the NSX Subnets selected by the parent Subnet or SubnetSet.
-func (r *SubnetPortReconciler) getNSXSubnetsForSubnetPort(ctx context.Context, subnetPort *v1alpha1.SubnetPort, subnetCR *v1alpha1.Subnet) ([]*model.VpcSubnet, error) {
-	if len(subnetPort.Spec.Subnet) > 0 {
-		if subnetCR == nil {
-			return nil, fmt.Errorf("Subnet CR %s/%s not provided", subnetPort.Namespace, subnetPort.Spec.Subnet)
-		}
-		nsxSubnet, err := r.SubnetService.GetSubnetByCR(subnetCR)
-		if err != nil {
-			return nil, err
-		}
-		return []*model.VpcSubnet{nsxSubnet}, nil
+func (r *SubnetPortReconciler) subnetSetForPort(ctx context.Context, sp *v1alpha1.SubnetPort) (*v1alpha1.SubnetSet, error) {
+	if sp.Spec.Subnet != "" {
+		return nil, nil
 	}
-
-	var subnetSet *v1alpha1.SubnetSet
-	if len(subnetPort.Spec.SubnetSet) > 0 {
-		subnetSet = &v1alpha1.SubnetSet{}
-		namespacedName := types.NamespacedName{Name: subnetPort.Spec.SubnetSet, Namespace: subnetPort.Namespace}
-		if err := r.Client.Get(ctx, namespacedName, subnetSet); err != nil {
-			return nil, err
-		}
-	} else {
-		var err error
-		subnetSet, err = common.GetDefaultSubnetSetByNamespace(r.Client, subnetPort.Namespace, servicecommon.DefaultVMNetwork)
-		if err != nil {
-			return nil, err
-		}
+	if sp.Spec.SubnetSet == "" {
+		return common.GetDefaultSubnetSetByNamespace(r.Client, sp.Namespace, servicecommon.DefaultVMNetwork)
 	}
-	return common.GetNSXSubnetsForSubnetSet(r.Client, subnetSet, r.SubnetService)
+	set := &v1alpha1.SubnetSet{}
+	if err := r.Client.Get(ctx, client.ObjectKey{Namespace: sp.Namespace, Name: sp.Spec.SubnetSet}, set); err != nil {
+		return nil, err
+	}
+	return set, nil
 }
 
-// getSubnetBySubnetPort finds the original Subnet by its saved gateway or IP in restore mode.
-func (r *SubnetPortReconciler) getSubnetBySubnetPort(subnetPort *v1alpha1.SubnetPort, subnetCR *v1alpha1.Subnet) (string, error) {
-	subnets, err := r.getNSXSubnetsForSubnetPort(context.TODO(), subnetPort, subnetCR)
+// getNSXSubnetsForSubnetPort returns the NSX Subnets selected by the parent Subnet or SubnetSet.
+func (r *SubnetPortReconciler) getNSXSubnetsForSubnetPort(subnetPort *v1alpha1.SubnetPort, subnetCR *v1alpha1.Subnet, set *v1alpha1.SubnetSet) ([]*model.VpcSubnet, error) {
+	if set != nil {
+		return common.GetNSXSubnetsForSubnetSet(r.Client, set, r.SubnetService)
+	}
+	if subnetCR == nil {
+		return nil, fmt.Errorf("Subnet CR %s/%s not provided", subnetPort.Namespace, subnetPort.Spec.Subnet)
+	}
+	nsxSubnet, err := r.SubnetService.GetSubnetByCR(subnetCR)
+	if err != nil {
+		return nil, err
+	}
+	return []*model.VpcSubnet{nsxSubnet}, nil
+}
+
+// getSubnetBySubnetPort finds the original Subnet by its saved gateway or IP.
+func (r *SubnetPortReconciler) getSubnetBySubnetPort(subnetPort *v1alpha1.SubnetPort, subnetCR *v1alpha1.Subnet, set *v1alpha1.SubnetSet) (string, error) {
+	subnets, err := r.getNSXSubnetsForSubnetPort(subnetPort, subnetCR, set)
 	if err != nil {
 		return "", err
 	}
-	for _, address := range subnetPort.Status.NetworkInterfaceConfig.IPAddresses {
-		ip := net.ParseIP(address.Gateway)
-		if ip == nil {
-			// A CR recreated from Pod state has the original IP but no gateway yet.
-			ip = net.ParseIP(strings.Split(address.IPAddress, "/")[0])
-		}
-		if ip != nil {
-			return common.GetSubnetByIP(subnets, ip)
-		}
+	ip := common.SubnetPortRestoreIP(subnetPort.Status.NetworkInterfaceConfig.IPAddresses)
+	if ip == nil {
+		return "", fmt.Errorf("SubnetPort %s/%s has no persisted IP or gateway to locate its original Subnet", subnetPort.Namespace, subnetPort.Name)
 	}
-	return "", fmt.Errorf("SubnetPort %s/%s has no persisted IP or gateway to locate its original Subnet", subnetPort.Namespace, subnetPort.Name)
+	return common.GetSubnetByIP(subnets, ip)
 }
 
 // A shared namespace may create ports on shared resources, but that does not
@@ -2235,8 +2228,13 @@ func (r *SubnetPortReconciler) CheckAndGetSubnetPathForSubnetPort(ctx context.Co
 			err = fmt.Errorf("segment port %s has no parent segment path", *existingSegmentPort.Id)
 			return
 		}
+		var set *v1alpha1.SubnetSet
+		set, err = r.subnetSetForPort(ctx, subnetPort)
+		if err != nil {
+			return
+		}
 		var subnets []*model.VpcSubnet
-		subnets, err = r.getNSXSubnetsForSubnetPort(ctx, subnetPort, subnetCR)
+		subnets, err = r.getNSXSubnetsForSubnetPort(subnetPort, subnetCR, set)
 		if err != nil {
 			return
 		}
@@ -2287,6 +2285,22 @@ func (r *SubnetPortReconciler) CheckAndGetSubnetPathForSubnetPort(ctx context.Co
 			return
 		}
 	}
+	// Check the same parent before either selecting a saved address or
+	// allocating a new one. Neither path may recreate ports during deletion.
+	subnetSet, err := r.subnetSetForPort(ctx, subnetPort)
+	if err != nil {
+		return
+	}
+	if subnetSet != nil && !subnetSet.DeletionTimestamp.IsZero() {
+		isStale = true
+		if subnetPort.Spec.SubnetSet == "" {
+			err = fmt.Errorf("default subnetset %s is being deleted, cannot operate subnetport %s", subnetSet.Name, subnetPort.Name)
+		} else {
+			err = fmt.Errorf("subnetset %s/%s is being deleted, cannot operate subnetport %s", subnetPort.Namespace, subnetPort.Spec.SubnetSet, subnetPort.Name)
+		}
+		return
+	}
+
 	// When the backend port is gone, a realized Pod must retain its original
 	// subnet even if the operator has already restarted in normal mode.
 	restoreSubnet := r.restoreMode
@@ -2300,7 +2314,13 @@ func (r *SubnetPortReconciler) CheckAndGetSubnetPathForSubnetPort(ctx context.Co
 		restoreSubnet = pod != nil
 	}
 	if restoreSubnet && len(subnetPort.Status.NetworkInterfaceConfig.IPAddresses) > 0 {
-		subnetPath, err = r.getSubnetBySubnetPort(subnetPort, subnetCR)
+		if subnetSet != nil {
+			// Saved addresses have no capacity reservation. Exclude scale-down
+			// until the caller has finished recreating the backend port.
+			subnetSetUID = &subnetSet.UID
+			subnetSetLock = common.RLockSubnetSet(*subnetSetUID)
+		}
+		subnetPath, err = r.getSubnetBySubnetPort(subnetPort, subnetCR, subnetSet)
 		if err != nil {
 			return
 		}
@@ -2338,21 +2358,7 @@ func (r *SubnetPortReconciler) CheckAndGetSubnetPathForSubnetPort(ctx context.Co
 			return
 		}
 		subnetPath = *nsxSubnet.Path
-	} else if len(subnetPort.Spec.SubnetSet) > 0 {
-		subnetSet := &v1alpha1.SubnetSet{}
-		namespacedName := types.NamespacedName{
-			Name:      subnetPort.Spec.SubnetSet,
-			Namespace: subnetPort.Namespace,
-		}
-		if err = r.Client.Get(context.Background(), namespacedName, subnetSet); err != nil {
-			log.Error(err, "subnetSet CR not found", "subnetSet CR", namespacedName)
-			return
-		}
-		if !subnetSet.DeletionTimestamp.IsZero() {
-			isStale = true
-			err = fmt.Errorf("subnetset %s is being deleted, cannot operate subnetport %s", namespacedName, subnetPort.Name)
-			return
-		}
+	} else {
 		if r.SubnetPortService.NSXConfig.NetworkMigrationEnabled() {
 			if err = r.validateSubnetParent(ctx, subnetSet); err != nil {
 				return
@@ -2372,36 +2378,6 @@ func (r *SubnetPortReconciler) CheckAndGetSubnetPathForSubnetPort(ctx context.Co
 		if err != nil {
 			return
 		}
-	} else {
-		subnetSet := &v1alpha1.SubnetSet{}
-		subnetSet, err = common.GetDefaultSubnetSetByNamespace(r.Client, subnetPort.Namespace, servicecommon.DefaultVMNetwork)
-		if err != nil {
-			return
-		}
-		if subnetSet != nil && !subnetSet.DeletionTimestamp.IsZero() {
-			isStale = true
-			err = fmt.Errorf("default subnetset %s is being deleted, cannot operate subnetport %s", subnetSet.Name, subnetPort.Name)
-			return
-		}
-		if r.SubnetPortService.NSXConfig.NetworkMigrationEnabled() {
-			if err = r.validateSubnetParent(ctx, subnetSet); err != nil {
-				return
-			}
-		}
-		if subnetPort.Spec.InterfaceIPType == "" && subnetSet.Spec.IPAddressType == "" {
-			err = fmt.Errorf("waiting for SubnetSet %s/%s IPAddressType calculation", subnetSet.Namespace, subnetSet.Name)
-			return
-		}
-		log.Info("Got default SubnetSet for SubnetPort CR, allocating the NSX Subnet", "subnetSet.Name", subnetSet.Name, "subnetSet.UID", subnetSet.UID, "subnetPort.Name", subnetPort.Name, "subnetPort.UID", subnetPort.UID)
-		interfaceType, err = subnetport.GetDefaultInterfaceIPType(subnetPort.Spec.InterfaceIPType, subnetSet.Spec.IPAddressType)
-		if err != nil {
-			return
-		}
-		subnetPath, staticIPAllocationType, subnetSetUID, subnetSetLock, err = common.AllocateSubnetFromSubnetSet(r.Client, r.APIReader, subnetSet, r.VPCService, r.SubnetService, r.SubnetPortService, interfaceType, subnetPort.Spec.StaticIPAllocationType, subnetPort.Spec.AddressBindings, r.SubnetPortService.NSXConfig.NetworkMigrationEnabled(), subnetPort.UID)
-		if err != nil {
-			return
-		}
-		log.Info("Allocated Subnet for SubnetPort", "subnetPath", subnetPath, "subnetPort.Name", subnetPort.Name, "subnetPort.UID", subnetPort.UID)
 	}
 	// Allocation may have recovered a backend port after a committed Patch timed
 	// out. Recovery consumes no new capacity and must not release a reservation.
