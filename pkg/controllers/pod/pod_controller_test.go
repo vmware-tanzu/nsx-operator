@@ -246,6 +246,7 @@ func TestPodReconciler_Reconcile(t *testing.T) {
 			prepareFunc: func(t *testing.T, r *PodReconciler) *gomonkey.Patches {
 				k8sClient.EXPECT().Status().Return(fakewriter).AnyTimes()
 				r.SubnetPortService.NSXConfig.K8sConfig.PodV2 = servicecommon.Bool(true)
+				k8sClient.EXPECT().List(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 				k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Do(func(_ context.Context, _ client.ObjectKey, obj client.Object, option ...client.GetOption) error {
 					podCR := obj.(*v1.Pod)
 					podCR.Spec.NodeName = "node-1"

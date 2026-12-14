@@ -33,7 +33,7 @@ var (
 
 func (service *SubnetPortService) buildSubnetPort(obj interface{}, nsxSubnet *model.VpcSubnet, contextID string, labelTags *map[string]string, isVmSubnetPort bool, restoreMode bool, interfaceIPType v1alpha1.IPAddressType) (*model.VpcSubnetPort, error) {
 	var objNamespace, appId, allocateAddresses, podName, stsName, stsUID string
-	var virtualPodPort *v1alpha1.SubnetPort
+	var podPort *v1alpha1.SubnetPort
 	objMeta := getObjectMeta(obj)
 	if objMeta == nil {
 		return nil, fmt.Errorf("unsupported object: %v", obj)
@@ -53,8 +53,8 @@ func (service *SubnetPortService) buildSubnetPort(obj interface{}, nsxSubnet *mo
 			return nil, err
 		}
 		if pod != nil {
-			if controllercommon.IsVirtualNodePod(pod) && nsx.PodV2FeatureEnabled(service.NSXClient, service.NSXConfig) {
-				virtualPodPort = sp
+			if nsx.PodV2FeatureEnabled(service.NSXClient, service.NSXConfig) {
+				podPort = sp
 			}
 			appId = string(pod.UID)
 			podName = pod.Name
@@ -252,11 +252,11 @@ func (service *SubnetPortService) buildSubnetPort(obj interface{}, nsxSubnet *mo
 	}
 	// A failed restore can leave only the Pod and CR. Treat rebuilding the
 	// backend port as a retry of its saved allocation, even in normal mode.
-	if virtualPodPort != nil && !restoreMode && virtualPodPort.Status.NetworkInterfaceConfig.MACAddress != "" &&
+	if podPort != nil && !restoreMode && podPort.Status.NetworkInterfaceConfig.MACAddress != "" &&
 		service.SubnetPortStore != nil && service.SubnetPortStore.GetByKey(nsxSubnetPortID) == nil {
-		if saved := savedNSXAddressBindings(virtualPodPort.Status.NetworkInterfaceConfig); len(saved) > 0 {
+		if saved := savedNSXAddressBindings(podPort.Status.NetworkInterfaceConfig); len(saved) > 0 {
 			addressBindings = saved
-			if id := virtualPodPort.Status.Attachment.ID; id != "" {
+			if id := podPort.Status.Attachment.ID; id != "" {
 				if !nsx.RestoreVifFeatureEnabled(service.NSXClient, service.NSXConfig) {
 					// The same CR would reproduce the lost attachment ID and skip NIC
 					// reconfiguration. Derive a stable replacement for each lost ID.

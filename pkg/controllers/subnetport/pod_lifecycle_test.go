@@ -171,7 +171,7 @@ func TestPodRestoreListRequiresRealizedCurrentOwner(t *testing.T) {
 		savedState, gatewayOnly                    bool
 		readyMismatch                              bool
 	}{
-		{name: "unmarked-v1-with-v2-enabled", v2mode: true, unmarked: true, ownerUID: "pod-uid", realized: true, savedState: true},
+		{name: "upgraded-physical-pod-with-owned-cr", v2mode: true, unmarked: true, ownerUID: "pod-uid", savedState: true, wantRestore: true},
 		{name: "realized", v2mode: true, ownerUID: "pod-uid", realized: true, wantRestore: true},
 		{name: "legacy-mac-v2-disabled", ownerUID: "pod-uid", realized: true},
 		{name: "saved-cr-state-v2-disabled", ownerUID: "pod-uid", savedState: true},

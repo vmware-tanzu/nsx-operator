@@ -82,7 +82,7 @@ func newHostDiscoveryFixture(t *testing.T) *hostDiscoveryFixture {
 	scheme := runtime.NewScheme()
 	require.NoError(t, v1.AddToScheme(scheme))
 	require.NoError(t, v1alpha1.AddToScheme(scheme))
-	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "ns", UID: "pod-uid",
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "ns", UID: "fedcba98-7654-4321-9876-abcdef123456",
 		// This is the confirmed Pod contract from PR1629, not a Node marker.
 		Annotations: map[string]string{"pod.vmware.com/node-type": "virtual-node"}},
 		Spec: v1.PodSpec{NodeName: "virtual-scheduler-node"}, Status: v1.PodStatus{Phase: v1.PodRunning}}

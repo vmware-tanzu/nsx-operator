@@ -126,8 +126,8 @@ func (service *SubnetPortService) portAlreadyRealized(obj interface{}, nsxSubnet
 	case *v1alpha1.SubnetPort:
 		// A Ready Pod port may still describe the attachment from before a
 		// recreation. Read the realized state before reusing its network status.
-		if controllercommon.GetPodNameForSubnetPort(o) != "" && nsxSubnetPort.Attachment.Id != nil &&
-			o.Status.Attachment.ID != *nsxSubnetPort.Attachment.Id {
+		if controllercommon.GetPodNameForSubnetPort(o) != "" && (nsxSubnetPort.Attachment == nil ||
+			nsxSubnetPort.Attachment.Id == nil || o.Status.Attachment.ID == "" || o.Status.Attachment.ID != *nsxSubnetPort.Attachment.Id) {
 			return false
 		}
 		// expectedIPCount is driven by StaticIPAllocationType, not InterfaceIPType: on a
@@ -303,6 +303,17 @@ func (service *SubnetPortService) CreateOrUpdateSubnetPort(obj interface{}, nsxS
 			log.Error(err, "check and update NSX subnet port state failed, would retry exponentially", "nsxSubnetPort.Id", *nsxSubnetPort.Id, "nsxSubnetPath", *nsxSubnet.Path)
 		}
 		return nil, err
+	}
+	// Bindings can be realized before the replacement attachment. Keep the
+	// saved ID until NSX confirms the requested one so the controller can
+	// still detect the transition and notify the Pod on retry.
+	if sp, ok := obj.(*v1alpha1.SubnetPort); ok && controllercommon.GetPodNameForSubnetPort(sp) != "" &&
+		nsx.PodV2FeatureEnabled(service.NSXClient, service.NSXConfig) {
+		want := nsxSubnetPort.Attachment.Id
+		if want == nil || *want == "" || nsxSubnetPortState == nil || nsxSubnetPortState.Attachment == nil ||
+			nsxSubnetPortState.Attachment.Id == nil || *nsxSubnetPortState.Attachment.Id != *want {
+			return nil, fmt.Errorf("waiting for the requested attachment of Pod SubnetPort %s/%s to be realized", sp.Namespace, sp.Name)
+		}
 	}
 	createdNSXSubnetPort, err := service.NSXClient.PortClient.Get(subnetInfo.OrgID, subnetInfo.ProjectID, subnetInfo.VPCID, subnetInfo.ID, *nsxSubnetPort.Id)
 	if err != nil {

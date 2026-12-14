@@ -161,10 +161,10 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			log.Info("Owner Pod is terminal or terminating, skipping SubnetPort creation or update", "SubnetPort", req.NamespacedName)
 			return common.ResultNormal, nil
 		}
-		isVirtualPod := pod != nil && common.IsVirtualNodePod(pod) && nsx.PodV2FeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig)
+		isPodPort := pod != nil && nsx.PodV2FeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig)
 		// A failed restore can leave the recreated CR empty while the Pod
 		// still carries the addresses in use by its guest.
-		hasPodNetwork := isVirtualPod && pod.Annotations[servicecommon.AnnotationPodMAC] != "" &&
+		hasPodNetwork := isPodPort && pod.Annotations[servicecommon.AnnotationPodMAC] != "" &&
 			(pod.Status.PodIP != "" || len(pod.Status.PodIPs) > 0)
 		useSavedPodStatus := (r.restoreMode && pod != nil) || hasPodNetwork
 		if useSavedPodStatus {
@@ -270,7 +270,7 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		if !isReusedPort {
 			allocationPort := subnetPort
-			if !r.restoreMode && isVirtualPod && existingSubnetPort == nil && subnetPort.Status.NetworkInterfaceConfig.MACAddress != "" && r.SubnetPortService.NSXConfig.NetworkMigrationEnabled() {
+			if !r.restoreMode && isPodPort && existingSubnetPort == nil && subnetPort.Status.NetworkInterfaceConfig.MACAddress != "" && r.SubnetPortService.NSXConfig.NetworkMigrationEnabled() {
 				// The migration allocator checks membership, ownership and capacity
 				// for these exact addresses. Keep this request out of the CR spec.
 				if bindings := subnetport.SavedPortAddressBindings(subnetPort.Status.NetworkInterfaceConfig); len(bindings) > 0 {
@@ -553,8 +553,8 @@ func (r *SubnetPortReconciler) reconcileSubnetPort(
 	var podNeedsNewAttachment bool
 	if nsxPortState != nil {
 		saved := old_status.NetworkInterfaceConfig
-		isVirtualPod := pod != nil && common.IsVirtualNodePod(pod) && nsx.PodV2FeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig)
-		preservePodAddresses := isVirtualPod && saved.MACAddress != "" && hasIPAddress(saved.IPAddresses)
+		isPodPort := pod != nil && nsx.PodV2FeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig)
+		preservePodAddresses := isPodPort && saved.MACAddress != "" && hasIPAddress(saved.IPAddresses)
 		if !isSegmentTracking {
 			if preservePodAddresses {
 				if err := verifyPodPortAddresses(saved, nsxPortState.RealizedBindings); err != nil {
@@ -587,7 +587,7 @@ func (r *SubnetPortReconciler) reconcileSubnetPort(
 
 		if nsxPortState.Attachment != nil && nsxPortState.Attachment.Id != nil {
 			newID := *nsxPortState.Attachment.Id
-			podNeedsNewAttachment = !r.restoreMode && !isSegmentTracking && isVirtualPod &&
+			podNeedsNewAttachment = !r.restoreMode && !isSegmentTracking && isPodPort &&
 				old_status.Attachment.ID != "" && newID != "" && newID != old_status.Attachment.ID
 			subnetPort.Status.Attachment = v1alpha1.PortAttachment{ID: newID}
 		}
@@ -668,7 +668,7 @@ func (r *SubnetPortReconciler) finishPodNICReconfiguration(ctx context.Context, 
 	if err != nil {
 		return common.ResultNormal, err
 	}
-	if pod != nil && common.IsVirtualNodePod(pod) && !common.PodIsDeleted(pod) && pod.DeletionTimestamp.IsZero() {
+	if pod != nil && !common.PodIsDeleted(pod) && pod.DeletionTimestamp.IsZero() {
 		if err := common.SetReconfigureNicStatus(r.Client, reader, ctx, pod); err != nil {
 			return common.ResultNormal, err
 		}
@@ -1731,7 +1731,7 @@ func (r *SubnetPortReconciler) getRestoreList() ([]types.NamespacedName, error) 
 				}
 				return restoreList, err
 			}
-			if !common.IsVirtualNodePod(pod) || common.PodIsDeleted(pod) || !pod.DeletionTimestamp.IsZero() {
+			if common.PodIsDeleted(pod) || !pod.DeletionTimestamp.IsZero() {
 				continue
 			}
 
@@ -2297,7 +2297,7 @@ func (r *SubnetPortReconciler) CheckAndGetSubnetPathForSubnetPort(ctx context.Co
 		if ownerErr != nil {
 			return false, false, "", nil, nil, "", "", ownerErr
 		}
-		restoreSubnet = pod != nil && common.IsVirtualNodePod(pod)
+		restoreSubnet = pod != nil
 	}
 	if restoreSubnet && len(subnetPort.Status.NetworkInterfaceConfig.IPAddresses) > 0 {
 		subnetPath, err = r.getSubnetBySubnetPort(subnetPort, subnetCR)

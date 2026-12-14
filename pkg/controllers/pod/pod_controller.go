@@ -80,8 +80,25 @@ func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		log.Error(err, "Unable to fetch Pod", "Pod", req.NamespacedName)
 		return common.ResultRequeue, err
 	}
-	if common.IsVirtualNodePod(pod) && nsx.PodV2FeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig) {
-		return r.reconcilePodV2(ctx, req, pod)
+	if nsx.PodV2FeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig) {
+		// Older releases also created CRs for physical Pods. Keep the current
+		// owner's CR in charge so the legacy path cannot rewrite its NSX port.
+		subnetPort, err := common.GetSubnetPortForPod(ctx, r.Client, pod)
+		if err != nil {
+			r.StatusUpdater.UpdateFail(ctx, pod, err, "", nil)
+			return common.ResultNormal, err
+		}
+		if subnetPort != nil || common.IsVirtualNodePod(pod) {
+			return r.reconcilePodV2(ctx, req, pod, subnetPort)
+		}
+		// A delayed informer must not let the direct path strip a CR UID tag.
+		port, err := r.SubnetPortService.SubnetPortStore.GetVpcSubnetPortByUID(pod.UID)
+		if err != nil {
+			return common.ResultRequeue, err
+		}
+		if port != nil && hasSubnetPortCROwner(port) {
+			return common.ResultRequeueAfter10sec, nil
+		}
 	}
 	if len(pod.Spec.NodeName) == 0 {
 		log.Info("Pod is not scheduled on Node yet, skipping", "Pod", req.NamespacedName)
@@ -92,14 +109,8 @@ func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 }
 
 // reconcilePodV2 manages the Kubernetes CR. The SubnetPort controller manages its NSX port.
-func (r *PodReconciler) reconcilePodV2(ctx context.Context, req ctrl.Request, pod *v1.Pod) (ctrl.Result, error) {
+func (r *PodReconciler) reconcilePodV2(ctx context.Context, req ctrl.Request, pod *v1.Pod, subnetPort *v1alpha1.SubnetPort) (ctrl.Result, error) {
 	if common.PodIsDeleted(pod) {
-		subnetPort, err := common.GetSubnetPortForPod(ctx, r.Client, pod)
-		if err != nil {
-			log.Error(err, "Failed to get SubnetPort CR for Pod deletion check", "Namespace", pod.Namespace, "Name", pod.Name)
-			r.StatusUpdater.UpdateFail(ctx, pod, err, "", nil)
-			return common.ResultNormal, err
-		}
 		if subnetPort != nil {
 			log.Info("Proactively deleting SubnetPort CR for deleted/terminal Pod", "Namespace", pod.Namespace, "PodName", pod.Name, "SubnetPortName", subnetPort.Name)
 			if err := r.Client.Delete(ctx, subnetPort); err != nil && !apierrors.IsNotFound(err) {
@@ -120,13 +131,6 @@ func (r *PodReconciler) reconcilePodV2(ctx context.Context, req ctrl.Request, po
 	}
 
 	r.StatusUpdater.IncreaseUpdateTotal()
-
-	subnetPort, err := common.GetSubnetPortForPod(ctx, r.Client, pod)
-	if err != nil {
-		log.Error(err, "Failed to fetch SubnetPort CR for Pod", "Namespace", pod.Namespace, "Name", pod.Name)
-		r.StatusUpdater.UpdateFail(ctx, pod, err, "", nil)
-		return common.ResultNormal, err
-	}
 
 	if subnetPort != nil {
 		r.StatusUpdater.UpdateSuccess(ctx, pod, nil)
@@ -387,7 +391,26 @@ func (r *PodReconciler) getRestoreList() ([]types.NamespacedName, error) {
 	if err := r.Client.List(context.TODO(), podList); err != nil {
 		return restoreList, err
 	}
+	// Read owners once from the API server during restore. A stale index and
+	// a missing backend must not route an upgraded Pod through both controllers.
+	owned := sets.New[types.UID]()
+	if r.APIReader != nil && nsx.PodV2FeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig) {
+		ports := &v1alpha1.SubnetPortList{}
+		if err := r.APIReader.List(context.Background(), ports); err != nil {
+			return nil, err
+		}
+		for i := range ports.Items {
+			for _, ref := range ports.Items[i].OwnerReferences {
+				if ref.Kind == "Pod" {
+					owned.Insert(ref.UID)
+				}
+			}
+		}
+	}
 	for _, pod := range podList.Items {
+		if owned.Has(pod.UID) && !common.PodIsDeleted(&pod) {
+			continue
+		}
 		anno := pod.GetAnnotations()
 		// Restore a Pod if it has MAC annotation but no corresponding NSX SubnetPort in cache
 		if _, ok := anno[servicecommon.AnnotationPodMAC]; ok && !nsxPodIDs.Has(string(pod.GetUID())) {
