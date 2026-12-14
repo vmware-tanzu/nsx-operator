@@ -49,17 +49,14 @@ spec:
           poolUsage:
             description: PoolUsage contains the usage statistics of the IP pool.
             properties:
-              allocatedIPAllocations:
-                description: |-
-                  AllocatedIPAllocations is the number of IP allocations that have been committed.
-                  This field may temporarily mismatch RequestedIPAllocations due to a delay when releasing a deallocated IP address.
-                format: int64
-                type: integer
-              availableIPs:
-                description: AvailableIPs is the number of IP addresses still available
-                  for allocation.
-                format: int64
-                type: integer
+              allocatedIPsCount:
+                description: AllocatedIPsCount is the exact number of allocated IP
+                  addresses, including addresses pending release, as a decimal string.
+                type: string
+              availableIPsCount:
+                description: AvailableIPsCount is the exact number of available IP
+                  addresses, as a decimal string.
+                type: string
               requestedIPAllocations:
                 description: RequestedIPAllocations is the number of IP allocations
                   that have been requested from this pool.
@@ -70,10 +67,10 @@ spec:
                   ReservedIPs is the number of IP addresses in the pool that are reserved and not available for workload allocation.
                   They are reserved as part of dynamic or static IP reservations.
                 type: string
-              totalIPs:
-                description: TotalIPs is the total number of IP addresses in the pool.
-                format: int64
-                type: integer
+              totalIPsCount:
+                description: TotalIPsCount is the exact total number of IP addresses
+                  in the pool, as a decimal string.
+                type: string
             type: object
           subnetName:
             description: SubnetName specifies the name of the parent Subnet CR.

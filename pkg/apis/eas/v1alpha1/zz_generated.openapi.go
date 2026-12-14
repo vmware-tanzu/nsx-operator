@@ -121,10 +121,17 @@ func schema_pkg_apis_eas_v1alpha1_AllocatedByVPC(ref common.ReferenceCallback) c
 				Properties: map[string]spec.Schema{
 					"count": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Count of used IPs by VPC from the IP Block.",
+							Description: "Count of IPv4 addresses used by the VPC from the IP block.",
 							Default:     0,
 							Type:        []string{"integer"},
 							Format:      "int64",
+						},
+					},
+					"ipv6Count": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Count of IPv6 addresses used by the VPC from the IP block, as a decimal string.",
+							Type:        []string{"string"},
+							Format:      "",
 						},
 					},
 					"ipAddresses": {
@@ -725,30 +732,30 @@ func schema_pkg_apis_eas_v1alpha1_IPPoolUsage(ref common.ReferenceCallback) comm
 				Description: "IPPoolUsage represents the usage statistics of a static IP pool.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
-					"totalIPs": {
+					"totalIPsCount": {
 						SchemaProps: spec.SchemaProps{
-							Description: "TotalIPs is the total number of IP addresses in the pool.",
-							Type:        []string{"integer"},
-							Format:      "int64",
+							Description: "TotalIPsCount is the exact total number of IP addresses in the pool, as a decimal string.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"availableIPsCount": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AvailableIPsCount is the exact number of available IP addresses, as a decimal string.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"allocatedIPsCount": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AllocatedIPsCount is the exact number of allocated IP addresses, including addresses pending release, as a decimal string.",
+							Type:        []string{"string"},
+							Format:      "",
 						},
 					},
 					"requestedIPAllocations": {
 						SchemaProps: spec.SchemaProps{
 							Description: "RequestedIPAllocations is the number of IP allocations that have been requested from this pool.",
-							Type:        []string{"integer"},
-							Format:      "int64",
-						},
-					},
-					"allocatedIPAllocations": {
-						SchemaProps: spec.SchemaProps{
-							Description: "AllocatedIPAllocations is the number of IP allocations that have been committed. This field may temporarily mismatch RequestedIPAllocations due to a delay when releasing a deallocated IP address.",
-							Type:        []string{"integer"},
-							Format:      "int64",
-						},
-					},
-					"availableIPs": {
-						SchemaProps: spec.SchemaProps{
-							Description: "AvailableIPs is the number of IP addresses still available for allocation.",
 							Type:        []string{"integer"},
 							Format:      "int64",
 						},
@@ -1851,7 +1858,7 @@ func schema_pkg_apis_eas_v1alpha1_VPCIPAddressBlock(ref common.ReferenceCallback
 					},
 					"total": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Total IP address space.",
+							Description: "Total IPv4 address space.",
 							Default:     0,
 							Type:        []string{"integer"},
 							Format:      "int64",
@@ -1859,10 +1866,24 @@ func schema_pkg_apis_eas_v1alpha1_VPCIPAddressBlock(ref common.ReferenceCallback
 					},
 					"available": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Available IP address space.",
+							Description: "Available IPv4 address space.",
 							Default:     0,
 							Type:        []string{"integer"},
 							Format:      "int64",
+						},
+					},
+					"ipv6Total": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Total IPv6 address space, as a decimal string.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"ipv6Available": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Available IPv6 address space, as a decimal string.",
+							Type:        []string{"string"},
+							Format:      "",
 						},
 					},
 					"percentageUsed": {

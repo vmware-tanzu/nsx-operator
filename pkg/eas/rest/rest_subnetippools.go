@@ -27,11 +27,11 @@ func subnetIPPoolsSummary(pools *easv1alpha1.SubnetIPPool) string {
 	if id == "" && pools.PoolUsage == nil && pools.IPAddressType == "" {
 		return "<none>"
 	}
-	var availableIPs int64
-	if pools.PoolUsage != nil {
-		availableIPs = pools.PoolUsage.AvailableIPs
+	availableIPs := "-"
+	if usage := pools.PoolUsage; usage != nil && usage.AvailableIPsCount != "" {
+		availableIPs = usage.AvailableIPsCount
 	}
-	return truncateCol(fmt.Sprintf("%s(type:%s,availableIPs:%d)", id, pools.IPAddressType, availableIPs))
+	return truncateCol(fmt.Sprintf("%s(type:%s,availableIPs:%s)", id, pools.IPAddressType, availableIPs))
 }
 
 func NewSubnetIPPoolsStorage(store *storage.SubnetIPPoolsStorage) *subnetIPPoolsStorage {

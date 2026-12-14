@@ -103,22 +103,27 @@ func TestSubnetIPPoolsStorage_Get_WithPoolData(t *testing.T) {
 	}
 	ipType := "IPV4"
 	ipv6Type := "IPV6"
-	total := int64(256)
-	avail := int64(200)
-	alloc := int64(50)
 	req := int64(55)
 	pools := model.IpAddressPoolListResult{
 		Results: []model.IpAddressPool{
 			{Id: strPtr("pool1"),
 				IpAddressType: &ipType,
 				PoolUsage: &model.PolicyPoolUsage{
-					TotalIps:               &total,
-					AvailableIps:           &avail,
-					AllocatedIpAllocations: &alloc,
+					TotalIpsCount:          ptr.To("256"),
+					AvailableIpsCount:      ptr.To("200"),
+					AllocatedIpsCount:      ptr.To("50"),
 					RequestedIpAllocations: &req,
 				},
 			},
-			{Id: strPtr("pool2"), IpAddressType: &ipv6Type},
+			{
+				Id:            strPtr("pool2"),
+				IpAddressType: &ipv6Type,
+				PoolUsage: &model.PolicyPoolUsage{
+					TotalIpsCount:     ptr.To("18446744073709551616"),
+					AvailableIpsCount: ptr.To("18446744073709551616"),
+					AllocatedIpsCount: ptr.To("0"),
+				},
+			},
 		},
 	}
 	c := &nsx.Client{}
@@ -136,11 +141,92 @@ func TestSubnetIPPoolsStorage_Get_WithPoolData(t *testing.T) {
 	item := result.Items[0]
 	assert.Equal(t, easv1alpha1.IPv4, item.IPAddressType)
 	require.NotNil(t, item.PoolUsage)
-	assert.Equal(t, int64(256), item.PoolUsage.TotalIPs)
-	assert.Equal(t, int64(200), item.PoolUsage.AvailableIPs)
-	assert.Equal(t, int64(50), item.PoolUsage.AllocatedIPAllocations)
-	assert.Equal(t, int64(55), item.PoolUsage.RequestedIPAllocations)
+	ipv4JSON, err := json.Marshal(item.PoolUsage)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{
+		"totalIPsCount": "256",
+		"availableIPsCount": "200",
+		"allocatedIPsCount": "50",
+		"requestedIPAllocations": 55
+	}`, string(ipv4JSON))
+
+	ipv6Pool, err := s.Get(context.Background(), "ns1", "sub1:pool2")
+	require.NoError(t, err)
+	require.Equal(t, result.Items[1].PoolUsage, ipv6Pool.PoolUsage)
+	encoded, err := json.Marshal(ipv6Pool.PoolUsage)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{
+		"totalIPsCount": "18446744073709551616",
+		"availableIPsCount": "18446744073709551616",
+		"allocatedIPsCount": "0"
+	}`, string(encoded))
 }
+func TestSubnetIPPoolsStorage_LegacyAndPartialCounts(t *testing.T) {
+	pools := model.IpAddressPoolListResult{Results: []model.IpAddressPool{
+		{
+			Id: ptr.To("static-ipv4-default"),
+			PoolUsage: &model.PolicyPoolUsage{
+				TotalIps:               ptr.To(int64(29)),
+				AvailableIps:           ptr.To(int64(28)),
+				AllocatedIpAllocations: ptr.To(int64(1)),
+				RequestedIpAllocations: ptr.To(int64(2)),
+			},
+		},
+		{
+			Id:            ptr.To("mixed-fields"),
+			IpAddressType: ptr.To(model.IpAddressPool_IP_ADDRESS_TYPE_IPV4),
+			PoolUsage: &model.PolicyPoolUsage{
+				TotalIpsCount:     ptr.To("0"),
+				TotalIps:          ptr.To(int64(99)),
+				AvailableIpsCount: ptr.To(""),
+				AvailableIps:      ptr.To(int64(0)),
+			},
+		},
+		{
+			Id: ptr.To("static-ipv6-default"),
+			PoolUsage: &model.PolicyPoolUsage{
+				TotalIps:               ptr.To(int64(9223372036854775807)),
+				AvailableIps:           ptr.To(int64(9223372036854775807)),
+				AllocatedIpsCount:      ptr.To("0"),
+				AllocatedIpAllocations: ptr.To(int64(0)),
+			},
+		},
+		{
+			Id:        ptr.To("unknown-family"),
+			PoolUsage: &model.PolicyPoolUsage{TotalIps: ptr.To(int64(5))},
+		},
+		{Id: ptr.To("missing-usage")},
+	}}
+	client := &nsx.Client{
+		SubnetsClient: &fakeSubnetsClient{results: model.VpcSubnetListResult{
+			Results: []model.VpcSubnet{{Id: ptr.To("subnet-1"), Tags: subnetOwnershipTags("sub1", "sub1-uid", "ns1")}},
+		}},
+		IPPoolClient: &fakeIPPoolClient{result: pools},
+	}
+	subnet := &vpcv1alpha1.Subnet{
+		ObjectMeta: metav1.ObjectMeta{Name: "sub1", Namespace: "ns1", UID: "sub1-uid"},
+		Spec:       vpcv1alpha1.SubnetSpec{VPCName: "p1:vpc1"},
+	}
+	storage := NewSubnetIPPoolsStorage(client, newFakeK8sClient(subnet))
+	out, err := storage.List(context.Background(), "ns1", "sub1")
+	require.NoError(t, err)
+	require.Len(t, out.Items, 5)
+	assert.Equal(t, easv1alpha1.IPv4, out.Items[0].IPAddressType)
+	assert.Equal(t, easv1alpha1.IPv6, out.Items[2].IPAddressType)
+	assert.Empty(t, out.Items[3].IPAddressType)
+	for i, expected := range []string{
+		`{"totalIPsCount":"29","availableIPsCount":"28","allocatedIPsCount":"1","requestedIPAllocations":2}`,
+		`{"totalIPsCount":"0","availableIPsCount":"0"}`,
+		`{"allocatedIPsCount":"0"}`,
+		`{}`,
+		`null`,
+	} {
+		data, err := json.Marshal(out.Items[i].PoolUsage)
+		require.NoError(t, err)
+		assert.JSONEq(t, expected, string(data), out.Items[i].Name)
+	}
+}
+
 func TestSubnetIPPoolsStorage_ReservedIPs(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -310,9 +396,9 @@ func TestSubnetIPPoolsStorage_Get_MixedSubnet(t *testing.T) {
 					Id:            strPtr("pool"),
 					IpAddressType: ptr.To("IPV4"),
 					PoolUsage: &model.PolicyPoolUsage{
-						TotalIps:               ptr.To(int64(4)),
-						AvailableIps:           ptr.To(int64(2)),
-						AllocatedIpAllocations: ptr.To(int64(1)),
+						TotalIpsCount:          ptr.To("4"),
+						AvailableIpsCount:      ptr.To("2"),
+						AllocatedIpsCount:      ptr.To("1"),
 						RequestedIpAllocations: ptr.To(int64(1)),
 						ReservedIps:            ptr.To("1"),
 					},
@@ -350,9 +436,9 @@ func TestSubnetIPPoolsStorage_Get_MixedSubnet(t *testing.T) {
 			assert.Equal(t, "ns1", item.Namespace)
 			assert.Equal(t, easv1alpha1.IPv4, item.IPAddressType)
 			require.NotNil(t, item.PoolUsage)
-			assert.Equal(t, int64(4), item.PoolUsage.TotalIPs)
-			assert.Equal(t, int64(2), item.PoolUsage.AvailableIPs)
-			assert.Equal(t, int64(1), item.PoolUsage.AllocatedIPAllocations)
+			assert.Equal(t, "4", item.PoolUsage.TotalIPsCount)
+			assert.Equal(t, "2", item.PoolUsage.AvailableIPsCount)
+			assert.Equal(t, "1", item.PoolUsage.AllocatedIPsCount)
 			assert.Equal(t, int64(1), item.PoolUsage.RequestedIPAllocations)
 			assert.Equal(t, "1", item.PoolUsage.ReservedIPs)
 			assert.Equal(t, []string{"mixed-subnet-nsx-id"}, pools.subnetIDs)

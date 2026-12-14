@@ -15,6 +15,11 @@ import (
 func staticIPTestService(t *testing.T) (*SubnetPortService, *model.VpcSubnet, *CountInfo) {
 	service := createSubnetPortService(t)
 	service.NSXConfig.EnableNetworkMigration = true
+	service.NSXClient.IPPoolClient = &mockFuncIPPoolClient{
+		getFunc: func(_, _, _, _, _ string) (model.IpAddressPool, error) {
+			return model.IpAddressPool{PoolUsage: &model.PolicyPoolUsage{TotalIpsCount: common.String("4")}}, nil
+		},
+	}
 	subnet := &model.VpcSubnet{
 		Id: common.String("subnet"), Path: common.String("/orgs/default/projects/default/vpcs/vpc/subnets/subnet"),
 		IpAddresses:    []string{"192.0.2.0/24"},
