@@ -17,7 +17,7 @@ import (
 )
 
 // Transport is used in http.Client to replace default implement.
-// It selects the endpoint before sending HTTP reqeust and  it will retry the request based on HTTP response.
+// It selects the endpoint before sending HTTP request and it will retry the request based on HTTP response.
 type Transport struct {
 	Base      http.RoundTripper
 	endpoints []*Endpoint
@@ -25,7 +25,7 @@ type Transport struct {
 }
 
 // RoundTrip is the core of the transport. It accepts a request,
-// replaces host with the URl provided by the endpoint.
+// replaces host with the URL provided by the endpoint.
 // It will block the request if the speed is too fast.
 // It will retry the request if nsx-t returns error and error type is retriable or ground
 // It returns the response to the caller.
