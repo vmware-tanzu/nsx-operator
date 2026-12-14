@@ -10,6 +10,7 @@ import (
 
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -23,6 +24,9 @@ import (
 type NamespaceProviderRestore struct {
 	Reader client.Reader
 	Writer client.Writer
+	// ReadTargets returns the approved Execute targets for this transition. It
+	// must reuse the approved plan on retries and after a restart.
+	ReadTargets func(context.Context, *api.NamespaceNetworkTransition) (map[string]NamespaceVPCTarget, error)
 }
 
 func (h NamespaceProviderRestore) Reconcile(ctx context.Context, req Request) (Result, error) {
@@ -30,6 +34,9 @@ func (h NamespaceProviderRestore) Reconcile(ctx context.Context, req Request) (R
 	if !ok || batch == nil || batch.Status == nil || batch.UID == "" || len(batch.Spec.Namespaces) == 0 ||
 		req.Status == nil || req.Stage != Namespaces || req.Action != api.ActionRollback || h.Reader == nil || h.Writer == nil {
 		return Result{}, fmt.Errorf("provider restoration requires a live Namespace Rollback request, reader, and writer")
+	}
+	if meta.IsStatusConditionTrue(req.Status.Conditions, api.ConditionNetworkProviderTransitioned) {
+		setNamespaceProviderCondition(req, metav1.ConditionFalse, "VDSRestorationPending", "Verifying restoration of the namespace provider configuration")
 	}
 	if err := checkNamespaceActionCheckpoint(ctx, h.Reader, batch, req.Generation, api.ActionRollback); err != nil {
 		return Result{}, err
@@ -48,6 +55,7 @@ func (h NamespaceProviderRestore) Reconcile(ctx context.Context, req Request) (R
 	}
 	var changes []change
 	waiting := false
+	var targets map[string]NamespaceVPCTarget
 	for _, name := range batch.Spec.Namespaces {
 		intent, err := readNamespaceProviderIntent(ctx, h.Reader, name)
 		if err != nil {
@@ -79,6 +87,26 @@ func (h NamespaceProviderRestore) Reconcile(ctx context.Context, req Request) (R
 		}
 		if err := requireMigrationProvider(ctx, h.Reader, name); err != nil {
 			return Result{}, err
+		}
+		if targets == nil {
+			if h.ReadTargets == nil {
+				return Result{}, fmt.Errorf("namespace Rollback requires the approved Execute targets before restoring VPC intent")
+			}
+			targets, err = h.ReadTargets(ctx, batch)
+			if err != nil {
+				return Result{}, fmt.Errorf("reading approved namespace targets: %w", err)
+			}
+		}
+		target, err := normalizeNamespaceTarget(targets[name])
+		if err != nil {
+			return Result{}, fmt.Errorf("invalid approved target for namespace %q: %w", name, err)
+		}
+		matches, err := intent.matchesVPC(target)
+		if err != nil {
+			return Result{}, err
+		}
+		if !matches {
+			return Result{}, fmt.Errorf("SupervisorNamespace %q VPC intent differs from the approved target", name)
 		}
 		changes = append(changes, change{intent: intent, source: source})
 	}

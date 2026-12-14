@@ -721,7 +721,10 @@ the downstream configuration. The migration handler verifies the shared LB VPC
 and both `NetworkSettings` provider fields before handing off to workload cutover.
 The configuration step of Rollback reconstructs VDS intent from the retained
 namespace Network CRs after source attachments and address ownership have been
-restored, then waits for the effective VDS provider pair. Net Operator must
+restored. Before changing VPC intent, it checks that the live VPC and Subnets
+match the approved Execute targets, then waits for the effective VDS provider
+pair. The Rollback integration must provide the approved targets on every retry.
+Net Operator must
 retain the complete original VDS Network set, provider references and default
 label through Commit or verified Rollback.
 

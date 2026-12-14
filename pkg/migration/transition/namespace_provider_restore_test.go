@@ -48,7 +48,10 @@ func TestNamespaceProviderRestoreWaitsForEffectiveVDS(t *testing.T) {
 			patches++
 			return c.Patch(ctx, obj, patch, opts...)
 		}}).Build()
-	handler := NamespaceProviderRestore{Reader: kube, Writer: kube}
+	target := mappedNamespaceTarget()
+	handler := NamespaceProviderRestore{Reader: kube, Writer: kube, ReadTargets: func(context.Context, *api.NamespaceNetworkTransition) (map[string]NamespaceVPCTarget, error) {
+		return map[string]NamespaceVPCTarget{"tenant": target}, nil
+	}}
 	req := Request{Stage: Namespaces, Object: batch, Action: api.ActionRollback, Generation: batch.Generation, Status: &batch.Status.TransitionStatus}
 	batch.Status.Conditions = nil
 	require.NoError(t, kube.Update(ctx, batch))
@@ -56,7 +59,19 @@ func TestNamespaceProviderRestoreWaitsForEffectiveVDS(t *testing.T) {
 	require.ErrorContains(t, err, "without a verified source checkpoint")
 	require.Zero(t, patches)
 	batch.Status.Conditions = []metav1.Condition{{Type: namespaceSourceValidatedCondition, Status: metav1.ConditionTrue, ObservedGeneration: 2, Reason: "SourceVerified"}}
+	batch.Status.Conditions = append(batch.Status.Conditions, metav1.Condition{Type: api.ConditionNetworkProviderTransitioned, Status: metav1.ConditionTrue, ObservedGeneration: 2, Reason: "ProviderVerified"})
 	require.NoError(t, kube.Update(ctx, batch))
+	target.VPC = testLBVPC
+	_, err = handler.Reconcile(ctx, req)
+	require.ErrorContains(t, err, "default Subnet in the namespace VPC")
+	require.True(t, meta.IsStatusConditionFalse(req.Status.Conditions, api.ConditionNetworkProviderTransitioned))
+	require.Zero(t, patches)
+	target = mappedNamespaceTarget()
+	target.SharedSubnets[0].Name = "different"
+	_, err = handler.Reconcile(ctx, req)
+	require.ErrorContains(t, err, "differs from the approved target")
+	require.Zero(t, patches)
+	target = mappedNamespaceTarget()
 	result, err := handler.Reconcile(ctx, req)
 	require.NoError(t, err)
 	require.Equal(t, OutcomeInProgress, result.Outcome)
