@@ -375,6 +375,26 @@ func TestInitializeSubnetService(t *testing.T) {
 	}
 }
 
+func TestInitializeSubnetService_Error(t *testing.T) {
+	commonService := common.Service{
+		NSXClient: &nsx.Client{
+			QueryClient: &fakeQueryClient{},
+			NsxConfig: &config.NSXOperatorConfig{
+				CoeConfig: &config.CoeConfig{
+					Cluster: "k8scl-one:test",
+				},
+			},
+		},
+	}
+	patches := gomonkey.ApplyMethod(reflect.TypeOf(&fakeQueryClient{}), "List", func(_ *fakeQueryClient, _ string, _ *string, _ *string, _ *int64, _ *bool, _ *string) (model.SearchResponse, error) {
+		return model.SearchResponse{}, fmt.Errorf("mock subnet search error")
+	})
+	defer patches.Reset()
+
+	_, err := InitializeSubnetService(commonService, nil)
+	assert.ErrorContains(t, err, "mock subnet search error")
+}
+
 func TestSubnetService_GetSubnetByCR(t *testing.T) {
 	service := &SubnetService{
 		Service:     common.Service{},
@@ -1134,7 +1154,7 @@ func TestBuildSubnetCR(t *testing.T) {
 		expectedSubnet *v1alpha1.Subnet
 	}{
 		{
-			name:           "Build Subnet CR with NSX Subnet",
+			name:           "Build Subnet CR with segment tracking",
 			ns:             "test-ns",
 			subnetName:     "test-subnet",
 			vpcFullID:      "proj-1:vpc-1",
@@ -1142,6 +1162,16 @@ func TestBuildSubnetCR(t *testing.T) {
 			nsxSubnet: &model.VpcSubnet{
 				AccessMode:     common.String("Private_TGW"),
 				Ipv4SubnetSize: common.Int64(24),
+				IpAddressType:  common.String("IPV4"),
+				AdvancedConfig: &model.SubnetAdvancedConfig{
+					ConnectivityState: common.String("CONNECTED"),
+				},
+				Tags: []model.Tag{
+					{
+						Scope: common.String(common.TagScopeWCPSegmentTrackingSubnet),
+						Tag:   common.String("/infra/segments/seg-tracking-1"),
+					},
+				},
 			},
 			expectedSubnet: &v1alpha1.Subnet{
 				ObjectMeta: metav1.ObjectMeta{
@@ -1149,13 +1179,13 @@ func TestBuildSubnetCR(t *testing.T) {
 					Namespace: "test-ns",
 					Annotations: map[string]string{
 						common.AnnotationAssociatedResource: "proj-1:vpc-1:subnet-1",
+						common.AnnotationSegmentPath:        "/infra/segments/seg-tracking-1",
 					},
 				},
 				Spec: v1alpha1.SubnetSpec{
 					VPCName:        "proj-1:vpc-1",
 					AccessMode:     v1alpha1.AccessMode(v1alpha1.AccessModeProject),
 					IPv4SubnetSize: 24,
-					IPAddressType:  v1alpha1.IPAddressTypeIPv4,
 					SubnetDHCPConfig: v1alpha1.SubnetDHCPConfig{
 						Mode: v1alpha1.DHCPConfigMode(v1alpha1.DHCPConfigModeDeactivated),
 					},
@@ -1803,6 +1833,78 @@ func TestMapNSXSubnetToSubnetCR(t *testing.T) {
 					assert.Equal(t, tt.expectedSubnet.Spec.SubnetDHCPConfig.DHCPServerAdditionalConfig.ReservedIPRanges, subnetCR.Spec.SubnetDHCPConfig.DHCPServerAdditionalConfig.ReservedIPRanges)
 				}
 			}
+		})
+	}
+}
+
+func TestMapNSXSubnetToSubnetCRClearsReservedIPRanges(t *testing.T) {
+	service := &SubnetService{}
+	subnetCR := &v1alpha1.Subnet{}
+	service.MapNSXSubnetToSubnetCR(subnetCR, &model.VpcSubnet{
+		IpAddressType: common.String("IPV4_IPV6"),
+		SubnetDhcpConfig: &model.SubnetDhcpConfig{
+			Mode: common.String("DHCP_SERVER"),
+			DhcpServerAdditionalConfig: &model.DhcpServerAdditionalConfig{
+				ReservedIpRanges: []string{"40.200.96.141-40.200.96.150"},
+			},
+		},
+		SubnetDhcpv6Config: &model.SubnetDhcpv6Config{
+			Mode: common.String("DHCP_SERVER"),
+			Dhcpv6ServerAdditionalConfig: &model.DhcpV6ServerAdditionalConfig{
+				ReservedIpRanges: []string{"2001:db8::10-2001:db8::20"},
+			},
+		},
+	})
+	require.NotEmpty(t, subnetCR.Spec.SubnetDHCPConfig.DHCPServerAdditionalConfig.ReservedIPRanges)
+	require.NotEmpty(t, subnetCR.Spec.SubnetDHCPv6Config.DHCPv6ServerAdditionalConfig.ReservedIPRanges)
+
+	tests := []struct {
+		name         string
+		dhcpConfig   *model.SubnetDhcpConfig
+		dhcpv6Config *model.SubnetDhcpv6Config
+		wantMode     string
+		wantModeV6   v1alpha1.DHCPv6ConfigMode
+	}{
+		{
+			name:         "deactivate DHCP",
+			dhcpConfig:   &model.SubnetDhcpConfig{Mode: common.String("DHCP_DEACTIVATED")},
+			dhcpv6Config: &model.SubnetDhcpv6Config{Mode: common.String("DHCP_DEACTIVATED")},
+			wantMode:     v1alpha1.DHCPConfigModeDeactivated,
+			wantModeV6:   v1alpha1.DHCPv6ConfigModeDeactivated,
+		},
+		{
+			name: "remove ranges while DHCP server stays enabled",
+			dhcpConfig: &model.SubnetDhcpConfig{
+				Mode:                       common.String("DHCP_SERVER"),
+				DhcpServerAdditionalConfig: &model.DhcpServerAdditionalConfig{},
+			},
+			dhcpv6Config: &model.SubnetDhcpv6Config{Mode: common.String("DHCP_SERVER")},
+			wantMode:     v1alpha1.DHCPConfigModeServer,
+			wantModeV6:   v1alpha1.DHCPv6ConfigModeServer,
+		},
+		{
+			name:         "switch to relay and stateless DHCPv6",
+			dhcpConfig:   &model.SubnetDhcpConfig{Mode: common.String("DHCP_RELAY")},
+			dhcpv6Config: &model.SubnetDhcpv6Config{Mode: common.String("DHCP_SERVER_STATELESS")},
+			wantMode:     v1alpha1.DHCPConfigModeRelay,
+			wantModeV6:   v1alpha1.DHCPv6ConfigModeServerStateless,
+		},
+		{
+			name:       "NSX omits DHCP configuration",
+			wantMode:   v1alpha1.DHCPConfigModeDeactivated,
+			wantModeV6: v1alpha1.DHCPv6ConfigModeDeactivated,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			updated := subnetCR.DeepCopy()
+			service.MapNSXSubnetToSubnetCR(updated, &model.VpcSubnet{
+				IpAddressType:      common.String("IPV4_IPV6"),
+				SubnetDhcpConfig:   tt.dhcpConfig,
+				SubnetDhcpv6Config: tt.dhcpv6Config,
+			})
+			assert.Equal(t, v1alpha1.SubnetDHCPConfig{Mode: v1alpha1.DHCPConfigMode(tt.wantMode)}, updated.Spec.SubnetDHCPConfig)
+			assert.Equal(t, v1alpha1.SubnetDHCPv6Config{Mode: tt.wantModeV6}, updated.Spec.SubnetDHCPv6Config)
 		})
 	}
 }
@@ -2551,6 +2653,10 @@ func TestRemoveSubnetFromCache(t *testing.T) {
 }
 
 func TestGetSharedSubnetResourceMapSnapshot(t *testing.T) {
+	empty := (&SubnetService{}).GetSharedSubnetResourceMapSnapshot()
+	assert.NotNil(t, empty)
+	assert.Empty(t, empty)
+
 	const associatedResource = "project1:vpc1:subnet1"
 	original := types.NamespacedName{Namespace: "test-ns", Name: "subnet-original"}
 	snapshotOnly := types.NamespacedName{Namespace: "test-ns", Name: "subnet-snapshot"}
@@ -2625,6 +2731,7 @@ func TestGetNSXSubnetCacheKeys(t *testing.T) {
 			}),
 		},
 	}
+	assert.Empty(t, service.GetNSXSubnetCacheKeys())
 	service.UpdateNSXSubnetCache("project1:vpc1:subnet1", &model.VpcSubnet{}, nil)
 	service.UpdateNSXSubnetCache("project1:vpc1:subnet2", &model.VpcSubnet{}, nil)
 	keys := service.GetNSXSubnetCacheKeys()
@@ -2668,6 +2775,130 @@ func TestRemoveSubnetFromCacheIfUnshared(t *testing.T) {
 	assert.True(t, service.RemoveSubnetFromCacheIfUnshared(associatedResource))
 	assert.Equal(t, []string{"project1:vpc1:subnet2"}, service.GetNSXSubnetCacheKeys())
 	assert.False(t, service.RemoveSubnetFromCacheIfUnshared(associatedResource), "a missing cache entry must not be reported as removed")
+}
+
+func TestAddAndRemoveSharedSubnetToResourceMap(t *testing.T) {
+	service := &SubnetService{
+		SharedSubnetData: SharedSubnetData{
+			SharedSubnetResourceMap: make(map[string]sets.Set[types.NamespacedName]),
+		},
+	}
+
+	resKey := "res-1"
+	sub1 := types.NamespacedName{Namespace: "ns1", Name: "sub1"}
+	sub2 := types.NamespacedName{Namespace: "ns1", Name: "sub2"}
+
+	// Add first subnet
+	service.AddSharedSubnetToResourceMap(resKey, sub1)
+	assert.True(t, service.HasSharedSubnetResource(resKey))
+	assert.Equal(t, 1, service.SharedSubnetResourceMap[resKey].Len())
+	assert.True(t, service.SharedSubnetResourceMap[resKey].Has(sub1))
+
+	// Add second subnet to same resource
+	service.AddSharedSubnetToResourceMap(resKey, sub2)
+	assert.Equal(t, 2, service.SharedSubnetResourceMap[resKey].Len())
+	assert.True(t, service.SharedSubnetResourceMap[resKey].Has(sub2))
+
+	// Remove first subnet
+	service.RemoveSharedSubnetFromResourceMap(resKey, sub1)
+	assert.True(t, service.HasSharedSubnetResource(resKey))
+	assert.Equal(t, 1, service.SharedSubnetResourceMap[resKey].Len())
+	assert.False(t, service.SharedSubnetResourceMap[resKey].Has(sub1))
+	assert.True(t, service.SharedSubnetResourceMap[resKey].Has(sub2))
+
+	// Remove second subnet - map entry should be deleted
+	service.RemoveSharedSubnetFromResourceMap(resKey, sub2)
+	assert.False(t, service.HasSharedSubnetResource(resKey))
+	_, exists := service.SharedSubnetResourceMap[resKey]
+	assert.False(t, exists)
+
+	// Remove from non-existent key should not panic
+	service.RemoveSharedSubnetFromResourceMap("non-existent", sub1)
+}
+
+func TestHasSharedSubnetResource(t *testing.T) {
+	service := &SubnetService{
+		SharedSubnetData: SharedSubnetData{
+			SharedSubnetResourceMap: make(map[string]sets.Set[types.NamespacedName]),
+		},
+	}
+
+	assert.False(t, service.HasSharedSubnetResource("res-1"))
+	service.SharedSubnetResourceMap["res-1"] = sets.New[types.NamespacedName]()
+	assert.False(t, service.HasSharedSubnetResource("res-1"))
+	service.AddSharedSubnetToResourceMap("res-1", types.NamespacedName{Namespace: "ns1", Name: "sub1"})
+	assert.True(t, service.HasSharedSubnetResource("res-1"))
+	assert.False(t, service.HasSharedSubnetResource("res-2"))
+}
+
+func TestSharedSubnetConcurrentAccess(t *testing.T) {
+	service := &SubnetService{
+		SharedSubnetData: SharedSubnetData{
+			NSXSubnetCache: make(map[string]struct {
+				Subnet     *model.VpcSubnet
+				StatusList []model.VpcSubnetStatus
+			}),
+			SharedSubnetResourceMap: make(map[string]sets.Set[types.NamespacedName]),
+		},
+	}
+
+	done := make(chan bool)
+	workers := 8
+	iterations := 100
+
+	for i := 0; i < workers; i++ {
+		workerID := i
+		go func() {
+			for j := 0; j < iterations; j++ {
+				cycle := j / 5
+				resKey := fmt.Sprintf("res-%d", (workerID+cycle)%4)
+				sn := types.NamespacedName{Namespace: "ns", Name: fmt.Sprintf("sub-%d", workerID)}
+
+				switch j % 5 {
+				case 0:
+					service.AddSharedSubnetToResourceMap(resKey, sn)
+				case 1:
+					service.RemoveSharedSubnetFromResourceMap(resKey, sn)
+				case 2:
+					snapshot := service.GetSharedSubnetResourceMapSnapshot()
+					for _, set := range snapshot {
+						_ = set.Len()
+					}
+				case 3:
+					_ = service.HasSharedSubnetResource(resKey)
+					service.UpdateNSXSubnetCache(resKey, &model.VpcSubnet{}, nil)
+				case 4:
+					keys := service.GetNSXSubnetCacheKeys()
+					for _, k := range keys {
+						if !service.HasSharedSubnetResource(k) {
+							service.RemoveSubnetFromCache(k, "test")
+						}
+					}
+				}
+			}
+			done <- true
+		}()
+	}
+
+	for i := 0; i < workers; i++ {
+		<-done
+	}
+
+	// Clean up all entries and assert final empty state
+	for w := 0; w < workers; w++ {
+		sn := types.NamespacedName{Namespace: "ns", Name: fmt.Sprintf("sub-%d", w)}
+		for r := 0; r < 4; r++ {
+			service.RemoveSharedSubnetFromResourceMap(fmt.Sprintf("res-%d", r), sn)
+		}
+	}
+	assert.Empty(t, service.GetSharedSubnetResourceMapSnapshot(), "SharedSubnetResourceMap should be empty after removing all subnets")
+
+	for _, k := range service.GetNSXSubnetCacheKeys() {
+		if !service.HasSharedSubnetResource(k) {
+			service.RemoveSubnetFromCache(k, "cleanup")
+		}
+	}
+	assert.Empty(t, service.GetNSXSubnetCacheKeys(), "NSXSubnetCache should be empty after cleanup")
 }
 
 func TestSubnetService_CreateOrUpdateSubnet_ConnectivityState(t *testing.T) {
@@ -4710,6 +4941,69 @@ func TestSharedSubnetResourceMapLifecycle(t *testing.T) {
 			if tt.expected == nil {
 				require.Empty(t, service.SharedSubnetResourceMap)
 			}
+		})
+	}
+}
+
+func TestSortSubnetInfoList(t *testing.T) {
+	// The sort is lexicographic: it only needs to be deterministic, not numeric.
+	tests := []struct {
+		name     string
+		input    []v1alpha1.SubnetInfo
+		expected []v1alpha1.SubnetInfo
+	}{
+		{
+			name: "sorts by network addresses",
+			input: []v1alpha1.SubnetInfo{
+				{NetworkAddresses: []string{"172.20.20.96/27"}, GatewayAddresses: []string{"172.20.20.97/27"}},
+				{NetworkAddresses: []string{"172.20.20.128/27"}, GatewayAddresses: []string{"172.20.20.129/27"}},
+			},
+			expected: []v1alpha1.SubnetInfo{
+				{NetworkAddresses: []string{"172.20.20.128/27"}, GatewayAddresses: []string{"172.20.20.129/27"}},
+				{NetworkAddresses: []string{"172.20.20.96/27"}, GatewayAddresses: []string{"172.20.20.97/27"}},
+			},
+		},
+		{
+			name: "already sorted list stays unchanged",
+			input: []v1alpha1.SubnetInfo{
+				{NetworkAddresses: []string{"172.20.20.128/27"}},
+				{NetworkAddresses: []string{"172.20.20.96/27"}},
+			},
+			expected: []v1alpha1.SubnetInfo{
+				{NetworkAddresses: []string{"172.20.20.128/27"}},
+				{NetworkAddresses: []string{"172.20.20.96/27"}},
+			},
+		},
+		{
+			name: "falls back to gateway addresses on equal network addresses",
+			input: []v1alpha1.SubnetInfo{
+				{NetworkAddresses: []string{"172.20.20.96/27"}, GatewayAddresses: []string{"172.20.20.99/27"}},
+				{NetworkAddresses: []string{"172.20.20.96/27"}, GatewayAddresses: []string{"172.20.20.97/27"}},
+			},
+			expected: []v1alpha1.SubnetInfo{
+				{NetworkAddresses: []string{"172.20.20.96/27"}, GatewayAddresses: []string{"172.20.20.97/27"}},
+				{NetworkAddresses: []string{"172.20.20.96/27"}, GatewayAddresses: []string{"172.20.20.99/27"}},
+			},
+		},
+		{
+			name:     "nil list stays nil",
+			input:    nil,
+			expected: nil,
+		},
+		{
+			name: "single element list stays unchanged",
+			input: []v1alpha1.SubnetInfo{
+				{NetworkAddresses: []string{"172.20.20.96/27"}},
+			},
+			expected: []v1alpha1.SubnetInfo{
+				{NetworkAddresses: []string{"172.20.20.96/27"}},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sortSubnetInfoList(tt.input)
+			assert.Equal(t, tt.expected, tt.input)
 		})
 	}
 }

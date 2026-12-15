@@ -1,6 +1,8 @@
-/* Copyright © 2023 VMware, Inc. All Rights Reserved.
-   SPDX-License-Identifier: Apache-2.0 */
+/*
+Copyright © 2023 VMware, Inc. All Rights Reserved.
 
+	SPDX-License-Identifier: Apache-2.0
+*/
 package subnetport
 
 import (
@@ -9,6 +11,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +45,7 @@ var (
 type SubnetPortService struct {
 	servicecommon.Service
 	SubnetPortStore            *SubnetPortStore
+	SegmentPortStore           *SegmentPortStore
 	VPCService                 servicecommon.VPCServiceProvider
 	IpAddressAllocationService servicecommon.IPAddressAllocationServiceProvider
 	builder                    *servicecommon.PolicyTreeBuilder[*model.VpcSubnetPort]
@@ -54,10 +58,9 @@ func InitializeSubnetPort(service servicecommon.Service, vpcService servicecommo
 	builder, _ := servicecommon.PolicyPathVpcSubnetPort.NewPolicyTreeBuilder()
 
 	wg := sync.WaitGroup{}
-	wgDone := make(chan bool)
-	fatalErrors := make(chan error)
+	fatalErrors := make(chan error, 2)
 
-	wg.Add(1)
+	wg.Add(2)
 
 	subnetPortService := &SubnetPortService{
 		Service:                    service,
@@ -67,21 +70,19 @@ func InitializeSubnetPort(service servicecommon.Service, vpcService servicecommo
 	}
 
 	subnetPortService.SubnetPortStore = setupStore()
+	subnetPortService.SegmentPortStore = setupSegmentPortStore()
 
 	go subnetPortService.InitializeResourceStore(&wg, fatalErrors, ResourceTypeSubnetPort, nil, subnetPortService.SubnetPortStore)
-	go func() {
-		wg.Wait()
-		close(wgDone)
-	}()
+	go subnetPortService.InitializeResourceStore(&wg, fatalErrors, servicecommon.ResourceTypeSegmentPort, nil, subnetPortService.SegmentPortStore)
+	wg.Wait()
+	close(fatalErrors)
 
-	select {
-	case <-wgDone:
-		break
-	case err := <-fatalErrors:
-		return subnetPortService, err
+	var initErr error
+	for err := range fatalErrors {
+		initErr = errors.Join(initErr, err)
 	}
 
-	return subnetPortService, nil
+	return subnetPortService, initErr
 }
 
 func setupStore() *SubnetPortStore {
@@ -489,21 +490,39 @@ func (service *SubnetPortService) DeleteSubnetPort(nsxSubnetPort *model.VpcSubne
 	return nil
 }
 
-func (service *SubnetPortService) DeleteSubnetPortById(portID string) error {
-	nsxSubnetPort := service.SubnetPortStore.GetByKey(portID)
-	if nsxSubnetPort == nil || nsxSubnetPort.Id == nil {
-		log.Info("NSX subnet port is not found in store, skip deleting it", "id", portID)
-		return nil
+func (service *SubnetPortService) DeletePortById(portID string) error {
+	if service.SegmentPortStore != nil {
+		if nsxSegmentPort := service.SegmentPortStore.GetByKey(portID); nsxSegmentPort != nil && nsxSegmentPort.Id != nil {
+			return service.DeleteSegmentPort(nsxSegmentPort)
+		}
 	}
-	return service.DeleteSubnetPort(nsxSubnetPort)
+	if service.SubnetPortStore != nil {
+		if nsxSubnetPort := service.SubnetPortStore.GetByKey(portID); nsxSubnetPort != nil && nsxSubnetPort.Id != nil {
+			return service.DeleteSubnetPort(nsxSubnetPort)
+		}
+	}
+	log.Info("NSX port is not found in store, skip deleting it", "id", portID)
+	return nil
+}
+
+func (service *SubnetPortService) DeleteSubnetPortById(portID string) error {
+	return service.DeletePortById(portID)
 }
 
 func (service *SubnetPortService) ListNSXSubnetPortIDForCR() sets.Set[string] {
 	log.Trace("Listing subnet port CR UIDs")
 	subnetPortSet := sets.New[string]()
-	for _, subnetPortCRUid := range service.SubnetPortStore.ListIndexFuncValues(servicecommon.TagScopeSubnetPortCRUID).UnsortedList() {
-		subnetPortIDs, _ := service.SubnetPortStore.IndexKeys(servicecommon.TagScopeSubnetPortCRUID, subnetPortCRUid)
-		subnetPortSet.Insert(subnetPortIDs...)
+	if service.SubnetPortStore != nil {
+		for _, subnetPortCRUid := range service.SubnetPortStore.ListIndexFuncValues(servicecommon.TagScopeSubnetPortCRUID).UnsortedList() {
+			subnetPortIDs, _ := service.SubnetPortStore.IndexKeys(servicecommon.TagScopeSubnetPortCRUID, subnetPortCRUid)
+			subnetPortSet.Insert(subnetPortIDs...)
+		}
+	}
+	if service.SegmentPortStore != nil {
+		for _, subnetPortCRUid := range service.SegmentPortStore.ListIndexFuncValues(servicecommon.TagScopeSubnetPortCRUID).UnsortedList() {
+			subnetPortIDs, _ := service.SegmentPortStore.IndexKeys(servicecommon.TagScopeSubnetPortCRUID, subnetPortCRUid)
+			subnetPortSet.Insert(subnetPortIDs...)
+		}
 	}
 	return subnetPortSet
 }
@@ -511,11 +530,46 @@ func (service *SubnetPortService) ListNSXSubnetPortIDForCR() sets.Set[string] {
 func (service *SubnetPortService) ListNSXSubnetPortIDForPod() sets.Set[string] {
 	log.Trace("Listing pod UIDs")
 	subnetPortSet := sets.New[string]()
-	for _, podUID := range service.SubnetPortStore.ListIndexFuncValues(servicecommon.TagScopePodUID).UnsortedList() {
-		subnetPortIDs, _ := service.SubnetPortStore.IndexKeys(servicecommon.TagScopePodUID, podUID)
-		subnetPortSet.Insert(subnetPortIDs...)
+	if service.SubnetPortStore != nil {
+		for _, podUID := range service.SubnetPortStore.ListIndexFuncValues(servicecommon.TagScopePodUID).UnsortedList() {
+			subnetPortIDs, _ := service.SubnetPortStore.IndexKeys(servicecommon.TagScopePodUID, podUID)
+			subnetPortSet.Insert(subnetPortIDs...)
+		}
 	}
 	return subnetPortSet
+}
+
+// GetSegmentTrackingPath checks if the NSX Subnet is an opaque/segment tracking subnet
+func (service *SubnetPortService) GetSegmentTrackingPath(nsxSubnet *model.VpcSubnet) (string, bool) {
+	if nsxSubnet == nil {
+		return "", false
+	}
+	segmentPath := nsxutil.FindTag(nsxSubnet.Tags, servicecommon.TagScopeWCPSegmentTrackingSubnet)
+	return segmentPath, segmentPath != ""
+}
+
+// DeletePortByUID dynamically checks SegmentPortStore first, then SubnetPortStore
+func (service *SubnetPortService) DeletePortByUID(uid types.UID) error {
+	if service.SegmentPortStore != nil {
+		segmentPort, err := service.SegmentPortStore.GetSegmentPortByUID(uid)
+		if err != nil {
+			return err
+		}
+		if segmentPort != nil && segmentPort.Id != nil {
+			return service.DeleteSegmentPort(segmentPort)
+		}
+	}
+
+	if service.SubnetPortStore != nil {
+		vpcSubnetPort, err := service.SubnetPortStore.GetVpcSubnetPortByUID(uid)
+		if err != nil {
+			return err
+		}
+		if vpcSubnetPort != nil {
+			return service.DeleteSubnetPort(vpcSubnetPort)
+		}
+	}
+	return nil
 }
 
 func (service *SubnetPortService) GetSubnetPathForSubnetPortFromStore(crUid types.UID) string {
@@ -628,6 +682,25 @@ func (service *SubnetPortService) ListSubnetPortIDsFromSubnetPorts(subnetPorts [
 	return crSubnetPortIDsSet
 }
 
+// ListSegmentPortIDsFromSubnetPorts returns the segment ports owned by active SubnetPort CRs.
+func (service *SubnetPortService) ListSegmentPortIDsFromSubnetPorts(subnetPorts []v1alpha1.SubnetPort) (sets.Set[string], error) {
+	portIDs := sets.New[string]()
+	if service.SegmentPortStore == nil {
+		return portIDs, nil
+	}
+	for _, subnetPort := range subnetPorts {
+		segmentPort, err := service.SegmentPortStore.GetSegmentPortByUID(subnetPort.UID)
+		if err != nil {
+			log.Error(err, "Failed to get SegmentPort by SubnetPort CR", "CR UID", subnetPort.UID)
+			return nil, err
+		}
+		if segmentPort != nil && segmentPort.Id != nil {
+			portIDs.Insert(*segmentPort.Id)
+		}
+	}
+	return portIDs, nil
+}
+
 // IsSupportReusePortEnabled reports whether cpVM SubnetPort reuse is enabled by config.
 func (service *SubnetPortService) IsSupportReusePortEnabled() bool {
 	if service == nil || service.NSXConfig == nil {
@@ -643,7 +716,11 @@ func (service *SubnetPortService) ListSubnetPortIDsFromCRs(ctx context.Context) 
 		log.Error(err, "failed to list SubnetPort CR")
 		return nil, err
 	}
-	return service.ListSubnetPortIDsFromSubnetPorts(subnetPortList.Items), nil
+	segmentPortIDs, err := service.ListSegmentPortIDsFromSubnetPorts(subnetPortList.Items)
+	if err != nil {
+		return nil, err
+	}
+	return service.ListSubnetPortIDsFromSubnetPorts(subnetPortList.Items).Union(segmentPortIDs), nil
 }
 
 // ReuseSubnetPort updates an existing NSX SubnetPort to be associated with a new SubnetPort CR (e.g. cpVM migration).
@@ -741,6 +818,24 @@ func (service *SubnetPortService) ListSubnetPortByName(ns string, name string) [
 	return result
 }
 
+func (service *SubnetPortService) ListSegmentPortByName(ns string, name string) []*model.SegmentPort {
+	var result []*model.SegmentPort
+	if service.SegmentPortStore == nil {
+		return result
+	}
+	for _, obj := range service.SegmentPortStore.List() {
+		port := obj.(*model.SegmentPort)
+		if nsxutil.FindTag(port.Tags, servicecommon.TagScopeSubnetPortCRName) != name {
+			continue
+		}
+		if nsxutil.FindTag(port.Tags, servicecommon.TagScopeVMNamespace) == ns ||
+			nsxutil.FindTag(port.Tags, servicecommon.TagScopeNamespace) == ns {
+			result = append(result, port)
+		}
+	}
+	return result
+}
+
 // GetSubnetPortByAttachmentID gets a VpcSubnetPort from the store with the specified attachment ID
 func (service *SubnetPortService) GetSubnetPortByAttachmentID(attachmentID string) *model.VpcSubnetPort {
 	if attachmentID == "" || service == nil || service.SubnetPortStore == nil {
@@ -792,8 +887,10 @@ func (service *SubnetPortService) ResetSubnetTotalIP(path string) {
 	defer info.lock.Unlock()
 	info.totalStaticIP = 0
 	info.totalDhcpIP = 0
-	info.totalStaticIPv6 = 0
-	info.totalDhcpIPv6 = nil
+	info.relayCapacityInitialized = false
+	info.totalStaticIPv6 = nil
+	info.totalDhcpServerIPv6 = nil
+	info.totalDhcpRelayIPv6 = nil
 }
 
 func (service *SubnetPortService) ListSubnetPortByStsName(ns string, stsName string) []*model.VpcSubnetPort {
@@ -829,8 +926,18 @@ func (service *SubnetPortService) ListSubnetPortByStsUid(ns string, stsUid strin
 // AllocatePortFromSubnet checks capacity for all IPs the SubnetPort requests (addressBindings
 // may ask for more than one per family) and reserves them if available. staticIPAllocationType
 // decides, per family, whether the IP is drawn from the static pool or the DHCP pool - needed
-// for mixed-mode Subnets where both exist at once.
-func (service *SubnetPortService) AllocatePortFromSubnet(subnet *model.VpcSubnet, sharedSubnet bool, interfaceIPType v1alpha1.IPAddressType, staticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding) (bool, error) {
+// for mixed-mode Subnets where both exist at once. When portUID identifies an
+// already allocated port, recover it into the store without a new reservation;
+// callers must treat that port as existing and must not release a reservation.
+func (service *SubnetPortService) AllocatePortFromSubnet(subnet *model.VpcSubnet, sharedSubnet bool, interfaceIPType v1alpha1.IPAddressType, staticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding, portUID ...types.UID) (bool, error) {
+	var requestedIPs []net.IP
+	if service.NSXConfig.NetworkMigrationEnabled() {
+		var err error
+		requestedIPs, err = util.RequestedBindingIPs(addressBindings)
+		if err != nil {
+			return false, err
+		}
+	}
 	subnetInfo, _ := servicecommon.ParseVPCResourcePath(*subnet.Path)
 
 	info := &CountInfo{}
@@ -839,6 +946,34 @@ func (service *SubnetPortService) AllocatePortFromSubnet(subnet *model.VpcSubnet
 
 	info.lock.Lock()
 	defer info.lock.Unlock()
+	if len(requestedIPs) > 0 {
+		for _, ip := range requestedIPs {
+			if (ip.To4() != nil && !util.IPAddressTypeIncludesIPv4(interfaceIPType)) ||
+				(ip.To4() == nil && !util.IPAddressTypeIncludesIPv6(interfaceIPType)) {
+				return false, fmt.Errorf("requested IP %s is incompatible with InterfaceIPType %s", ip, interfaceIPType)
+			}
+			if info.requestedIPs.Has(ip.String()) {
+				return false, fmt.Errorf("requested IP %s is already reserved in Subnet %s", ip, *subnet.Path)
+			}
+		}
+		var uid types.UID
+		if len(portUID) > 0 {
+			uid = portUID[0]
+		}
+		existing, err := service.checkRequestedIPConflicts(subnet, sharedSubnet, requestedIPs, uid)
+		if err != nil {
+			return false, err
+		}
+		if existing != nil {
+			// The backend already allocated this port. Restore the cache before
+			// building the retry, so it reuses the same ID and attachment. Do not
+			// charge capacity or reserve addresses a second time.
+			if err := service.SubnetPortStore.Apply(existing); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+	}
 
 	ipv4Count, ipv6Count := util.CountAddressBindingsByFamily(addressBindings)
 	if util.IPAddressTypeIncludesIPv4(interfaceIPType) && ipv4Count == 0 {
@@ -860,12 +995,21 @@ func (service *SubnetPortService) AllocatePortFromSubnet(subnet *model.VpcSubnet
 
 	// Handle IPv6 capacity check
 	if util.IPAddressTypeIncludesIPv6(interfaceIPType) {
-		hasCapacity, err := service.checkIPv6Capacity(subnet, sharedSubnet, info, ok, subnetInfo, useStaticIPv6, ipv6Count)
+		hasCapacity, err := service.checkIPv6Capacity(subnet, sharedSubnet, info, subnetInfo, useStaticIPv6, ipv6Count)
 		if !hasCapacity {
 			return false, err
 		}
 	}
 
+	// Reserve addresses only after every check passes, under the same lock as capacity.
+	if len(requestedIPs) > 0 {
+		if info.requestedIPs == nil {
+			info.requestedIPs = sets.New[string]()
+		}
+		for _, ip := range requestedIPs {
+			info.requestedIPs.Insert(ip.String())
+		}
+	}
 	// Increment counters for successful allocation
 	if util.IPAddressTypeIncludesIPv4(interfaceIPType) {
 		if useStaticIPv4 {
@@ -889,6 +1033,106 @@ func (service *SubnetPortService) AllocatePortFromSubnet(subnet *model.VpcSubnet
 	return true, nil
 }
 
+// Check both cached ports and, for shared Subnets, ports created outside this
+// operator. NSX remains authoritative for concurrent changes from other clients.
+func (service *SubnetPortService) checkRequestedIPConflicts(subnet *model.VpcSubnet, shared bool, ips []net.IP, uid types.UID) (*model.VpcSubnetPort, error) {
+	var existing *model.VpcSubnetPort
+	check := func(port *model.VpcSubnetPort) error {
+		var matchesUID, matchesCluster bool
+		var uidTags, clusterTags int
+		validTags := true
+		for _, tag := range port.Tags {
+			if tag.Scope == nil || tag.Tag == nil {
+				validTags = false
+				continue
+			}
+			switch *tag.Scope {
+			case servicecommon.TagScopeSubnetPortCRUID:
+				uidTags++
+				matchesUID = uid != "" && *tag.Tag == string(uid)
+			case servicecommon.TagScopeCluster:
+				clusterTags++
+				matchesCluster = uid != "" && *tag.Tag == getCluster(service)
+			}
+		}
+		if matchesUID && matchesCluster && uidTags == 1 && clusterTags == 1 {
+			if !validTags {
+				return fmt.Errorf("cannot recover SubnetPort %s with incomplete tags", uid)
+			}
+			if port.Id == nil || *port.Id == "" || port.ParentPath == nil || *port.ParentPath != *subnet.Path ||
+				port.Path == nil || *port.Path != *subnet.Path+"/ports/"+*port.Id || port.DisplayName == nil ||
+				(port.MarkedForDelete != nil && *port.MarkedForDelete) {
+				return fmt.Errorf("cannot recover SubnetPort %s with invalid identity or path", uid)
+			}
+			if existing != nil && *existing.Id != *port.Id {
+				return fmt.Errorf("multiple backend ports belong to SubnetPort %s", uid)
+			}
+			existing = port
+			return nil
+		}
+		for _, binding := range port.AddressBindings {
+			if binding.IpAddress == nil {
+				continue
+			}
+			for _, ip := range ips {
+				if ip.Equal(net.ParseIP(*binding.IpAddress)) {
+					return fmt.Errorf("requested IP %s is already allocated in Subnet %s", ip, *subnet.Path)
+				}
+			}
+		}
+		return nil
+	}
+	ports, err := service.SubnetPortStore.ByIndex(servicecommon.IndexKeySubnetPath, *subnet.Path)
+	if err != nil {
+		return nil, err
+	}
+	for _, port := range ports {
+		if err := check(port.(*model.VpcSubnetPort)); err != nil {
+			return nil, err
+		}
+	}
+	if shared {
+		resource, err := servicecommon.ParseVPCResourcePath(*subnet.Path)
+		if err != nil {
+			return nil, err
+		}
+		var cursor *string
+		for {
+			page, err := service.NSXClient.PortClient.List(resource.OrgID, resource.ProjectID, resource.VPCID, resource.ID, cursor, nil, nil, nil, nil, nil, nil)
+			if err != nil {
+				return nil, nsxutil.TransNSXApiError(err)
+			}
+			for i := range page.Results {
+				if err := check(&page.Results[i]); err != nil {
+					return nil, err
+				}
+			}
+			if page.Cursor == nil || *page.Cursor == "" {
+				break
+			}
+			if cursor != nil && *cursor == *page.Cursor {
+				return nil, fmt.Errorf("repeated cursor while checking address conflicts in Subnet %s", *subnet.Path)
+			}
+			cursor = page.Cursor
+		}
+	}
+	if existing != nil {
+		for _, ip := range ips {
+			found := false
+			for _, binding := range existing.AddressBindings {
+				if binding.IpAddress != nil && ip.Equal(net.ParseIP(*binding.IpAddress)) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return nil, fmt.Errorf("backend port for SubnetPort %s does not contain requested IP %s", uid, ip)
+			}
+		}
+	}
+	return existing, nil
+}
+
 // checkIPv4Capacity checks for ipCount more IPv4 addresses in the static or DHCP pool,
 // per useStaticPool.
 func (service *SubnetPortService) checkIPv4Capacity(subnet *model.VpcSubnet, sharedSubnet bool, info *CountInfo, existedEntry bool, subnetInfo servicecommon.VPCResourceInfo, useStaticPool bool, ipCount int) (bool, error) {
@@ -897,16 +1141,16 @@ func (service *SubnetPortService) checkIPv4Capacity(subnet *model.VpcSubnet, sha
 		dhcpMode = *subnet.SubnetDhcpConfig.Mode
 	}
 
-	staticIpAllocationEnabled := false
-	if subnet.AdvancedConfig != nil && subnet.AdvancedConfig.StaticIpAllocation != nil && subnet.AdvancedConfig.StaticIpAllocation.Enabled != nil {
-		staticIpAllocationEnabled = *subnet.AdvancedConfig.StaticIpAllocation.Enabled
-	}
 	// For DHCP Deactivated mode Subnet, if staticIpAllocation enable:false, skip check IP count
 	// and always return true
-	if dhcpMode == model.SubnetDhcpConfig_MODE_DEACTIVATED && !staticIpAllocationEnabled {
+	if dhcpMode == model.SubnetDhcpConfig_MODE_DEACTIVATED && !util.NSXSubnetStaticIPAllocationEnabled(subnet) {
 		return true, nil
 	}
 
+	initializeRelayCapacity := !existedEntry
+	if service.NSXConfig.NetworkMigrationEnabled() {
+		initializeRelayCapacity = !info.relayCapacityInitialized
+	}
 	var allocatedIPNumber int
 	if useStaticPool {
 		// When SubnetIPReservation is created/deleted, we will reset the info.totalStaticIP and
@@ -919,11 +1163,19 @@ func (service *SubnetPortService) checkIPv4Capacity(subnet *model.VpcSubnet, sha
 				log.Error(err, "Failed to get Subnet static IP Pool static-ipv4-default", "Subnet", *subnet.Path)
 				return false, err
 			}
-			if staticIPPool.PoolUsage != nil && staticIPPool.PoolUsage.TotalIps != nil {
-				info.totalStaticIP = int(*staticIPPool.PoolUsage.TotalIps)
-			}
-			if sharedSubnet && staticIPPool.PoolUsage != nil && staticIPPool.PoolUsage.RequestedIpAllocations != nil {
-				allocatedIPNumber = int(*staticIPPool.PoolUsage.RequestedIpAllocations)
+			if usage := staticIPPool.PoolUsage; usage != nil {
+				if usage.TotalIpsCount != nil {
+					total, err := strconv.Atoi(*usage.TotalIpsCount)
+					if err != nil || total < 0 {
+						return false, fmt.Errorf("invalid total_ips_count %q for Subnet %s", *usage.TotalIpsCount, *subnet.Path)
+					}
+					info.totalStaticIP = total
+				} else if legacyTotal := usage.TotalIps; legacyTotal != nil { //nolint:staticcheck // SA1019: fallback for backward compatibility
+					info.totalStaticIP = int(*legacyTotal)
+				}
+				if sharedSubnet && usage.RequestedIpAllocations != nil {
+					allocatedIPNumber = int(*usage.RequestedIpAllocations)
+				}
 			}
 		}
 	} else if dhcpMode == model.SubnetDhcpConfig_MODE_SERVER {
@@ -940,19 +1192,25 @@ func (service *SubnetPortService) checkIPv4Capacity(subnet *model.VpcSubnet, sha
 		if sharedSubnet && len(dhcpServerStats.IpPoolStats) > 0 && dhcpServerStats.IpPoolStats[0].AllocatedNumber != nil {
 			allocatedIPNumber = int(*dhcpServerStats.IpPoolStats[0].AllocatedNumber)
 		}
-	} else if !existedEntry && dhcpMode == model.SubnetDhcpConfig_MODE_RELAY {
+	} else if dhcpMode == model.SubnetDhcpConfig_MODE_RELAY && initializeRelayCapacity {
 		// For DHCP Relay mode Subnet, assume 4 reserved IPs
 		var totalIP int
 		if subnet.Ipv4SubnetSize != nil {
 			totalIP = int(*subnet.Ipv4SubnetSize)
 		}
 		if len(subnet.IpAddresses) > 0 {
-			// totalIP will be overrided if IpAddresses are specified.
-			totalIP, _ = util.CalculateIPFromCIDRs(subnet.IpAddresses)
+			capacity, err := subnetCIDRCapacity(subnet.IpAddresses, net.IPv4len*8)
+			if err != nil && service.NSXConfig.NetworkMigrationEnabled() {
+				return false, err
+			}
+			if err == nil && capacity.Sign() > 0 {
+				totalIP = int(capacity.Int64())
+			}
 		}
 		// NSX reserves 4 ip addresses in each subnet for network address, gateway address,
 		// dhcp server address and broadcast address.
 		info.totalDhcpIP = totalIP - 4
+		info.relayCapacityInitialized = true
 	}
 
 	if time.Since(info.exhaustedCheckTime) < IPReleaseTime {
@@ -978,27 +1236,46 @@ func (service *SubnetPortService) checkIPv4Capacity(subnet *model.VpcSubnet, sha
 
 // checkIPv6Capacity checks for ipCount more IPv6 addresses in the static or DHCP pool,
 // per useStaticPool.
-func (service *SubnetPortService) checkIPv6Capacity(subnet *model.VpcSubnet, sharedSubnet bool, info *CountInfo, isNewEntry bool, subnetInfo servicecommon.VPCResourceInfo, useStaticPool bool, ipCount int) (bool, error) {
+func (service *SubnetPortService) checkIPv6Capacity(subnet *model.VpcSubnet, sharedSubnet bool, info *CountInfo, subnetInfo servicecommon.VPCResourceInfo, useStaticPool bool, ipCount int) (bool, error) {
 	dhcpv6Mode := model.SubnetDhcpv6Config_MODE_DEACTIVATED
 	if subnet.SubnetDhcpv6Config != nil && subnet.SubnetDhcpv6Config.Mode != nil {
 		dhcpv6Mode = *subnet.SubnetDhcpv6Config.Mode
 	}
 
-	staticIpAllocationEnabled := false
-	if subnet.AdvancedConfig != nil && subnet.AdvancedConfig.StaticIpAllocation != nil && subnet.AdvancedConfig.StaticIpAllocation.Enabled != nil {
-		staticIpAllocationEnabled = *subnet.AdvancedConfig.StaticIpAllocation.Enabled
-	}
 	// For DHCP Deactivated mode Subnet, if staticIpAllocation enable:false, skip check IP count
-	if dhcpv6Mode == model.SubnetDhcpv6Config_MODE_DEACTIVATED && !staticIpAllocationEnabled {
+	if dhcpv6Mode == model.SubnetDhcpv6Config_MODE_DEACTIVATED && !util.NSXSubnetStaticIPAllocationEnabled(subnet) {
 		return true, nil
 	}
 
-	if !useStaticPool {
-		allocatedIPNumberIPv6 := big.NewInt(0)
+	var total *big.Int
+	allocatedIPCount := new(big.Int)
+	switch {
+	case useStaticPool:
+		if info.totalStaticIPv6 == nil || info.totalStaticIPv6.Sign() == 0 || sharedSubnet {
+			pool, err := service.NSXClient.IPPoolClient.Get(subnetInfo.OrgID, subnetInfo.ProjectID, subnetInfo.VPCID, subnetInfo.ID, "static-ipv6-default")
+			if err != nil {
+				log.Error(err, "Failed to get Subnet static IP Pool static-ipv6-default", "Subnet", *subnet.Path)
+				return false, err
+			}
+			usage := pool.PoolUsage
+			if usage == nil || usage.TotalIpsCount == nil {
+				return false, fmt.Errorf("missing total_ips_count for Subnet %s", *subnet.Path)
+			}
+			poolCapacity, valid := new(big.Int).SetString(*usage.TotalIpsCount, 10)
+			if !valid || poolCapacity.Sign() < 0 {
+				return false, fmt.Errorf("invalid total_ips_count %q for Subnet %s", *usage.TotalIpsCount, *subnet.Path)
+			}
+			info.totalStaticIPv6 = poolCapacity
+			if sharedSubnet && usage.RequestedIpAllocations != nil {
+				allocatedIPCount.SetInt64(*usage.RequestedIpAllocations)
+			}
+		}
+		total = info.totalStaticIPv6
+	case dhcpv6Mode == model.SubnetDhcpv6Config_MODE_SERVER || dhcpv6Mode == model.SubnetDhcpv6Config_MODE_SERVER_STATELESS:
 		// DHCPv6 pool stats need NSX's VpcIpv6 feature; on older versions DhcpIpv6 stays nil.
 		if !service.NSXClient.NSXCheckVersion(nsx.IPv6) {
-			log.Info("DHCPv6 pool statistics unavailable on this NSX version; allowing allocation", "Subnet", *subnet.Path)
-			return true, nil
+			log.Info("DHCPv6 pool statistics unavailable on this NSX version", "Subnet", *subnet.Path)
+			break
 		}
 		dhcpServerStats, err := service.NSXClient.DhcpServerConfigStatsClient.Get(subnetInfo.OrgID, subnetInfo.ProjectID, subnetInfo.VPCID, subnetInfo.ID, nil, nil, nil, nil, nil, nil, nil, nil)
 		if err != nil {
@@ -1006,66 +1283,89 @@ func (service *SubnetPortService) checkIPv6Capacity(subnet *model.VpcSubnet, sha
 			return false, err
 		}
 		if dhcpServerStats.DhcpIpv6 == nil || len(dhcpServerStats.DhcpIpv6.IpPoolStats) == 0 {
-			log.Info("DHCPv6 pool statistics not present in response; allowing allocation", "Subnet", *subnet.Path)
-			return true, nil
+			log.Info("DHCPv6 pool statistics not present in response", "Subnet", *subnet.Path)
+			break
 		}
 		if dhcpServerStats.DhcpIpv6.IpPoolStats[0].PoolSize != nil {
 			if poolSize, ok := new(big.Int).SetString(*dhcpServerStats.DhcpIpv6.IpPoolStats[0].PoolSize, 10); ok {
-				info.totalDhcpIPv6 = poolSize
+				info.totalDhcpServerIPv6 = poolSize
 			}
 		}
 		if sharedSubnet && dhcpServerStats.DhcpIpv6.IpPoolStats[0].AllocatedNumber != nil {
 			if allocated, ok := new(big.Int).SetString(*dhcpServerStats.DhcpIpv6.IpPoolStats[0].AllocatedNumber, 10); ok {
-				allocatedIPNumberIPv6 = allocated
+				allocatedIPCount = allocated
 			}
 		}
-
-		if time.Since(info.exhaustedCheckTime) < IPReleaseTime {
-			return false, nil
-		}
-
-		existingIPCount := service.countExistingIPsForPool(*subnet.Path, false, true)
-		existingBig := big.NewInt(int64(existingIPCount))
-		if sharedSubnet && allocatedIPNumberIPv6.Cmp(existingBig) > 0 {
-			existingBig = allocatedIPNumberIPv6
-		}
-
-		required := new(big.Int).SetInt64(int64(info.dirtyDhcpCountIPv6 + ipCount))
-		required.Add(required, existingBig)
-
-		total := info.totalDhcpIPv6
+		total = info.totalDhcpServerIPv6
 		if total == nil {
-			total = big.NewInt(0)
+			total = new(big.Int)
 		}
-
-		return required.Cmp(total) <= 0, nil
+	case dhcpv6Mode == model.SubnetDhcpv6Config_MODE_RELAY:
+		if info.totalDhcpRelayIPv6 == nil {
+			capacity, err := ipv6PrefixCapacity(subnet)
+			if err != nil {
+				return false, err
+			}
+			const reservedRelayAddresses = 4
+			capacity.Sub(capacity, big.NewInt(reservedRelayAddresses))
+			if capacity.Sign() < 0 {
+				capacity.SetInt64(0)
+			}
+			info.totalDhcpRelayIPv6 = capacity
+		}
+		total = info.totalDhcpRelayIPv6
 	}
-
-	var allocatedIPNumberIPv6 int
-	if !isNewEntry || info.totalStaticIPv6 == 0 || sharedSubnet {
-		staticIPPoolIPv6, err := service.NSXClient.IPPoolClient.Get(subnetInfo.OrgID, subnetInfo.ProjectID, subnetInfo.VPCID, subnetInfo.ID, "static-ipv6-default")
-		if err != nil {
-			log.Error(err, "Failed to get Subnet static IP Pool static-ipv6-default", "Subnet", *subnet.Path)
-			return false, err
-		}
-		if staticIPPoolIPv6.PoolUsage != nil && staticIPPoolIPv6.PoolUsage.TotalIps != nil {
-			info.totalStaticIPv6 = int(*staticIPPoolIPv6.PoolUsage.TotalIps)
-		}
-		if sharedSubnet && staticIPPoolIPv6.PoolUsage != nil && staticIPPoolIPv6.PoolUsage.RequestedIpAllocations != nil {
-			allocatedIPNumberIPv6 = int(*staticIPPoolIPv6.PoolUsage.RequestedIpAllocations)
-		}
-	}
-
 	if time.Since(info.exhaustedCheckTime) < IPReleaseTime {
 		return false, nil
 	}
-
-	existingIPCount := service.countExistingIPsForPool(*subnet.Path, true, true)
-	if sharedSubnet {
-		existingIPCount = max(existingIPCount, allocatedIPNumberIPv6)
+	if total == nil {
+		return true, nil
 	}
 
-	return info.dirtyStaticCountIPv6+existingIPCount+ipCount <= info.totalStaticIPv6, nil
+	existingIPCount := service.countExistingIPsForPool(*subnet.Path, useStaticPool, true)
+	required := big.NewInt(int64(existingIPCount))
+	if sharedSubnet && allocatedIPCount.Cmp(required) > 0 {
+		required.Set(allocatedIPCount)
+	}
+	required.Add(required, big.NewInt(int64(ipCount)))
+	if useStaticPool {
+		required.Add(required, big.NewInt(int64(info.dirtyStaticCountIPv6)))
+	} else {
+		required.Add(required, big.NewInt(int64(info.dirtyDhcpCountIPv6)))
+	}
+	return required.Cmp(total) <= 0, nil
+}
+
+func ipv6PrefixCapacity(subnet *model.VpcSubnet) (*big.Int, error) {
+	const ipv6Bits = net.IPv6len * 8
+	prefixLength := int64(64)
+	if subnet.Ipv6PrefixLength != nil {
+		prefixLength = *subnet.Ipv6PrefixLength
+	} else {
+		capacity, err := subnetCIDRCapacity(subnet.IpAddresses, ipv6Bits)
+		if err != nil || capacity.Sign() > 0 {
+			return capacity, err
+		}
+	}
+	if prefixLength < 0 || prefixLength > ipv6Bits {
+		return nil, fmt.Errorf("invalid IPv6 prefix length %d for Subnet %s", prefixLength, *subnet.Path)
+	}
+	return new(big.Int).Lsh(big.NewInt(1), uint(ipv6Bits-prefixLength)), nil
+}
+
+func subnetCIDRCapacity(cidrs []string, addressBits int) (*big.Int, error) {
+	capacity := new(big.Int)
+	for _, cidr := range cidrs {
+		_, network, err := net.ParseCIDR(cidr)
+		if err != nil {
+			return nil, err
+		}
+		prefixLength, bits := network.Mask.Size()
+		if bits == addressBits {
+			capacity.Add(capacity, new(big.Int).Lsh(big.NewInt(1), uint(bits-prefixLength)))
+		}
+	}
+	return capacity, nil
 }
 
 func (service *SubnetPortService) updateExhaustedSubnet(path string) {
@@ -1092,6 +1392,11 @@ func (service *SubnetPortService) ReleasePortInSubnet(path string, interfaceIPTy
 	info := obj.(*CountInfo)
 	info.lock.Lock()
 	defer info.lock.Unlock()
+	for _, binding := range addressBindings {
+		if ip := net.ParseIP(binding.IPAddress); ip != nil {
+			info.requestedIPs.Delete(ip.String())
+		}
+	}
 
 	ipv4Count, ipv6Count := util.CountAddressBindingsByFamily(addressBindings)
 	if util.IPAddressTypeIncludesIPv4(interfaceIPType) && ipv4Count == 0 {

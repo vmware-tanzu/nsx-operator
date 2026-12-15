@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	vapierrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
+	"github.com/vmware/vsphere-automation-sdk-go/runtime/bindings"
 	"github.com/vmware/vsphere-automation-sdk-go/runtime/data"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt-mp/nsx/cluster/restore"
 	mpmodel "github.com/vmware/vsphere-automation-sdk-go/services/nsxt-mp/nsx/model"
@@ -98,6 +100,324 @@ func (c *fakePrincipalIdentitiesClient) Get(principalIdentityIdParam string) (mp
 
 func (c *fakePrincipalIdentitiesClient) List() (mpmodel.PrincipalIdentityList, error) {
 	return mpmodel.PrincipalIdentityList{}, nil
+}
+
+func TestRecoverDuplicatePrincipalIdentity(t *testing.T) {
+	for _, owned := range []bool{true, false} {
+		t.Run(fmt.Sprintf("owned=%t", owned), func(t *testing.T) {
+			s := &NSXServiceAccountService{Service: newFakeCommonService()}
+			s.SetUpStore()
+			obj := &v1alpha1.NSXServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "account", Namespace: "ns", UID: "uid1"}}
+			name, id, oldCert, newCert, nodeID := "cluster", "pi-id", "old-cert", "new-cert", "node-id"
+			scope, uid := common.TagScopeNSXServiceAccountCRUID, "uid1"
+			if !owned {
+				uid = "other-uid"
+			}
+			pi := mpmodel.PrincipalIdentity{Name: &name, NodeId: &name, Id: &id, CertificateId: &oldCert, Tags: []mpmodel.Tag{{Scope: &scope, Tag: &uid}}}
+			creates := 0
+			code := principalAlreadyExistsCode
+			patches := gomonkey.ApplyMethod(s.NSXClient.WithCertificateClient, "Create", func(_ *fakeWithCertificateClient, _ mpmodel.PrincipalIdentityWithCertificate) (mpmodel.PrincipalIdentity, error) {
+				creates++
+				return mpmodel.PrincipalIdentity{}, &nsxutil.NSXApiError{ApiError: &model.ApiError{ErrorCode: &code}}
+			})
+			defer patches.Reset()
+			patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "List", func(_ *fakePrincipalIdentitiesClient) (mpmodel.PrincipalIdentityList, error) {
+				return mpmodel.PrincipalIdentityList{Results: []mpmodel.PrincipalIdentity{pi}}, nil
+			})
+			patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Get", func(_ *fakePrincipalIdentitiesClient, _ string) (mpmodel.PrincipalIdentity, error) {
+				return pi, nil
+			})
+			var deleted []string
+			patches.ApplyMethod(s.NSXClient.CertificatesClient, "Delete", func(_ *fakeCertificatesClient, id string) error {
+				deleted = append(deleted, id)
+				return nil
+			})
+			updated := false
+			patches.ApplyMethod(s.NSXClient.CertificatesClient, "Importcertificate", func(_ *fakeCertificatesClient, request mpmodel.TrustObjectData) (mpmodel.CertificateList, error) {
+				assert.Equal(t, "persisted-cert", *request.PemEncoded)
+				return mpmodel.CertificateList{Results: []mpmodel.Certificate{{Id: &newCert, Description: request.Description}}}, nil
+			})
+			patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Updatecertificate", func(_ *fakePrincipalIdentitiesClient, request mpmodel.UpdatePrincipalIdentityCertificateRequest) (mpmodel.PrincipalIdentity, error) {
+				if !updated {
+					updated = true
+					return mpmodel.PrincipalIdentity{}, errors.New("attachment failed")
+				}
+				assert.Equal(t, id, *request.PrincipalIdentityId)
+				pi.CertificateId = &newCert
+				return pi, nil
+			})
+			patches.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Update", func(_ *fakeClusterControlPlanesClient, _, _, _ string, request model.ClusterControlPlane) (model.ClusterControlPlane, error) {
+				assert.Equal(t, "persisted-cert", *request.Certificate)
+				request.Id, request.NodeId = &name, &nodeID
+				return request, nil
+			})
+			_, err := s.createPIAndCCP(name, "/vpc", "persisted-cert", nil, obj)
+			if !owned {
+				require.ErrorContains(t, err, "not owned")
+				assert.False(t, updated)
+				assert.Nil(t, s.PrincipalIdentityStore.GetByKey(name))
+				return
+			}
+			require.ErrorContains(t, err, "attachment failed")
+			require.Equal(t, []string{newCert}, deleted)
+			require.NotNil(t, s.PrincipalIdentityStore.GetByKey(name))
+			clusterID, err := s.createPIAndCCP(name, "/vpc", "persisted-cert", nil, obj)
+			require.NoError(t, err)
+			require.Equal(t, 1, creates)
+			assert.True(t, updated)
+			assert.Equal(t, nodeID, clusterID)
+			assert.NotNil(t, s.PrincipalIdentityStore.GetByKey(name))
+		})
+	}
+}
+
+func TestCreatePIRejectsCachedIdentityOwnedByAnotherAccount(t *testing.T) {
+	s := &NSXServiceAccountService{Service: newFakeCommonService()}
+	s.SetUpStore()
+	obj := &v1alpha1.NSXServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "account", Namespace: "ns", UID: "uid1"}}
+	name, otherName, scope, uid, otherUID := "cluster", "another-pi", common.TagScopeNSXServiceAccountCRUID, "uid1", "uid2"
+	require.NoError(t, s.PrincipalIdentityStore.Add(&mpmodel.PrincipalIdentity{Name: &name, Tags: []mpmodel.Tag{{Scope: &scope, Tag: &otherUID}}}))
+	require.NoError(t, s.PrincipalIdentityStore.Add(&mpmodel.PrincipalIdentity{Name: &otherName, Tags: []mpmodel.Tag{{Scope: &scope, Tag: &uid}}}))
+	_, err := s.createPIAndCCP(name, "/vpc", "cert", nil, obj)
+	require.ErrorContains(t, err, "not owned")
+}
+
+func TestCreatePIRejectsCachedCCPOwnedByAnotherAccount(t *testing.T) {
+	s := &NSXServiceAccountService{Service: newFakeCommonService()}
+	s.SetUpStore()
+	obj := &v1alpha1.NSXServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "account", Namespace: "ns", UID: "uid1"}}
+	name, otherName, scope, uid, otherUID := "cluster", "another-ccp", common.TagScopeNSXServiceAccountCRUID, "uid1", "uid2"
+	require.NoError(t, s.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{Id: &name, Tags: []model.Tag{{Scope: &scope, Tag: &otherUID}}}))
+	require.NoError(t, s.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{Id: &otherName, Tags: []model.Tag{{Scope: &scope, Tag: &uid}}}))
+	_, err := s.createPIAndCCP(name, "/vpc", "cert", nil, obj)
+	require.ErrorContains(t, err, "not owned")
+}
+
+func TestUpdatePIAndCCPCertRejectsOtherAccountResources(t *testing.T) {
+	for _, wrongPI := range []bool{true, false} {
+		t.Run(fmt.Sprintf("wrongPI=%t", wrongPI), func(t *testing.T) {
+			s := &NSXServiceAccountService{Service: newFakeCommonService()}
+			s.SetUpStore()
+			name, otherName, scope, uid, other := "cluster", "other", common.TagScopeNSXServiceAccountCRUID, "uid1", "uid2"
+			piOwner, ccpOwner := uid, uid
+			if wrongPI {
+				piOwner = other
+			} else {
+				ccpOwner = other
+			}
+			require.NoError(t, s.PrincipalIdentityStore.Add(&mpmodel.PrincipalIdentity{Name: &name, Tags: []mpmodel.Tag{{Scope: &scope, Tag: &piOwner}}}))
+			require.NoError(t, s.PrincipalIdentityStore.Add(&mpmodel.PrincipalIdentity{Name: &otherName, Tags: []mpmodel.Tag{{Scope: &scope, Tag: &uid}}}))
+			require.NoError(t, s.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{Id: &name, Tags: []model.Tag{{Scope: &scope, Tag: &ccpOwner}}}))
+			require.NoError(t, s.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{Id: &otherName, Tags: []model.Tag{{Scope: &scope, Tag: &uid}}}))
+			require.ErrorContains(t, s.updatePIAndCCPCert(name, uid, "cert"), "not owned")
+		})
+	}
+}
+
+func TestCreatePIAndCCPPreservesPartialCCPResponse(t *testing.T) {
+	s := &NSXServiceAccountService{Service: newFakeCommonService()}
+	s.SetUpStore()
+	obj := newTestServiceAccount()
+	name := util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+	mockServiceAccountNSX(t, s, obj, false)
+	nodeID := "node-id"
+	patches := gomonkey.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Update", func(_ *fakeClusterControlPlanesClient, _, _, _ string, _ model.ClusterControlPlane) (model.ClusterControlPlane, error) {
+		return model.ClusterControlPlane{NodeId: &nodeID}, nil
+	})
+	defer patches.Reset()
+	got, err := s.createPIAndCCP(name, "/vpc", "cert", nil, obj)
+	require.NoError(t, err)
+	assert.Equal(t, nodeID, got)
+	ccp := s.ClusterControlPlaneStore.GetByKey(name).(*model.ClusterControlPlane)
+	assert.Equal(t, name, *ccp.Id)
+	assert.Len(t, s.ClusterControlPlaneStore.GetByIndex(common.TagScopeNSXServiceAccountCRUID, string(obj.UID)), 1)
+}
+
+func TestFindOwnedPrincipalIdentityPaginated(t *testing.T) {
+	s := &NSXServiceAccountService{Service: newFakeCommonService()}
+	s.SetUpStore()
+	obj := &v1alpha1.NSXServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "account", Namespace: "ns", UID: "uid1"}}
+	name, id, scope, uid, cursor := "cluster", "pi-id", common.TagScopeNSXServiceAccountCRUID, "uid1", "next"
+	pi := mpmodel.PrincipalIdentity{Name: &name, NodeId: &name, Id: &id, Tags: []mpmodel.Tag{{Scope: &scope, Tag: &uid}}}
+	var direct []mpmodel.PrincipalIdentity
+	patches := gomonkey.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "List", func(_ *fakePrincipalIdentitiesClient) (mpmodel.PrincipalIdentityList, error) {
+		return mpmodel.PrincipalIdentityList{Cursor: &cursor, Results: direct}, nil
+	})
+	defer patches.Reset()
+	live := pi
+	live.CertificateId = common.String("live-cert")
+	var readErr error
+	reads := 0
+	patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Get", func(_ *fakePrincipalIdentitiesClient, requestedID string) (mpmodel.PrincipalIdentity, error) {
+		assert.Equal(t, id, requestedID)
+		reads++
+		return live, readErr
+	})
+	value, conversionErrors := common.NewConverter().ConvertToVapi(pi, mpmodel.PrincipalIdentityBindingType())
+	require.Empty(t, conversionErrors)
+	searchResults := []*data.StructValue{value.(*data.StructValue)}
+	patches.ApplyMethod(s.NSXClient.MPQueryClient, "List", func(_ *fakeMPQueryClient, query string, pageCursor *string, _ *string, pageSize *int64, _ *bool, _ *string) (mpmodel.SearchResponse, error) {
+		assert.Contains(t, query, "tags.tag:uid1")
+		if pageCursor == nil {
+			return mpmodel.SearchResponse{Cursor: &cursor}, nil
+		}
+		assert.Equal(t, cursor, *pageCursor)
+		if *pageSize == 1000 {
+			errType := vapierrors.ErrorType_INVALID_REQUEST
+			return mpmodel.SearchResponse{}, vapierrors.InvalidRequest{Data: newAPIErrorData(t, 255), ErrorType: &errType}
+		}
+		assert.EqualValues(t, 900, *pageSize)
+		return mpmodel.SearchResponse{Results: searchResults}, nil
+	})
+	got, err := s.findOwnedPrincipalIdentity(name, obj)
+	require.NoError(t, err)
+	assert.Equal(t, id, *got.Id)
+	assert.Equal(t, live.CertificateId, got.CertificateId)
+	assert.Nil(t, s.PrincipalIdentityStore.GetByKey(name))
+	direct = []mpmodel.PrincipalIdentity{pi}
+	_, err = s.findOwnedPrincipalIdentity(name, obj)
+	require.NoError(t, err, "both sources return the same PI")
+	assert.Equal(t, 2, reads, "each candidate ID is read once per recovery")
+	readErr = nsxutil.NewNSXApiError(nil, vapierrors.ErrorType_NOT_FOUND)
+	_, err = s.findOwnedPrincipalIdentity(name, obj)
+	require.ErrorContains(t, err, "was not found")
+	readErr = nil
+	live.Tags = nil
+	_, err = s.findOwnedPrincipalIdentity(name, obj)
+	require.ErrorContains(t, err, "not owned")
+	live.Tags = pi.Tags
+	searchResults = nil
+	_, err = s.findOwnedPrincipalIdentity(name, obj)
+	require.NoError(t, err, "direct list sees the PI before search indexes it")
+}
+
+func TestFindOwnedPrincipalIdentityRejectsInvalidResults(t *testing.T) {
+	name, id, scope, uid, other := "cluster", "pi-id", common.TagScopeNSXServiceAccountCRUID, "uid1", "other"
+	owned := mpmodel.PrincipalIdentity{Name: &name, NodeId: &name, Id: &id, Tags: []mpmodel.Tag{{Scope: &scope, Tag: &uid}}}
+	otherPI := owned
+	otherPI.Id = common.String("second-id")
+	for _, tt := range []struct {
+		name string
+		pis  []mpmodel.PrincipalIdentity
+		want string
+	}{
+		{name: "duplicate identities", pis: []mpmodel.PrincipalIdentity{owned, otherPI}, want: "multiple principal identities"},
+		{name: "missing owner", pis: []mpmodel.PrincipalIdentity{{Name: &name, NodeId: &name, Id: &id, Tags: []mpmodel.Tag{{Scope: nil}}}}, want: "not owned"},
+		{name: "conflicting owner tags", pis: []mpmodel.PrincipalIdentity{{Name: &name, NodeId: &name, Id: &id, Tags: []mpmodel.Tag{{Scope: &scope, Tag: &uid}, {Scope: &scope, Tag: &other}}}}, want: "not owned"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &NSXServiceAccountService{Service: newFakeCommonService()}
+			s.SetUpStore()
+			patches := gomonkey.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "List", func(_ *fakePrincipalIdentitiesClient) (mpmodel.PrincipalIdentityList, error) {
+				return mpmodel.PrincipalIdentityList{Results: tt.pis}, nil
+			})
+			defer patches.Reset()
+			patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Get", func(_ *fakePrincipalIdentitiesClient, requestedID string) (mpmodel.PrincipalIdentity, error) {
+				for _, pi := range tt.pis {
+					if *pi.Id == requestedID {
+						return pi, nil
+					}
+				}
+				t.Fatalf("unexpected PI ID %s", requestedID)
+				return mpmodel.PrincipalIdentity{}, nil
+			})
+			_, err := s.findOwnedPrincipalIdentity(name, &v1alpha1.NSXServiceAccount{ObjectMeta: metav1.ObjectMeta{UID: "uid1"}})
+			require.ErrorContains(t, err, tt.want)
+		})
+	}
+}
+
+func TestUpdatePICertVerifiesAmbiguousAttachment(t *testing.T) {
+	for _, tc := range []struct {
+		name, liveCert string
+		wantErr        bool
+	}{
+		{"attached before response was lost", "new-cert", false},
+		{"live identity unavailable", "", true},
+		{"unattached reused import", "old-cert", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &NSXServiceAccountService{Service: newFakeCommonService()}
+			s.SetUpStore()
+			name, id, oldID, newID := "cluster", "pi-id", "old-cert", "new-cert"
+			pi := mpmodel.PrincipalIdentity{Name: &name, Id: &id, CertificateId: &oldID, Tags: []mpmodel.Tag{{Scope: common.String(common.TagScopeNSXServiceAccountCRUID), Tag: common.String("uid1")}}}
+			patches := gomonkey.ApplyMethodReturn(s.NSXClient.CertificatesClient, "Importcertificate", mpmodel.CertificateList{Results: []mpmodel.Certificate{{Id: &newID}}}, nil)
+			defer patches.Reset()
+			failure := errors.New("attachment response lost")
+			patches.ApplyMethodReturn(s.NSXClient.PrincipalIdentitiesClient, "Updatecertificate", mpmodel.PrincipalIdentity{}, failure)
+			live := pi
+			live.CertificateId = &tc.liveCert
+			var readErr error
+			if tc.liveCert == "" {
+				readErr = errors.New("unavailable")
+			}
+			patches.ApplyMethodReturn(s.NSXClient.PrincipalIdentitiesClient, "Get", live, readErr)
+			var deleted []string
+			patches.ApplyMethod(s.NSXClient.CertificatesClient, "Delete", func(_ *fakeCertificatesClient, id string) error { deleted = append(deleted, id); return nil })
+			err := s.updatePICert(&pi, name, "pem", "uid1")
+			if tc.wantErr {
+				require.ErrorIs(t, err, failure)
+				require.Empty(t, deleted)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []string{oldID}, deleted)
+			require.Equal(t, newID, *s.PrincipalIdentityStore.GetByKey(name).(*mpmodel.PrincipalIdentity).CertificateId)
+		})
+	}
+}
+
+func TestUpdatePICertDoesNotDeleteReusedCertificate(t *testing.T) {
+	s := &NSXServiceAccountService{Service: newFakeCommonService()}
+	s.SetUpStore()
+	name, id, certID := "cluster", "pi-id", "cert-id"
+	pi := mpmodel.PrincipalIdentity{Name: &name, Id: &id, CertificateId: &certID}
+	patches := gomonkey.ApplyMethod(s.NSXClient.CertificatesClient, "Importcertificate", func(_ *fakeCertificatesClient, _ mpmodel.TrustObjectData) (mpmodel.CertificateList, error) {
+		return mpmodel.CertificateList{Results: []mpmodel.Certificate{{Id: &certID}}}, nil
+	})
+	defer patches.Reset()
+	patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Updatecertificate", func(_ *fakePrincipalIdentitiesClient, _ mpmodel.UpdatePrincipalIdentityCertificateRequest) (mpmodel.PrincipalIdentity, error) {
+		return pi, nil
+	})
+	deleted := false
+	patches.ApplyMethod(s.NSXClient.CertificatesClient, "Delete", func(_ *fakeCertificatesClient, _ string) error {
+		deleted = true
+		return nil
+	})
+	require.NoError(t, s.updatePICert(&pi, name, "cert", "uid1"))
+	assert.False(t, deleted)
+}
+
+func TestUpdatePICertPreservesIdentityFromPartialResponse(t *testing.T) {
+	s := &NSXServiceAccountService{Service: newFakeCommonService()}
+	s.SetUpStore()
+	name, id, oldID, newID, scope, uid := "cluster", "pi-id", "old", "new", common.TagScopeNSXServiceAccountCRUID, "uid1"
+	pi := mpmodel.PrincipalIdentity{Name: &name, Id: &id, CertificateId: &oldID, Tags: []mpmodel.Tag{{Scope: nil}, {Scope: &scope, Tag: &uid}}}
+	oldRevision, newRevision := int64(2), int64(3)
+	pi.Revision = &oldRevision
+	patches := gomonkey.ApplyMethod(s.NSXClient.CertificatesClient, "Importcertificate", func(_ *fakeCertificatesClient, _ mpmodel.TrustObjectData) (mpmodel.CertificateList, error) {
+		return mpmodel.CertificateList{Results: []mpmodel.Certificate{{Id: &newID}}}, nil
+	})
+	defer patches.Reset()
+	for _, tc := range []struct {
+		name     string
+		revision *int64
+		want     int64
+	}{
+		{name: "revision omitted", want: oldRevision},
+		{name: "revision returned", revision: &newRevision, want: newRevision},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			responsePatch := gomonkey.ApplyMethodReturn(s.NSXClient.PrincipalIdentitiesClient, "Updatecertificate", mpmodel.PrincipalIdentity{Revision: tc.revision}, nil)
+			defer responsePatch.Reset()
+			require.NoError(t, s.updatePICert(&pi, name, "cert", "uid1"))
+			cached := s.PrincipalIdentityStore.GetByKey(name).(*mpmodel.PrincipalIdentity)
+			assert.Equal(t, newID, *cached.CertificateId)
+			require.NotNil(t, cached.Revision)
+			assert.Equal(t, tc.want, *cached.Revision)
+			assert.Len(t, s.PrincipalIdentityStore.GetByIndex(common.TagScopeNSXServiceAccountCRUID, uid), 1)
+		})
+	}
 }
 
 func (c *fakePrincipalIdentitiesClient) Updatecertificate(updatePrincipalIdentityCertificateRequestParam mpmodel.UpdatePrincipalIdentityCertificateRequest) (mpmodel.PrincipalIdentity, error) {
@@ -206,6 +526,28 @@ func TestInitializeNSXServiceAccount(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "both_stores_fail",
+			prepareFunc: func(t *testing.T, s *common.Service, ctx context.Context) *gomonkey.Patches {
+				firstWorkerFailed := make(chan struct{})
+				// Worker 1 (MPQueryClient) fails first
+				patches := gomonkey.ApplyMethod(reflect.TypeOf(s.NSXClient.MPQueryClient), "List", func(_ *fakeMPQueryClient, _ string, _ *string, _ *string, _ *int64, _ *bool, _ *string) (mpmodel.SearchResponse, error) {
+					close(firstWorkerFailed)
+					return mpmodel.SearchResponse{}, fmt.Errorf("mock mp query error")
+				})
+				// Worker 2 (QueryClient) fails shortly after Worker 1, ensuring second sender sends after first failure
+				patches.ApplyMethod(reflect.TypeOf(s.NSXClient.QueryClient), "List", func(_ *fakeQueryClient, _ string, _ *string, _ *string, _ *int64, _ *bool, _ *string) (model.SearchResponse, error) {
+					select {
+					case <-firstWorkerFailed:
+					case <-time.After(50 * time.Millisecond):
+					}
+					time.Sleep(10 * time.Millisecond)
+					return model.SearchResponse{}, fmt.Errorf("mock query error")
+				})
+				return patches
+			},
+			wantErr: true,
+		},
+		{
 			name: "success",
 			prepareFunc: func(t *testing.T, s *common.Service, ctx context.Context) *gomonkey.Patches {
 				patches := gomonkey.ApplyMethodSeq(s.NSXClient.QueryClient, "List", []gomonkey.OutputCell{{
@@ -231,6 +573,7 @@ func TestInitializeNSXServiceAccount(t *testing.T) {
 			if !reflect.DeepEqual(got.Service, commonService) {
 				t.Errorf("InitializeNSXServiceAccount() got = %v, want %v", got.Service, commonService)
 			}
+
 		})
 	}
 }
@@ -1467,6 +1810,35 @@ func newTestServiceAccount() *v1alpha1.NSXServiceAccount {
 	}}
 }
 
+func TestCreateOrUpdateRecoversExistingPIWithPersistedCredentials(t *testing.T) {
+	ctx := context.Background()
+	s := &NSXServiceAccountService{Service: newFakeCommonService()}
+	s.SetUpStore()
+	obj := newTestServiceAccount()
+	require.NoError(t, s.Client.Create(ctx, obj))
+	name := util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+	id, oldCert, scope, uid := "pi1", "old-cert", common.TagScopeNSXServiceAccountCRUID, string(obj.UID)
+	pi := mpmodel.PrincipalIdentity{Name: &name, NodeId: &name, Id: &id, CertificateId: &oldCert, Tags: []mpmodel.Tag{{Scope: &scope, Tag: &uid}}}
+	captured := mockServiceAccountNSX(t, s, obj, false)
+	code := principalAlreadyExistsCode
+	patches := gomonkey.ApplyMethod(s.NSXClient.WithCertificateClient, "Create", func(_ *fakeWithCertificateClient, _ mpmodel.PrincipalIdentityWithCertificate) (mpmodel.PrincipalIdentity, error) {
+		return mpmodel.PrincipalIdentity{}, &nsxutil.NSXApiError{ApiError: &model.ApiError{ErrorCode: &code}}
+	})
+	defer patches.Reset()
+	patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "List", func(_ *fakePrincipalIdentitiesClient) (mpmodel.PrincipalIdentityList, error) {
+		return mpmodel.PrincipalIdentityList{Results: []mpmodel.PrincipalIdentity{pi}}, nil
+	})
+	patches.ApplyMethodReturn(s.NSXClient.PrincipalIdentitiesClient, "Get", pi, nil)
+	require.NoError(t, s.CreateOrUpdateNSXServiceAccount(ctx, obj))
+	secret := &v1.Secret{}
+	require.NoError(t, s.Client.Get(ctx, types.NamespacedName{Name: obj.Name + SecretSuffix, Namespace: obj.Namespace}, secret))
+	require.NotEmpty(t, secret.Data[SecretCertName])
+	assert.Equal(t, string(secret.Data[SecretCertName]), captured.pi)
+	assert.Equal(t, captured.pi, captured.ccp)
+	assert.Equal(t, v1alpha1.NSXServiceAccountPhaseRealized, obj.Status.Phase)
+	assert.NotNil(t, s.PrincipalIdentityStore.GetByKey(name))
+}
+
 func newOwnedTestSecret(obj *v1alpha1.NSXServiceAccount, data map[string][]byte) *v1.Secret {
 	return &v1.Secret{ObjectMeta: metav1.ObjectMeta{
 		Name: obj.Name + SecretSuffix, Namespace: obj.Namespace, UID: "secret-uid-1",
@@ -1697,7 +2069,8 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount_StatusFailureR
 	require.NoError(t, base.Get(ctx, secretKey, storedSecret))
 	assert.Equal(t, originalSecret.Data, storedSecret.Data)
 	assert.Equal(t, cert, captured.pi)
-	assert.Equal(t, cert, captured.ccp)
+	// The CCP already holds the certificate, and NSX rejects an update carrying it.
+	assert.Empty(t, captured.ccp, "the CCP must not be written again with its own certificate")
 	realized := &v1alpha1.NSXServiceAccount{}
 	require.NoError(t, base.Get(ctx, client.ObjectKeyFromObject(obj), realized))
 	assert.Equal(t, v1alpha1.NSXServiceAccountPhaseRealized, realized.Status.Phase)
@@ -3960,6 +4333,31 @@ func TestIsNSXServiceAccountRealized(t *testing.T) {
 	}
 }
 
+func TestInvalidManagerAddressPreservesServiceAccountStatus(t *testing.T) {
+	ctx := context.Background()
+	s := &NSXServiceAccountService{Service: newFakeCommonService()}
+	s.NSXConfig.NsxApiManagers = []string{"https://mgr1", "https://[invalid"}
+	account := &v1alpha1.NSXServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "account", Namespace: "ns1"},
+		Status:     v1alpha1.NSXServiceAccountStatus{NSXManagers: []string{"previous-manager"}},
+	}
+	require.NoError(t, s.Client.Create(ctx, account))
+	expectedStatus := account.DeepCopy().Status
+
+	for name, reconcile := range map[string]func(context.Context, *v1alpha1.NSXServiceAccount) error{
+		"create":  s.CreateOrUpdateNSXServiceAccount,
+		"refresh": s.UpdateConnectionInfoIfNeeded,
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.ErrorContains(t, reconcile(ctx, account), "missing ']' in host")
+			actual := &v1alpha1.NSXServiceAccount{}
+			require.NoError(t, s.Client.Get(ctx, client.ObjectKeyFromObject(account), actual))
+			assert.Equal(t, expectedStatus, actual.Status)
+			assert.Equal(t, expectedStatus, account.Status)
+		})
+	}
+}
+
 func TestUpdateConnectionInfoIfNeeded(t *testing.T) {
 	tests := []struct {
 		name                   string
@@ -4222,8 +4620,8 @@ func TestCleanupBeforeVPCDeletion(t *testing.T) {
 }
 
 func TestCCPCapacityBackoffBlocksCreation(t *testing.T) {
-	ClearCCPConnectionCapacityFull()
-	t.Cleanup(ClearCCPConnectionCapacityFull)
+	clearCCPConnectionCapacityFull()
+	t.Cleanup(clearCCPConnectionCapacityFull)
 	s := &NSXServiceAccountService{Service: newFakeCommonService()}
 	s.SetUpStore()
 	obj := &v1alpha1.NSXServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: "ns1", UID: "pending-uid"}}
@@ -4255,8 +4653,8 @@ func TestCCPCapacityBackoffBlocksCreation(t *testing.T) {
 func TestCCPCapacityBackoffAllowsExistingAccountUpdates(t *testing.T) {
 	for _, operation := range []string{"rotate", "retry-failed-account"} {
 		t.Run(operation, func(t *testing.T) {
-			ClearCCPConnectionCapacityFull()
-			t.Cleanup(ClearCCPConnectionCapacityFull)
+			clearCCPConnectionCapacityFull()
+			t.Cleanup(clearCCPConnectionCapacityFull)
 			ctx := context.Background()
 			s := &NSXServiceAccountService{Service: newFakeCommonService()}
 			s.SetUpStore()
@@ -4282,8 +4680,8 @@ func TestCCPCapacityBackoffAllowsExistingAccountUpdates(t *testing.T) {
 }
 
 func TestCCPCreationDefersWhenCapacityFillsDuringPICreation(t *testing.T) {
-	ClearCCPConnectionCapacityFull()
-	t.Cleanup(ClearCCPConnectionCapacityFull)
+	clearCCPConnectionCapacityFull()
+	t.Cleanup(clearCCPConnectionCapacityFull)
 	s := &NSXServiceAccountService{Service: newFakeCommonService()}
 	s.SetUpStore()
 	obj := newTestServiceAccount()
@@ -4304,8 +4702,8 @@ func TestCCPCreationDefersWhenCapacityFillsDuringPICreation(t *testing.T) {
 func TestCCPWritesPreserveNewCapacityError(t *testing.T) {
 	for _, operation := range []string{"create", "retry", "rotate"} {
 		t.Run(operation, func(t *testing.T) {
-			ClearCCPConnectionCapacityFull()
-			t.Cleanup(ClearCCPConnectionCapacityFull)
+			clearCCPConnectionCapacityFull()
+			t.Cleanup(clearCCPConnectionCapacityFull)
 			s := &NSXServiceAccountService{Service: newFakeCommonService()}
 			s.SetUpStore()
 			obj := newTestServiceAccount()
@@ -4335,8 +4733,8 @@ func TestNSXServiceAccountRejectsMissingCCPNodeID(t *testing.T) {
 	empty := ""
 	for name, nodeID := range map[string]*string{"nil": nil, "empty": &empty} {
 		t.Run(name, func(t *testing.T) {
-			ClearCCPConnectionCapacityFull()
-			t.Cleanup(ClearCCPConnectionCapacityFull)
+			clearCCPConnectionCapacityFull()
+			t.Cleanup(clearCCPConnectionCapacityFull)
 			ctx := context.Background()
 			s := &NSXServiceAccountService{Service: newFakeCommonService()}
 			s.SetUpStore()
@@ -4359,8 +4757,8 @@ func TestNSXServiceAccountRejectsMissingCCPNodeID(t *testing.T) {
 }
 
 func TestNSXServiceAccountRecoversAfterCapacityReturns(t *testing.T) {
-	ClearCCPConnectionCapacityFull()
-	t.Cleanup(ClearCCPConnectionCapacityFull)
+	clearCCPConnectionCapacityFull()
+	t.Cleanup(clearCCPConnectionCapacityFull)
 	ctx := context.Background()
 	s := &NSXServiceAccountService{Service: newFakeCommonService()}
 	s.SetUpStore()
@@ -4420,8 +4818,8 @@ func TestRestoreRealizedNSXServiceAccountRetriesPartialRestore(t *testing.T) {
 	} {
 		for _, restart := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/restart=%t", failure.name, restart), func(t *testing.T) {
-				ClearCCPConnectionCapacityFull()
-				t.Cleanup(ClearCCPConnectionCapacityFull)
+				clearCCPConnectionCapacityFull()
+				t.Cleanup(clearCCPConnectionCapacityFull)
 				ctx := context.Background()
 				s := &NSXServiceAccountService{Service: newFakeCommonService()}
 				s.SetUpStore()
@@ -4445,6 +4843,11 @@ func TestRestoreRealizedNSXServiceAccountRetriesPartialRestore(t *testing.T) {
 					return persistedPI, nil
 				})
 				defer patches.Reset()
+				patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Updatecertificate", func(_ *fakePrincipalIdentitiesClient, request mpmodel.UpdatePrincipalIdentityCertificateRequest) (mpmodel.PrincipalIdentity, error) {
+					assert.Equal(t, *persistedPI.Id, *request.PrincipalIdentityId)
+					persistedPI.CertificateId = request.CertificateId
+					return persistedPI, nil
+				})
 				patches.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Get", func(_ *fakeClusterControlPlanesClient, _, _, _ string) (model.ClusterControlPlane, error) {
 					gets++
 					return model.ClusterControlPlane{}, nsxutil.NewNSXApiError(nil, vapierrors.ErrorType_NOT_FOUND)
@@ -4474,7 +4877,7 @@ func TestRestoreRealizedNSXServiceAccountRetriesPartialRestore(t *testing.T) {
 					s = &NSXServiceAccountService{Service: s.Service}
 					s.SetUpStore()
 					require.NoError(t, s.PrincipalIdentityStore.Add(&persistedPI))
-					ClearCCPConnectionCapacityFull()
+					clearCCPConnectionCapacityFull()
 				} else {
 					_, skip := CCPConnectionCapacityFullBackoffRequeue(time.Now().Add(6 * time.Minute))
 					require.False(t, skip)
@@ -4494,22 +4897,99 @@ func TestRestoreRealizedNSXServiceAccountRetriesPartialRestore(t *testing.T) {
 	}
 }
 
+func TestRestoreRealizedVerifiesCertificateTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name                                      string
+		wrongPI, wrongCCP, readFails, missingCert bool
+		wantErr                                   string
+	}{
+		{name: "wrong named PI", wrongPI: true, wantErr: "not owned"},
+		{name: "wrong named CCP", wrongCCP: true, wantErr: "not owned"},
+		{name: "certificate read fails", readFails: true, wantErr: "certificate unavailable"},
+		{name: "missing certificate ID"},
+		{name: "missing Secret certificate with existing resources", missingCert: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := &NSXServiceAccountService{Service: newFakeCommonService()}
+			s.SetUpStore()
+			obj := newTestServiceAccount()
+			name := "account"
+			obj.Status.ClusterName = name
+			secret := newOwnedTestSecret(obj, map[string][]byte{SecretCertName: []byte("persisted")})
+			if tc.missingCert {
+				delete(secret.Data, SecretCertName)
+			}
+			obj.Status.Secrets = []v1alpha1.NSXSecret{{Namespace: secret.Namespace, Name: secret.Name}}
+			require.NoError(t, s.Client.Create(ctx, secret))
+			owned := s.buildBasicTags(obj)
+			other := obj.DeepCopy()
+			other.UID = "other-uid"
+			pi := mpmodel.PrincipalIdentity{Name: &name, Id: common.String("pi-id"), Tags: common.ConvertTagsToMPTags(owned)}
+			ccp := model.ClusterControlPlane{Id: &name, Tags: owned}
+			if tc.wrongPI {
+				extra := pi
+				extra.Name = common.String("other-name")
+				require.NoError(t, s.PrincipalIdentityStore.Add(&extra))
+				pi.Tags = common.ConvertTagsToMPTags(s.buildBasicTags(other))
+			}
+			if tc.wrongCCP {
+				extra := ccp
+				extra.Id = common.String("other-name")
+				require.NoError(t, s.ClusterControlPlaneStore.Add(&extra))
+				ccp.Tags = s.buildBasicTags(other)
+			}
+			if tc.readFails {
+				pi.CertificateId = common.String("old")
+			}
+			require.NoError(t, s.PrincipalIdentityStore.Add(&pi))
+			require.NoError(t, s.ClusterControlPlaneStore.Add(&ccp))
+			patches := gomonkey.ApplyMethod(s.NSXClient.CertificatesClient, "Get", func(_ *fakeCertificatesClient, _ string, _ *bool, _ *string) (mpmodel.Certificate, error) {
+				require.True(t, tc.readFails)
+				return mpmodel.Certificate{}, errors.New("certificate unavailable")
+			})
+			defer patches.Reset()
+			patches.ApplyMethod(s.NSXClient.CertificatesClient, "Importcertificate", func(_ *fakeCertificatesClient, req mpmodel.TrustObjectData) (mpmodel.CertificateList, error) {
+				require.Empty(t, tc.wantErr)
+				require.Equal(t, "persisted", *req.PemEncoded)
+				return mpmodel.CertificateList{Results: []mpmodel.Certificate{{Id: common.String("new-cert")}}}, nil
+			})
+			err := s.RestoreRealizedNSXServiceAccount(ctx, obj)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			certID := s.PrincipalIdentityStore.GetByKey(name).(*mpmodel.PrincipalIdentity).CertificateId
+			if tc.missingCert {
+				require.Nil(t, certID)
+			} else {
+				require.NotNil(t, certID)
+				require.Equal(t, "new-cert", *certID)
+			}
+		})
+	}
+}
+
 func TestRestoreRealizedNSXServiceAccountPartialRestoreGuards(t *testing.T) {
 	for _, test := range []struct {
 		name                  string
 		piUID                 types.UID
 		otherOwnedPI, ccpOnly bool
 		ccpExistsOnNSX        bool
+		missingCert           bool
 	}{
 		{name: "PI owned by another account", piUID: "other-uid"},
 		{name: "conflicting PI with another owned PI", piUID: "other-uid", otherOwnedPI: true},
 		{name: "owned PI under a different name", otherOwnedPI: true},
 		{name: "CCP without PI", ccpOnly: true},
 		{name: "CCP missing from cache only", ccpExistsOnNSX: true},
+		{name: "missing Secret certificate with both resources absent", missingCert: true},
+		{name: "missing Secret certificate during partial restore", piUID: newTestServiceAccount().UID, missingCert: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			ClearCCPConnectionCapacityFull()
-			t.Cleanup(ClearCCPConnectionCapacityFull)
+			clearCCPConnectionCapacityFull()
+			t.Cleanup(clearCCPConnectionCapacityFull)
 			ctx := context.Background()
 			s := &NSXServiceAccountService{Service: newFakeCommonService()}
 			s.SetUpStore()
@@ -4519,7 +4999,16 @@ func TestRestoreRealizedNSXServiceAccountPartialRestoreGuards(t *testing.T) {
 				ClusterName: name,
 				Secrets:     []v1alpha1.NSXSecret{{Name: obj.Name + SecretSuffix, Namespace: obj.Namespace}},
 			}
-			require.NoError(t, s.Client.Create(ctx, newOwnedTestSecret(obj, map[string][]byte{SecretCertName: []byte("persisted-cert")})))
+			secretData := map[string][]byte{SecretCertName: []byte("persisted-cert")}
+			if test.missingCert {
+				delete(secretData, SecretCertName)
+				patches := gomonkey.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Get", func(_ *fakeClusterControlPlanesClient, _, _, _ string) (model.ClusterControlPlane, error) {
+					t.Fatal("restore called NSX without a Secret certificate")
+					return model.ClusterControlPlane{}, nil
+				})
+				defer patches.Reset()
+			}
+			require.NoError(t, s.Client.Create(ctx, newOwnedTestSecret(obj, secretData)))
 			ownedTags := s.buildBasicTags(obj)
 			if test.ccpOnly {
 				require.NoError(t, s.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{Id: &name, Tags: ownedTags}))
@@ -4537,11 +5026,807 @@ func TestRestoreRealizedNSXServiceAccountPartialRestoreGuards(t *testing.T) {
 			// The default NSX fake reports an existing CCP. In the cache-only
 			// case, restore must detect it before changing the PI or CCP.
 			err := s.RestoreRealizedNSXServiceAccount(ctx, obj)
-			if test.ccpExistsOnNSX {
+			if test.missingCert {
+				require.ErrorContains(t, err, "missing tls.crt in Secret")
+			} else if test.ccpExistsOnNSX {
 				require.EqualError(t, err, "CCP store is not synchronized")
 			} else {
 				require.EqualError(t, err, "PI/CCP doesn't match")
 			}
 		})
 	}
+}
+
+// newAPIErrorData builds the ApiError payload NSX attaches to a vAPI error, which
+// TransNSXApiError needs in order to translate the error.
+func newAPIErrorData(t *testing.T, code int64) *data.StructValue {
+	t.Helper()
+	dv, errs := bindings.NewTypeConverter().ConvertToVapi(model.ApiError{ErrorCode: &code}, model.ApiErrorBindingType())
+	require.Empty(t, errs)
+	return dv.(*data.StructValue)
+}
+
+// newMP2038Error builds the vAPI error the NSX SDK returns for MP2038 ("Certificate already exists").
+func newMP2038Error(t *testing.T) error {
+	t.Helper()
+	errType := vapierrors.ErrorType_INVALID_REQUEST
+	return vapierrors.InvalidRequest{Data: newAPIErrorData(t, nsxutil.CertificateAlreadyExistsErrorCode), ErrorType: &errType}
+}
+
+// newNotFoundError builds the vAPI error the NSX SDK returns for a missing object.
+func newNotFoundError(t *testing.T) error {
+	t.Helper()
+	errType := vapierrors.ErrorType_NOT_FOUND
+	return vapierrors.NotFound{Data: newAPIErrorData(t, 202), ErrorType: &errType}
+}
+
+func TestSamePEMCertificate(t *testing.T) {
+	subject := util.DefaultSubject
+	subject.CommonName = "same-pem-test"
+	certA, _, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
+	require.NoError(t, err)
+	certB, _, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
+	require.NoError(t, err)
+
+	assert.True(t, samePEMCertificate(certA, certA))
+	// Formatting differences must not matter, only the certificate itself.
+	assert.True(t, samePEMCertificate(certA, strings.ReplaceAll(certA, "\n", "\r\n")))
+	assert.True(t, samePEMCertificate("\n"+certA+"\n\n", certA))
+	assert.False(t, samePEMCertificate(certA, certB))
+	// Unparsable input never counts as the same certificate, even when equal.
+	assert.False(t, samePEMCertificate("cert", "cert"))
+	assert.False(t, samePEMCertificate("", ""))
+	assert.False(t, samePEMCertificate(certA, "cert"))
+}
+
+// A reconcile that re-enters CreateOrUpdate after a successful one reuses the Secret's
+// certificate while the PI already holds it. It must succeed without importing the
+// certificate again (NSX rejects that with MP2038).
+func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount_RepeatedReconcileWithExistingPI(t *testing.T) {
+	clearCCPConnectionCapacityFull()
+	t.Cleanup(clearCCPConnectionCapacityFull)
+	ctx := context.Background()
+	s := &NSXServiceAccountService{Service: newFakeCommonService()}
+	s.SetUpStore()
+	obj := newTestServiceAccount()
+	require.NoError(t, s.Client.Create(ctx, obj))
+
+	name := util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+	piID, certID, nodeID := "pi1", "cert1", "clusterId1"
+	// attached is the certificate NSX holds for the PI, as NSX would return it.
+	var attached string
+	imports := 0
+	patches := gomonkey.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, _ int) bool { return true })
+	defer patches.Reset()
+	patches.ApplyMethod(s.NSXClient.WithCertificateClient, "Create", func(_ *fakeWithCertificateClient, request mpmodel.PrincipalIdentityWithCertificate) (mpmodel.PrincipalIdentity, error) {
+		attached = *request.CertificatePem
+		return mpmodel.PrincipalIdentity{Name: request.Name, Id: &piID, CertificateId: &certID, Tags: request.Tags}, nil
+	})
+	patches.ApplyMethod(s.NSXClient.CertificatesClient, "Get", func(_ *fakeCertificatesClient, _ string, _ *bool, _ *string) (mpmodel.Certificate, error) {
+		return mpmodel.Certificate{PemEncoded: &attached}, nil
+	})
+	patches.ApplyMethod(s.NSXClient.CertificatesClient, "Importcertificate", func(_ *fakeCertificatesClient, request mpmodel.TrustObjectData) (mpmodel.CertificateList, error) {
+		imports++
+		if *request.PemEncoded == attached {
+			return mpmodel.CertificateList{}, newMP2038Error(t)
+		}
+		attached = *request.PemEncoded
+		return mpmodel.CertificateList{Results: []mpmodel.Certificate{{Id: &certID}}}, nil
+	})
+	// NSX rejects a CCP update that carries the certificate the CCP already has
+	// (HTTP 500, error code 100), so the fake does too.
+	ccpCert := ""
+	ccpUpdates := 0
+	patches.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Update", func(_ *fakeClusterControlPlanesClient, _, _, _ string, request model.ClusterControlPlane) (model.ClusterControlPlane, error) {
+		ccpUpdates++
+		if samePEMCertificate(ccpCert, *request.Certificate) {
+			return model.ClusterControlPlane{}, errors.New("nsx error code: 100, message: General error has occurred.")
+		}
+		ccpCert = *request.Certificate
+		request.Id, request.NodeId = &name, &nodeID
+		return request, nil
+	})
+
+	// First reconcile creates the PI, CCP and Secret.
+	require.NoError(t, s.CreateOrUpdateNSXServiceAccount(ctx, obj))
+	require.NotEmpty(t, attached)
+	// A stale reconcile runs the create/update path again with the same Secret.
+	for i := 0; i < 2; i++ {
+		require.NoError(t, s.CreateOrUpdateNSXServiceAccount(ctx, obj))
+	}
+	assert.Zero(t, imports, "the PI's own certificate must not be imported again")
+	assert.Equal(t, 1, ccpUpdates, "the CCP must not be updated again with its own certificate")
+	assert.True(t, IsNSXServiceAccountRealized(&obj.Status))
+}
+
+func TestNSXServiceAccountService_updatePICert_AlreadyExists(t *testing.T) {
+	subject := util.DefaultSubject
+	subject.CommonName = "update-pi-cert-test"
+	cert, _, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
+	require.NoError(t, err)
+	oldCert, _, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
+	require.NoError(t, err)
+	otherCert, _, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
+	require.NoError(t, err)
+
+	// searchHit builds a search result the way NSX returns a certificate.
+	searchHit := func(t *testing.T, id, pemData string) *data.StructValue {
+		t.Helper()
+		v, errs := common.NewConverter().ConvertToVapi(mpmodel.Certificate{Id: &id, PemEncoded: &pemData}, mpmodel.CertificateBindingType())
+		require.Empty(t, errs)
+		return v.(*data.StructValue)
+	}
+
+	const oldID, newID = "old-cert", "new-cert"
+	tests := []struct {
+		name string
+		// nsxPICertID is the certificate the PI holds in NSX, as opposed to the cached PI,
+		// which always still holds oldID.
+		nsxPICertID string
+		piGetErr    error
+		// pems maps certificate IDs to the PEM NSX holds for them.
+		pems       map[string]string
+		searchPEM  string // PEM of the search hit, "" for no hit
+		searchErr  error
+		wantErr    string
+		wantUpdate bool // the PI is switched to newID
+		wantDelete []string
+	}{
+		{
+			name:        "stale cache, PI in NSX already has the certificate",
+			nsxPICertID: newID,
+			pems:        map[string]string{oldID: oldCert, newID: cert},
+		},
+		{
+			name:        "interrupted earlier attempt, existing certificate is found and used",
+			nsxPICertID: oldID,
+			pems:        map[string]string{oldID: oldCert, newID: cert},
+			searchPEM:   cert,
+			wantUpdate:  true,
+			wantDelete:  []string{oldID},
+		},
+		{
+			name:        "certificate not found by search yet is retried",
+			nsxPICertID: oldID,
+			pems:        map[string]string{oldID: oldCert},
+			wantErr:     "will retry",
+		},
+		{
+			name:        "search hit with a different certificate is not used",
+			nsxPICertID: oldID,
+			pems:        map[string]string{oldID: oldCert},
+			searchPEM:   otherCert,
+			wantErr:     "will retry",
+		},
+		{
+			name:        "search failure is returned",
+			nsxPICertID: oldID,
+			pems:        map[string]string{oldID: oldCert},
+			searchErr:   errors.New("search failed"),
+			wantErr:     "search failed",
+		},
+		{
+			name:     "PI cannot be refreshed",
+			piGetErr: errors.New("get failed"),
+			pems:     map[string]string{oldID: oldCert},
+			wantErr:  "get failed",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &NSXServiceAccountService{Service: newFakeCommonService()}
+			s.SetUpStore()
+			name, piID, oldCertID := "pi-name", "pi1", oldID
+			pi := &mpmodel.PrincipalIdentity{Name: &name, Id: &piID, CertificateId: &oldCertID}
+			var updatedTo string
+			var deleted []string
+			patches := gomonkey.ApplyMethod(s.NSXClient.CertificatesClient, "Importcertificate", func(_ *fakeCertificatesClient, _ mpmodel.TrustObjectData) (mpmodel.CertificateList, error) {
+				return mpmodel.CertificateList{}, newMP2038Error(t)
+			})
+			defer patches.Reset()
+			patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Get", func(_ *fakePrincipalIdentitiesClient, _ string) (mpmodel.PrincipalIdentity, error) {
+				certID := tt.nsxPICertID
+				return mpmodel.PrincipalIdentity{Name: &name, Id: &piID, CertificateId: &certID, Tags: []mpmodel.Tag{{Scope: common.String(common.TagScopeNSXServiceAccountCRUID), Tag: common.String("uid1")}}}, tt.piGetErr
+			})
+			patches.ApplyMethod(s.NSXClient.CertificatesClient, "Get", func(_ *fakeCertificatesClient, id string, _ *bool, _ *string) (mpmodel.Certificate, error) {
+				pemData := tt.pems[id]
+				return mpmodel.Certificate{PemEncoded: &pemData}, nil
+			})
+			patches.ApplyMethod(s.NSXClient.MPQueryClient, "List", func(_ *fakeMPQueryClient, query string, _ *string, _ *string, _ *int64, _ *bool, _ *string) (mpmodel.SearchResponse, error) {
+				assert.Contains(t, query, "leaf_certificate_sha_256_thumbprint:\""+certificateThumbprint(cert)+"\"")
+				assert.NotContains(t, query, "resource_type", "NSX indexes an imported self-signed certificate as certificate_ca")
+				if tt.searchPEM == "" {
+					return mpmodel.SearchResponse{}, tt.searchErr
+				}
+				return mpmodel.SearchResponse{Results: []*data.StructValue{searchHit(t, newID, tt.searchPEM)}}, tt.searchErr
+			})
+			patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Updatecertificate", func(_ *fakePrincipalIdentitiesClient, req mpmodel.UpdatePrincipalIdentityCertificateRequest) (mpmodel.PrincipalIdentity, error) {
+				updatedTo = *req.CertificateId
+				return mpmodel.PrincipalIdentity{Name: &name, Id: &piID, CertificateId: req.CertificateId}, nil
+			})
+			patches.ApplyMethod(s.NSXClient.CertificatesClient, "Delete", func(_ *fakeCertificatesClient, id string) error {
+				deleted = append(deleted, id)
+				return nil
+			})
+
+			err := s.updatePICert(pi, name, cert, "uid1")
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			if tt.wantUpdate {
+				assert.Equal(t, newID, updatedTo)
+			} else {
+				assert.Empty(t, updatedTo, "the PI must not be switched")
+			}
+			assert.Equal(t, tt.wantDelete, deleted)
+			if tt.piGetErr == nil {
+				// The cache must reflect NSX after the call, not the stale PI.
+				cached := s.PrincipalIdentityStore.GetByKey(name).(*mpmodel.PrincipalIdentity)
+				want := tt.nsxPICertID
+				if tt.wantUpdate {
+					want = newID
+				}
+				assert.Equal(t, want, *cached.CertificateId)
+			}
+		})
+	}
+}
+
+// A PI that could not be switched to a freshly imported certificate must not leave that
+// certificate behind, unless NSX may have applied the switch.
+func TestNSXServiceAccountService_updatePICert_UpdateFails(t *testing.T) {
+	const oldID, newID = "old-cert", "new-cert"
+	tests := []struct {
+		name        string
+		nsxPICertID string
+		piGetErr    error
+		wantErr     bool
+		wantDelete  []string
+	}{
+		{name: "update not applied deletes the imported certificate", nsxPICertID: oldID, wantErr: true, wantDelete: []string{newID}},
+		{name: "update applied with a lost response succeeds", nsxPICertID: newID, wantDelete: []string{oldID}},
+		{name: "unknown PI state keeps the imported certificate", piGetErr: errors.New("get failed"), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &NSXServiceAccountService{Service: newFakeCommonService()}
+			s.SetUpStore()
+			name, piID, oldCertID, newCertID := "pi-name", "pi1", oldID, newID
+			pi := &mpmodel.PrincipalIdentity{Name: &name, Id: &piID, CertificateId: &oldCertID}
+			var deleted []string
+			patches := gomonkey.ApplyMethod(s.NSXClient.CertificatesClient, "Importcertificate", func(_ *fakeCertificatesClient, request mpmodel.TrustObjectData) (mpmodel.CertificateList, error) {
+				return mpmodel.CertificateList{Results: []mpmodel.Certificate{{Id: &newCertID, Description: request.Description}}}, nil
+			})
+			defer patches.Reset()
+			patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Updatecertificate", func(_ *fakePrincipalIdentitiesClient, _ mpmodel.UpdatePrincipalIdentityCertificateRequest) (mpmodel.PrincipalIdentity, error) {
+				return mpmodel.PrincipalIdentity{}, errors.New("timeout")
+			})
+			patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Get", func(_ *fakePrincipalIdentitiesClient, _ string) (mpmodel.PrincipalIdentity, error) {
+				certID := tt.nsxPICertID
+				return mpmodel.PrincipalIdentity{Name: &name, Id: &piID, CertificateId: &certID, Tags: []mpmodel.Tag{{Scope: common.String(common.TagScopeNSXServiceAccountCRUID), Tag: common.String("uid1")}}}, tt.piGetErr
+			})
+			patches.ApplyMethod(s.NSXClient.CertificatesClient, "Delete", func(_ *fakeCertificatesClient, id string) error {
+				deleted = append(deleted, id)
+				return nil
+			})
+
+			err := s.updatePICert(pi, name, "cert", "uid1")
+			if tt.wantErr {
+				require.ErrorContains(t, err, "timeout")
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantDelete, deleted)
+		})
+	}
+}
+
+func TestCertificateThumbprint(t *testing.T) {
+	subject := util.DefaultSubject
+	subject.CommonName = "thumbprint-test"
+	cert, _, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
+	require.NoError(t, err)
+	other, _, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
+	require.NoError(t, err)
+
+	t.Run("NSX format", func(t *testing.T) {
+		// NSX stores the thumbprint as upper case hex pairs separated by colons.
+		assert.Regexp(t, `^([0-9A-F]{2}:){31}[0-9A-F]{2}$`, certificateThumbprint(cert))
+	})
+	t.Run("surrounding whitespace is ignored", func(t *testing.T) {
+		assert.Equal(t, certificateThumbprint(cert), certificateThumbprint(cert+"\n"))
+	})
+	t.Run("first certificate of a chain is used", func(t *testing.T) {
+		assert.Equal(t, certificateThumbprint(cert), certificateThumbprint(cert+other))
+		assert.NotEqual(t, certificateThumbprint(cert), certificateThumbprint(other))
+	})
+	t.Run("invalid PEM", func(t *testing.T) {
+		assert.Empty(t, certificateThumbprint("not a pem"))
+	})
+}
+
+// Errors of the import other than MP2038 must be returned as they are, without looking at the PI.
+func TestNSXServiceAccountService_updatePICert_ImportErrors(t *testing.T) {
+	tests := []struct {
+		name       string
+		importResp mpmodel.CertificateList
+		importErr  error
+		wantErr    string
+	}{
+		{name: "other import error is returned unchanged", importErr: errors.New("import failed"), wantErr: "import failed"},
+		{name: "import without a certificate in the response", wantErr: "returned no certificate ID"},
+		{name: "import with a certificate without ID", importResp: mpmodel.CertificateList{Results: []mpmodel.Certificate{{}}}, wantErr: "returned no certificate ID"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &NSXServiceAccountService{Service: newFakeCommonService()}
+			s.SetUpStore()
+			name, piID, certID := "pi-name", "pi1", "old-cert"
+			pi := &mpmodel.PrincipalIdentity{Name: &name, Id: &piID, CertificateId: &certID}
+			patches := gomonkey.ApplyMethod(s.NSXClient.CertificatesClient, "Importcertificate", func(_ *fakeCertificatesClient, _ mpmodel.TrustObjectData) (mpmodel.CertificateList, error) {
+				return tt.importResp, tt.importErr
+			})
+			defer patches.Reset()
+			patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Get", func(_ *fakePrincipalIdentitiesClient, _ string) (mpmodel.PrincipalIdentity, error) {
+				t.Error("the PI must not be read when the import did not fail with MP2038")
+				return mpmodel.PrincipalIdentity{}, nil
+			})
+			patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Updatecertificate", func(_ *fakePrincipalIdentitiesClient, _ mpmodel.UpdatePrincipalIdentityCertificateRequest) (mpmodel.PrincipalIdentity, error) {
+				t.Error("the PI must not be updated")
+				return mpmodel.PrincipalIdentity{}, nil
+			})
+
+			require.ErrorContains(t, s.updatePICert(pi, name, "cert", "uid1"), tt.wantErr)
+		})
+	}
+}
+
+// A certificate that was already in NSX (found after MP2038) was not imported by this call,
+// so it must never be deleted, even when the PI cannot be switched to it. The previous
+// certificate must go once the PI uses the new one, but never when it is the same one.
+func TestNSXServiceAccountService_updatePICert_DiscoveredCertificate(t *testing.T) {
+	subject := util.DefaultSubject
+	subject.CommonName = "discovered-cert-test"
+	cert, _, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
+	require.NoError(t, err)
+	oldCert, _, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
+	require.NoError(t, err)
+
+	const oldID, foundID = "old-cert", "found-cert"
+	tests := []struct {
+		name       string
+		updateErr  error
+		foundID    string // ID the search reports for the certificate
+		pems       map[string]string
+		wantErr    bool
+		wantDelete []string
+	}{
+		{
+			name:       "update fails, discovered certificate is kept",
+			updateErr:  errors.New("update failed"),
+			foundID:    foundID,
+			pems:       map[string]string{oldID: oldCert},
+			wantErr:    true,
+			wantDelete: nil,
+		},
+		{
+			name:       "update succeeds, previous certificate is deleted",
+			foundID:    foundID,
+			pems:       map[string]string{oldID: oldCert},
+			wantDelete: []string{oldID},
+		},
+		{
+			// The PI's certificate cannot be read as the one in use, yet the search reports
+			// the PI's own ID: the certificate in use must not be deleted.
+			name:       "discovered certificate is the PI's current one",
+			foundID:    oldID,
+			pems:       map[string]string{oldID: oldCert},
+			wantDelete: nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &NSXServiceAccountService{Service: newFakeCommonService()}
+			s.SetUpStore()
+			name, piID, certID := "pi-name", "pi1", oldID
+			pi := &mpmodel.PrincipalIdentity{Name: &name, Id: &piID, CertificateId: &certID}
+			var deleted []string
+			patches := gomonkey.ApplyMethod(s.NSXClient.CertificatesClient, "Importcertificate", func(_ *fakeCertificatesClient, _ mpmodel.TrustObjectData) (mpmodel.CertificateList, error) {
+				return mpmodel.CertificateList{}, newMP2038Error(t)
+			})
+			defer patches.Reset()
+			patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Get", func(_ *fakePrincipalIdentitiesClient, _ string) (mpmodel.PrincipalIdentity, error) {
+				id := oldID // the PI stays on the previous certificate
+				return mpmodel.PrincipalIdentity{Name: &name, Id: &piID, CertificateId: &id, Tags: []mpmodel.Tag{{Scope: common.String(common.TagScopeNSXServiceAccountCRUID), Tag: common.String("uid1")}}}, nil
+			})
+			patches.ApplyMethod(s.NSXClient.CertificatesClient, "Get", func(_ *fakeCertificatesClient, id string, _ *bool, _ *string) (mpmodel.Certificate, error) {
+				pemData := tt.pems[id]
+				return mpmodel.Certificate{PemEncoded: &pemData}, nil
+			})
+			patches.ApplyMethod(s.NSXClient.MPQueryClient, "List", func(_ *fakeMPQueryClient, _ string, _ *string, _ *string, _ *int64, _ *bool, _ *string) (mpmodel.SearchResponse, error) {
+				id, pemData := tt.foundID, cert
+				v, errs := common.NewConverter().ConvertToVapi(mpmodel.Certificate{Id: &id, PemEncoded: &pemData}, mpmodel.CertificateBindingType())
+				require.Empty(t, errs)
+				return mpmodel.SearchResponse{Results: []*data.StructValue{v.(*data.StructValue)}}, nil
+			})
+			patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Updatecertificate", func(_ *fakePrincipalIdentitiesClient, req mpmodel.UpdatePrincipalIdentityCertificateRequest) (mpmodel.PrincipalIdentity, error) {
+				if tt.updateErr != nil {
+					return mpmodel.PrincipalIdentity{}, tt.updateErr
+				}
+				return mpmodel.PrincipalIdentity{Name: &name, Id: &piID, CertificateId: req.CertificateId}, nil
+			})
+			patches.ApplyMethod(s.NSXClient.CertificatesClient, "Delete", func(_ *fakeCertificatesClient, id string) error {
+				deleted = append(deleted, id)
+				return nil
+			})
+
+			err := s.updatePICert(pi, name, cert, "uid1")
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantDelete, deleted)
+		})
+	}
+}
+
+// Failing to delete the previous certificate is only logged: the PI already uses the new one.
+func TestNSXServiceAccountService_updatePICert_OldCertificateDeleteFails(t *testing.T) {
+	s := &NSXServiceAccountService{Service: newFakeCommonService()}
+	s.SetUpStore()
+	name, piID, oldID, newID := "pi-name", "pi1", "old-cert", "new-cert"
+	pi := &mpmodel.PrincipalIdentity{Name: &name, Id: &piID, CertificateId: &oldID}
+	patches := gomonkey.ApplyMethod(s.NSXClient.CertificatesClient, "Importcertificate", func(_ *fakeCertificatesClient, _ mpmodel.TrustObjectData) (mpmodel.CertificateList, error) {
+		return mpmodel.CertificateList{Results: []mpmodel.Certificate{{Id: &newID}}}, nil
+	})
+	defer patches.Reset()
+	patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Updatecertificate", func(_ *fakePrincipalIdentitiesClient, req mpmodel.UpdatePrincipalIdentityCertificateRequest) (mpmodel.PrincipalIdentity, error) {
+		return mpmodel.PrincipalIdentity{Name: &name, Id: &piID, CertificateId: req.CertificateId}, nil
+	})
+	patches.ApplyMethod(s.NSXClient.CertificatesClient, "Delete", func(_ *fakeCertificatesClient, _ string) error {
+		return errors.New("delete failed")
+	})
+
+	require.NoError(t, s.updatePICert(pi, name, "cert", "uid1"))
+	assert.Equal(t, newID, *s.PrincipalIdentityStore.GetByKey(name).(*mpmodel.PrincipalIdentity).CertificateId)
+}
+
+func TestNSXServiceAccountService_findCertificateID(t *testing.T) {
+	subject := util.DefaultSubject
+	subject.CommonName = "find-cert-test"
+	cert, _, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
+	require.NoError(t, err)
+	otherCert, _, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
+	require.NoError(t, err)
+
+	hit := func(t *testing.T, id *string, pemData *string) *data.StructValue {
+		t.Helper()
+		v, errs := common.NewConverter().ConvertToVapi(mpmodel.Certificate{Id: id, PemEncoded: pemData}, mpmodel.CertificateBindingType())
+		require.Empty(t, errs)
+		return v.(*data.StructValue)
+	}
+	str := func(v string) *string { return &v }
+	// An entity that cannot be converted to a Certificate.
+	invalid := data.NewStructValue("x", map[string]data.DataValue{"id": data.NewIntegerValue(1)})
+
+	tests := []struct {
+		name    string
+		cert    string
+		pages   []mpmodel.SearchResponse // returned in order, one per List call
+		wantID  string
+		wantErr string
+		calls   int
+	}{
+		{name: "found on the first page", cert: cert, calls: 1, wantID: "id1",
+			pages: []mpmodel.SearchResponse{{Results: []*data.StructValue{hit(t, str("id1"), &cert)}}}},
+		{name: "found on a later page", cert: cert, calls: 2, wantID: "id2",
+			pages: []mpmodel.SearchResponse{
+				{Results: []*data.StructValue{hit(t, str("other"), &otherCert)}, Cursor: str("1")},
+				{Results: []*data.StructValue{hit(t, str("id2"), &cert)}},
+			}},
+		{name: "empty cursor ends the search", cert: cert, calls: 1,
+			pages: []mpmodel.SearchResponse{{Cursor: str("")}}},
+		{name: "no results", cert: cert, calls: 1, pages: []mpmodel.SearchResponse{{}}},
+		{name: "hits without id or PEM are skipped", cert: cert, calls: 1, wantID: "id3",
+			pages: []mpmodel.SearchResponse{{Results: []*data.StructValue{
+				hit(t, nil, &cert), hit(t, str("no-pem"), nil), hit(t, str("id3"), &cert)}}}},
+		{name: "an unreadable hit does not hide a matching one", cert: cert, calls: 1, wantID: "id4",
+			pages: []mpmodel.SearchResponse{{Results: []*data.StructValue{invalid, hit(t, str("id4"), &cert)}}}},
+		{name: "same thumbprint but a different certificate is rejected", cert: cert, calls: 1,
+			pages: []mpmodel.SearchResponse{{Results: []*data.StructValue{hit(t, str("id5"), &otherCert)}}}},
+		{name: "invalid PEM", cert: "not a pem", wantErr: "invalid certificate PEM"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &NSXServiceAccountService{Service: newFakeCommonService()}
+			s.SetUpStore()
+			calls := 0
+			patches := gomonkey.ApplyMethod(s.NSXClient.MPQueryClient, "List", func(_ *fakeMPQueryClient, _ string, cursor *string, _ *string, _ *int64, _ *bool, _ *string) (mpmodel.SearchResponse, error) {
+				resp := tt.pages[calls]
+				if calls > 0 {
+					assert.NotNil(t, cursor, "the next page must be requested with the cursor")
+				}
+				calls++
+				return resp, nil
+			})
+			defer patches.Reset()
+
+			id, err := s.findCertificateID(tt.cert)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantID, id)
+			assert.Equal(t, tt.calls, calls)
+		})
+	}
+
+	t.Run("search failure is returned", func(t *testing.T) {
+		s := &NSXServiceAccountService{Service: newFakeCommonService()}
+		s.SetUpStore()
+		patches := gomonkey.ApplyMethod(s.NSXClient.MPQueryClient, "List", func(_ *fakeMPQueryClient, _ string, _ *string, _ *string, _ *int64, _ *bool, _ *string) (mpmodel.SearchResponse, error) {
+			return mpmodel.SearchResponse{}, errors.New("search failed")
+		})
+		defer patches.Reset()
+		_, err := s.findCertificateID(cert)
+		require.ErrorContains(t, err, "search failed")
+	})
+	t.Run("page overflow stops at the minimum size", func(t *testing.T) {
+		s := &NSXServiceAccountService{Service: newFakeCommonService()}
+		var sizes []int64
+		errType := vapierrors.ErrorType_SERVICE_UNAVAILABLE
+		overflow := vapierrors.ServiceUnavailable{Data: newAPIErrorData(t, 60576), ErrorType: &errType}
+		patches := gomonkey.ApplyMethod(s.NSXClient.MPQueryClient, "List", func(_ *fakeMPQueryClient, _ string, cursor *string, _ *string, pageSize *int64, _ *bool, _ *string) (mpmodel.SearchResponse, error) {
+			assert.Nil(t, cursor)
+			sizes = append(sizes, *pageSize)
+			require.LessOrEqual(t, len(sizes), 2)
+			return mpmodel.SearchResponse{}, overflow
+		})
+		defer patches.Reset()
+		_, err := s.findCertificateID(cert)
+		require.Error(t, err)
+		assert.Equal(t, []int64{50, 10}, sizes)
+	})
+}
+
+func TestNSXServiceAccountService_refreshPI(t *testing.T) {
+	t.Run("live ownership is required even when the cached PI is owned", func(t *testing.T) {
+		s := &NSXServiceAccountService{Service: newFakeCommonService()}
+		s.SetUpStore()
+		pi := &mpmodel.PrincipalIdentity{Name: common.String("pi-name"), Id: common.String("pi1"),
+			Tags: []mpmodel.Tag{{Scope: common.String(common.TagScopeNSXServiceAccountCRUID), Tag: common.String("uid1")}}}
+		require.NoError(t, s.PrincipalIdentityStore.Add(pi))
+		live := *pi
+		live.Tags = nil
+		patches := gomonkey.ApplyMethodReturn(s.NSXClient.PrincipalIdentitiesClient, "Get", live, nil)
+		defer patches.Reset()
+		_, err := s.refreshPI(pi, "uid1")
+		require.ErrorContains(t, err, "not owned")
+		assert.Same(t, pi, s.PrincipalIdentityStore.GetByKey(*pi.Name))
+	})
+	t.Run("PI without ID", func(t *testing.T) {
+		s := &NSXServiceAccountService{Service: newFakeCommonService()}
+		s.SetUpStore()
+		_, err := s.refreshPI(&mpmodel.PrincipalIdentity{}, "uid1")
+		require.ErrorContains(t, err, "no ID")
+	})
+	t.Run("response without name keeps the cached name", func(t *testing.T) {
+		s := &NSXServiceAccountService{Service: newFakeCommonService()}
+		s.SetUpStore()
+		name, piID, certID := "pi-name", "pi1", "new-cert"
+		patches := gomonkey.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Get", func(_ *fakePrincipalIdentitiesClient, _ string) (mpmodel.PrincipalIdentity, error) {
+			return mpmodel.PrincipalIdentity{Id: &piID, CertificateId: &certID, Tags: []mpmodel.Tag{{Scope: common.String(common.TagScopeNSXServiceAccountCRUID), Tag: common.String("uid1")}}}, nil
+		})
+		defer patches.Reset()
+
+		fresh, err := s.refreshPI(&mpmodel.PrincipalIdentity{Name: &name, Id: &piID}, "uid1")
+		require.NoError(t, err)
+		assert.Equal(t, name, *fresh.Name)
+		assert.Equal(t, certID, *s.PrincipalIdentityStore.GetByKey(name).(*mpmodel.PrincipalIdentity).CertificateId)
+	})
+	t.Run("Get failure is returned and the store is untouched", func(t *testing.T) {
+		s := &NSXServiceAccountService{Service: newFakeCommonService()}
+		s.SetUpStore()
+		name, piID := "pi-name", "pi1"
+		patches := gomonkey.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Get", func(_ *fakePrincipalIdentitiesClient, _ string) (mpmodel.PrincipalIdentity, error) {
+			return mpmodel.PrincipalIdentity{}, errors.New("get failed")
+		})
+		defer patches.Reset()
+
+		_, err := s.refreshPI(&mpmodel.PrincipalIdentity{Name: &name, Id: &piID}, "uid1")
+		require.ErrorContains(t, err, "get failed")
+		assert.Nil(t, s.PrincipalIdentityStore.GetByKey(name))
+	})
+}
+
+// The recovery must also work when entered through createPIAndCCP, the real caller: the
+// cached PI still holds the previous certificate although NSX already switched it.
+func TestNSXServiceAccountService_createPIAndCCP_StaleCachedPI(t *testing.T) {
+	clearCCPConnectionCapacityFull()
+	t.Cleanup(clearCCPConnectionCapacityFull)
+	subject := util.DefaultSubject
+	subject.CommonName = "stale-pi-test"
+	cert, _, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
+	require.NoError(t, err)
+	oldCert, _, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
+	require.NoError(t, err)
+
+	s := &NSXServiceAccountService{Service: newFakeCommonService()}
+	s.SetUpStore()
+	obj := newTestServiceAccount()
+	name := util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+	piID, nodeID, oldID, newID := "pi1", "clusterId1", "old-cert", "new-cert"
+	scope, uid := common.TagScopeNSXServiceAccountCRUID, string(obj.UID)
+	require.NoError(t, s.PrincipalIdentityStore.Add(&mpmodel.PrincipalIdentity{Name: &name, Id: &piID, CertificateId: &oldID,
+		Tags: []mpmodel.Tag{{Scope: &scope, Tag: &uid}}}))
+	// The CCP already has the certificate, so only the PI is in question.
+	require.NoError(t, s.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{Id: &name, NodeId: &nodeID, Certificate: &cert,
+		Tags: []model.Tag{{Scope: &scope, Tag: &uid}}}))
+
+	patches := gomonkey.ApplyMethod(s.NSXClient.CertificatesClient, "Importcertificate", func(_ *fakeCertificatesClient, _ mpmodel.TrustObjectData) (mpmodel.CertificateList, error) {
+		return mpmodel.CertificateList{}, newMP2038Error(t)
+	})
+	defer patches.Reset()
+	patches.ApplyMethod(s.NSXClient.CertificatesClient, "Get", func(_ *fakeCertificatesClient, id string, _ *bool, _ *string) (mpmodel.Certificate, error) {
+		pemData := oldCert
+		if id == newID {
+			pemData = cert
+		}
+		return mpmodel.Certificate{PemEncoded: &pemData}, nil
+	})
+	patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Get", func(_ *fakePrincipalIdentitiesClient, _ string) (mpmodel.PrincipalIdentity, error) {
+		id := newID
+		return mpmodel.PrincipalIdentity{Name: &name, Id: &piID, CertificateId: &id, Tags: []mpmodel.Tag{{Scope: &scope, Tag: &uid}}}, nil
+	})
+	patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Updatecertificate", func(_ *fakePrincipalIdentitiesClient, _ mpmodel.UpdatePrincipalIdentityCertificateRequest) (mpmodel.PrincipalIdentity, error) {
+		t.Error("the PI already has the certificate in NSX and must not be updated")
+		return mpmodel.PrincipalIdentity{}, nil
+	})
+
+	gotNodeID, err := s.createPIAndCCP(name, "/vpc", cert, &nodeID, obj)
+	require.NoError(t, err)
+	assert.Equal(t, nodeID, gotNodeID)
+	assert.Equal(t, newID, *s.PrincipalIdentityStore.GetByKey(name).(*mpmodel.PrincipalIdentity).CertificateId, "the cache must be refreshed from NSX")
+}
+
+// When the PI's current certificate cannot be read from NSX, createPIAndCCP must not
+// guess: a failed lookup is retried, while a certificate that is gone from NSX is not the
+// Secret's and is imported as before.
+func TestNSXServiceAccountService_createPIAndCCP_PICertificateLookup(t *testing.T) {
+	tests := []struct {
+		name    string
+		getErr  func(t *testing.T) error
+		wantErr string
+	}{
+		{
+			name:    "lookup failure is returned for retry",
+			getErr:  func(*testing.T) error { return errors.New("get failed") },
+			wantErr: "get failed",
+		},
+		{
+			// A cached CertificateId goes stale e.g. after an NSX restore.
+			name:   "stale CertificateId imports the certificate",
+			getErr: newNotFoundError,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearCCPConnectionCapacityFull()
+			t.Cleanup(clearCCPConnectionCapacityFull)
+			s := &NSXServiceAccountService{Service: newFakeCommonService()}
+			s.SetUpStore()
+			obj := newTestServiceAccount()
+			captured := mockServiceAccountNSX(t, s, obj, true)
+			name := util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+			// Give the stored PI a certificate so that it has to be looked up in NSX.
+			certID := "cert1"
+			s.PrincipalIdentityStore.GetByKey(name).(*mpmodel.PrincipalIdentity).CertificateId = &certID
+			patches := gomonkey.ApplyMethod(s.NSXClient.CertificatesClient, "Get", func(_ *fakeCertificatesClient, _ string, _ *bool, _ *string) (mpmodel.Certificate, error) {
+				return mpmodel.Certificate{}, tt.getErr(t)
+			})
+			defer patches.Reset()
+
+			_, err := s.createPIAndCCP(name, "/vpc", "cert", nil, obj)
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+				assert.Empty(t, captured.pi, "a failed lookup must not turn into a blind import")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "cert", captured.pi, "the certificate must still be imported for the PI")
+			assert.Equal(t, "cert", captured.ccp)
+		})
+	}
+}
+
+// createPIAndCCP must only write the CCP when its certificate changes: NSX rejects an
+// update carrying the certificate the CCP already has.
+func TestNSXServiceAccountService_createPIAndCCP_CCPCertificate(t *testing.T) {
+	subject := util.DefaultSubject
+	subject.CommonName = "ccp-cert-test"
+	cert, _, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
+	require.NoError(t, err)
+	otherCert, _, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
+	require.NoError(t, err)
+
+	reformattedCert := "\n" + strings.ReplaceAll(cert, "\n", "\r\n")
+
+	tests := []struct {
+		name       string
+		storedCert *string
+		wantUpdate bool
+	}{
+		{name: "same certificate skips the update", storedCert: &cert},
+		{name: "same certificate in different formatting skips the update", storedCert: &reformattedCert},
+		{name: "different certificate updates the CCP", storedCert: &otherCert, wantUpdate: true},
+		{name: "unknown certificate updates the CCP", wantUpdate: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearCCPConnectionCapacityFull()
+			t.Cleanup(clearCCPConnectionCapacityFull)
+			s := &NSXServiceAccountService{Service: newFakeCommonService()}
+			s.SetUpStore()
+			obj := newTestServiceAccount()
+			name := util.NormalizeId(s.getClusterName(string(obj.UID), obj.Namespace, obj.Name))
+			piID, certID, nodeID := "pi1", "cert1", "clusterId1"
+			scope, uid := common.TagScopeNSXServiceAccountCRUID, string(obj.UID)
+			// The PI already holds the certificate, so only the CCP is under test.
+			require.NoError(t, s.PrincipalIdentityStore.Add(&mpmodel.PrincipalIdentity{Name: &name, Id: &piID, CertificateId: &certID,
+				Tags: []mpmodel.Tag{{Scope: &scope, Tag: &uid}}}))
+			require.NoError(t, s.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{Id: &name, NodeId: &nodeID, Certificate: tt.storedCert,
+				Tags: []model.Tag{{Scope: &scope, Tag: &uid}}}))
+			patches := gomonkey.ApplyMethod(s.NSXClient.CertificatesClient, "Get", func(_ *fakeCertificatesClient, _ string, _ *bool, _ *string) (mpmodel.Certificate, error) {
+				return mpmodel.Certificate{PemEncoded: &cert}, nil
+			})
+			defer patches.Reset()
+			updates := 0
+			patches.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Update", func(_ *fakeClusterControlPlanesClient, _, _, _ string, request model.ClusterControlPlane) (model.ClusterControlPlane, error) {
+				updates++
+				// NSX may omit the certificate from the response.
+				request.Certificate = nil
+				return request, nil
+			})
+
+			gotNodeID, err := s.createPIAndCCP(name, "/vpc", cert, nil, obj)
+			require.NoError(t, err)
+			assert.Equal(t, nodeID, gotNodeID)
+			assert.Equal(t, tt.wantUpdate, updates == 1)
+
+			// Whatever happened, the cache must now know the CCP has the certificate,
+			// so the next reconcile does not write it again.
+			stored := s.ClusterControlPlaneStore.GetByKey(name).(*model.ClusterControlPlane)
+			require.NotNil(t, stored.Certificate)
+			assert.True(t, samePEMCertificate(*stored.Certificate, cert))
+			_, err = s.createPIAndCCP(name, "/vpc", cert, nil, obj)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantUpdate, updates == 1, "a repeated call must not update the CCP again")
+		})
+	}
+}
+
+// Every CCP write, including a rotation, must leave the written certificate in the cache
+// even when NSX omits it from the response, so that a later reconcile skips rewriting it.
+func TestNSXServiceAccountService_updateClusterControlPlane_CachesCertificate(t *testing.T) {
+	s := &NSXServiceAccountService{Service: newFakeCommonService()}
+	s.SetUpStore()
+	name, cert := "ccp1", "written-cert"
+	patches := gomonkey.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Update", func(_ *fakeClusterControlPlanesClient, _, _, _ string, request model.ClusterControlPlane) (model.ClusterControlPlane, error) {
+		request.Certificate = nil
+		return request, nil
+	})
+	defer patches.Reset()
+
+	updated, err := s.updateClusterControlPlane(name, model.ClusterControlPlane{Id: &name, Certificate: &cert})
+	require.NoError(t, err)
+	require.NotNil(t, updated.Certificate)
+	assert.Equal(t, cert, *updated.Certificate)
+	stored, ok := s.ClusterControlPlaneStore.GetByKey(name).(*model.ClusterControlPlane)
+	require.True(t, ok)
+	require.NotNil(t, stored.Certificate)
+	assert.Equal(t, cert, *stored.Certificate)
 }

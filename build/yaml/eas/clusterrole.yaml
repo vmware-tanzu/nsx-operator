@@ -8,11 +8,16 @@ rules:
   resources:
   - vpcipaddressusages
   - ipblockusages
+  - vpcserviceprofiles
+  - subnetstatuses
+  - subnetippools
   verbs: ["get", "list"]
 - apiGroups: ["eas.nsx.vmware.com"]
   resources:
-  - subnetippools
+  - subnetippools/ipallocations
   - subnetdhcpserverstats
+  - subnetdhcpserverleases
+  - vpcipblockallocationstates
   verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

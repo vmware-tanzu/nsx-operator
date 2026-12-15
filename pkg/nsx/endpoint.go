@@ -79,7 +79,7 @@ const (
 
 // NewEndpoint creates an endpoint.
 func NewEndpoint(url string, client *http.Client, noBClient *http.Client, r ratelimiter.RateLimiter, tokenProvider auth.TokenProvider) (*Endpoint, error) {
-	host, scheme, err := parseURL(url)
+	host, scheme, err := ParseEndpointURL(url)
 	if err != nil {
 		return &Endpoint{}, err
 	}
@@ -93,9 +93,11 @@ func NewEndpoint(url string, client *http.Client, noBClient *http.Client, r rate
 	return &ep, nil
 }
 
-func parseURL(u string) (string, string, error) {
+// ParseEndpointURL returns the host (including any explicit port) and scheme of an NSX endpoint.
+func ParseEndpointURL(u string) (string, string, error) {
 	// TODO: doesn't handle invalid url, check if needs to add valid.
-	if !strings.HasPrefix(u, "http") {
+	u = strings.TrimSpace(u)
+	if !strings.Contains(u, "://") {
 		u = "https://" + u
 	}
 	ur, err := url.Parse(u)

@@ -33,15 +33,15 @@ func TestIpBlockRangesSummary(t *testing.T) {
 }
 
 func TestSubnetIPPoolsSummary(t *testing.T) {
-	assert.Equal(t, "<none>", subnetIPPoolsSummary(&easv1alpha1.SubnetIPPools{}))
+	assert.Equal(t, "<none>", subnetIPPoolsSummary(&easv1alpha1.SubnetIPPool{}))
 
-	pools := &easv1alpha1.SubnetIPPools{
+	pools := &easv1alpha1.SubnetIPPool{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "id1",
 			Namespace: "ns",
 		},
 		IPAddressType: "IPv4",
-		PoolUsage: &easv1alpha1.PoolUsage{
+		PoolUsage: &easv1alpha1.IPPoolUsage{
 			AvailableIPs: 7,
 		},
 	}

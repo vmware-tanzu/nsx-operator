@@ -54,9 +54,8 @@ func InitializeService(service servicecommon.Service) (*BindingService, error) {
 	wg.Add(1)
 	go service.InitializeResourceStore(&wg, fatalErrors, ResourceTypeSubnetConnectionBindingMap, nil, bindingService.BindingStore)
 	wg.Wait()
-
-	if len(fatalErrors) > 0 {
-		err := <-fatalErrors
+	close(fatalErrors)
+	for err := range fatalErrors {
 		return bindingService, err
 	}
 
@@ -142,6 +141,12 @@ func (s *BindingService) createOrUpdateBindingMapInternal(
 			toDelBindingMap.MarkedForDelete = Bool(true)
 			updatedBindingMaps = append(updatedBindingMaps, &toDelBindingMap)
 		}
+	}
+
+	// Skip the NSX PATCH and realization check when there is nothing to create,
+	// update, or delete.
+	if len(updatedBindingMaps) == 0 {
+		return nil
 	}
 
 	if err := s.Apply(subnetPath, updatedBindingMaps); err != nil {

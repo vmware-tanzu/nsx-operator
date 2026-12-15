@@ -18,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/controllers/common"
@@ -38,10 +39,11 @@ const readyConditionType = "Ready"
 // ServiceEndpointReconciler reconciles a ServiceEndpoint object
 type ServiceEndpointReconciler struct {
 	client.Client
-	Scheme        *apimachineryruntime.Scheme
-	Service       *serviceendpoint.ServiceEndpointService
-	Recorder      record.EventRecorder
-	StatusUpdater common.StatusUpdater
+	VPCEndpointService VPCEndpointUsageChecker
+	Scheme             *apimachineryruntime.Scheme
+	Service            *serviceendpoint.ServiceEndpointService
+	Recorder           record.EventRecorder
+	StatusUpdater      common.StatusUpdater
 }
 
 func setReadyStatusFalse(k8sClient client.Client, ctx context.Context, obj client.Object, transitionTime metav1.Time, err error, _ ...interface{}) {
@@ -170,21 +172,33 @@ func (r *ServiceEndpointReconciler) RestoreReconcile() error {
 	return nil
 }
 
-func (r *ServiceEndpointReconciler) StartController(mgr ctrl.Manager, _ webhook.Server) error {
+func (r *ServiceEndpointReconciler) StartController(mgr ctrl.Manager, hookServer webhook.Server) error {
 	if err := r.setupWithManager(mgr); err != nil {
 		log.Error(err, "Failed to create serviceendpoint controller")
 		return err
+	}
+	if hookServer != nil {
+		hookServer.Register("/validate-crd-nsx-vmware-com-v1alpha1-serviceendpoint",
+			&webhook.Admission{
+				Handler: &ServiceEndpointValidator{
+					Client:             mgr.GetClient(),
+					Service:            r.Service,
+					VPCEndpointService: r.VPCEndpointService,
+					decoder:            admission.NewDecoder(mgr.GetScheme()),
+				},
+			})
 	}
 	go common.GenericGarbageCollector(make(chan bool), servicecommon.GCInterval, r.CollectGarbage)
 	return nil
 }
 
-func NewServiceEndpointReconciler(mgr ctrl.Manager, serviceEndpointService *serviceendpoint.ServiceEndpointService) *ServiceEndpointReconciler {
+func NewServiceEndpointReconciler(mgr ctrl.Manager, serviceEndpointService *serviceendpoint.ServiceEndpointService, vpcEndpointService VPCEndpointUsageChecker) *ServiceEndpointReconciler {
 	reconciler := &ServiceEndpointReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Service:  serviceEndpointService,
-		Recorder: mgr.GetEventRecorderFor("serviceendpoint-controller"), //nolint:staticcheck // record.EventRecorder; StatusUpdater not on events.EventRecorder yet
+		Client:             mgr.GetClient(),
+		Scheme:             mgr.GetScheme(),
+		Service:            serviceEndpointService,
+		VPCEndpointService: vpcEndpointService,
+		Recorder:           mgr.GetEventRecorderFor("serviceendpoint-controller"), //nolint:staticcheck // record.EventRecorder; StatusUpdater not on events.EventRecorder yet
 	}
 	reconciler.StatusUpdater = common.NewStatusUpdater(reconciler.Client, reconciler.Service.NSXConfig, reconciler.Recorder, common.MetricResTypeServiceEndpoint, "ServiceEndpoint", "ServiceEndpoint")
 	return reconciler

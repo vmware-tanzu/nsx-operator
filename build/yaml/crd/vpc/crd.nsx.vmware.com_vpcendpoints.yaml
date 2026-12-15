@@ -46,6 +46,8 @@ spec:
               ipAllocationName:
                 description: IPAllocationName defines the IPAddressAllocation CR name
                   that supplies the IP of VPC endpoint.
+                maxLength: 253
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                 type: string
                 x-kubernetes-validations:
                 - message: Value is immutable
@@ -122,6 +124,8 @@ spec:
                   type: object
                 type: array
             type: object
+        required:
+        - spec
         type: object
     served: true
     storage: true

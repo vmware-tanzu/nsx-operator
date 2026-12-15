@@ -191,40 +191,43 @@ func (client *Client) WaitForCompletion(ctx context.Context, workflowID, expecte
 		if err := ValidateTargetScope(workflowStatus, expectedVPCPath); err != nil {
 			return workflowStatus, err
 		}
-		// NSX may still expose the previous phase's execution and resource states
-		// immediately after the desired state has been advanced.
-		if ptr.Deref(workflowStatus.DesiredState, "") != expectedState {
-			select {
-			case <-ctx.Done():
-				return workflowStatus, ctx.Err()
-			case <-ticker.C:
-				continue
-			}
-		}
-		complete, err := resourcesComplete(workflowStatus, expectedState)
-		if err != nil {
+		complete, err := PhaseComplete(workflowStatus, expectedState)
+		if err != nil || complete {
 			return workflowStatus, err
-		}
-		if (expectedState == DesiredStateValidation || expectedState == DesiredStatePlan || expectedState == DesiredStateRollbackConversion) &&
-			(workflowStatus.WorkflowState == nil || workflowStatus.WorkflowState.MigrationStatus == nil || len(workflowStatus.WorkflowState.MigrationStatus.NsxObject) == 0) {
-			complete = true
-		}
-		switch strings.ToUpper(workflowExecutionStatus(workflowStatus)) {
-		case "FAILED", "ERROR":
-			return workflowStatus, fmt.Errorf("NSX workflow %q failed", workflowID)
-		case "SUCCESS":
-			if ptr.Deref(workflowStatus.DesiredState, "") == expectedState && complete {
-				return workflowStatus, nil
-			}
-		case "PENDING", "IN_PROGRESS", "RUNNING", "":
-		default:
-			return workflowStatus, fmt.Errorf("NSX workflow %q has unknown status %q", workflowID, workflowExecutionStatus(workflowStatus))
 		}
 		select {
 		case <-ctx.Done():
 			return workflowStatus, ctx.Err()
 		case <-ticker.C:
 		}
+	}
+}
+
+// PhaseComplete checks one observation so a reconciler can requeue while NSX
+// completes the requested phase and realizes its resources.
+func PhaseComplete(workflow model.DvpgToSubnetWorkflow, expectedState DesiredState) (bool, error) {
+	if ptr.Deref(workflow.DesiredState, "") != expectedState {
+		return false, nil
+	}
+	complete, err := resourcesComplete(workflow, expectedState)
+	if err != nil {
+		return false, err
+	}
+	switch state := workflowExecutionStatus(workflow); strings.ToUpper(state) {
+	case "SUCCESS":
+		switch expectedState {
+		case DesiredStateValidation, DesiredStatePlan, DesiredStateRollbackConversion:
+			if workflow.WorkflowState.MigrationStatus == nil || len(workflow.WorkflowState.MigrationStatus.NsxObject) == 0 {
+				return true, nil
+			}
+		}
+		return complete, nil
+	case "PENDING", "IN_PROGRESS", "RUNNING", "":
+		return false, nil
+	case "FAILED", "ERROR":
+		return false, fmt.Errorf("NSX workflow %q failed", ptr.Deref(workflow.Id, ""))
+	default:
+		return false, fmt.Errorf("NSX workflow %q has unknown status %q", ptr.Deref(workflow.Id, ""), state)
 	}
 }
 

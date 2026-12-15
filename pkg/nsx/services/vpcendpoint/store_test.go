@@ -53,3 +53,36 @@ func TestVPCEndpointStoreApply(t *testing.T) {
 	assert.NoError(t, store.Apply(obj))
 	assert.Nil(t, store.GetByKey("vpcep-1"))
 }
+
+func TestIsServiceEndpointUsed(t *testing.T) {
+	service := &VPCEndpointService{VPCEndpointStore: buildVPCEndpointStore()}
+	id := "ve-1"
+	sePath := "/orgs/default/projects/proj/vpcs/vpc-1/vpc-service-endpoints/se-1"
+	assert.NoError(t, service.VPCEndpointStore.Apply(&model.VpcEndpoint{Id: &id, VpcServiceEndpoint: &sePath}))
+	assert.NoError(t, service.VPCEndpointStore.Apply(&model.VpcEndpoint{Id: String("ve-2")}))
+
+	assert.True(t, service.IsServiceEndpointUsed(sePath))
+	assert.False(t, service.IsServiceEndpointUsed("/orgs/default/projects/proj/vpcs/vpc-2/vpc-service-endpoints/se-1"))
+
+	_, err := indexByServiceEndpointPath("bad")
+	assert.Error(t, err)
+}
+
+func TestIsServiceEndpointUsed_MultipleConsumers(t *testing.T) {
+	service := &VPCEndpointService{VPCEndpointStore: buildVPCEndpointStore()}
+	sePath := "/orgs/default/projects/proj/vpcs/vpc-1/vpc-service-endpoints/se-1"
+	ve1 := &model.VpcEndpoint{Id: String("ve-1"), VpcServiceEndpoint: &sePath}
+	ve2 := &model.VpcEndpoint{Id: String("ve-2"), VpcServiceEndpoint: &sePath}
+	assert.NoError(t, service.VPCEndpointStore.Apply(ve1))
+	assert.NoError(t, service.VPCEndpointStore.Apply(ve2))
+	assert.True(t, service.IsServiceEndpointUsed(sePath))
+
+	deleted := true
+	ve1.MarkedForDelete = &deleted
+	assert.NoError(t, service.VPCEndpointStore.Apply(ve1))
+	assert.True(t, service.IsServiceEndpointUsed(sePath))
+
+	ve2.MarkedForDelete = &deleted
+	assert.NoError(t, service.VPCEndpointStore.Apply(ve2))
+	assert.False(t, service.IsServiceEndpointUsed(sePath))
+}

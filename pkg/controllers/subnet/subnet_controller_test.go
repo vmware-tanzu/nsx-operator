@@ -1722,7 +1722,7 @@ func (c *portConfigCreateFailureClient) Create(ctx context.Context, obj client.O
 }
 
 func TestOnDemandPortConfigFailureRetries(t *testing.T) {
-	for _, failure := range []string{"NSX List", "NSX List NotFound", "Kubernetes Create"} {
+	for _, failure := range []string{"NSX List", "NSX List InternalServerError", "Kubernetes Create"} {
 		for _, throughCaller := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/caller=%t", failure, throughCaller), func(t *testing.T) {
 				ctx := context.Background()
@@ -1737,8 +1737,8 @@ func TestOnDemandPortConfigFailureRetries(t *testing.T) {
 				writeClient := &portConfigCreateFailureClient{Client: r.Client}
 				r.Client = writeClient
 				sourceErr := errors.New("temporary PortConfig synchronization failure")
-				if failure == "NSX List NotFound" {
-					sourceErr = nsxutil.CreateResourceNotFound("manager", "list PortSettings")
+				if failure == "NSX List InternalServerError" {
+					sourceErr = nsxutil.NewNSXApiError(&model.ApiError{}, apierrors.ErrorType_INTERNAL_SERVER_ERROR)
 				}
 				var listErr error
 				if failure != "Kubernetes Create" {
@@ -2002,4 +2002,23 @@ func TestSubnetReconciler_updateSubnetStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNetworkMigrationDisabledSubnetKeepsLegacyPath(t *testing.T) {
+	subnetCR := &v1alpha1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: "subnet", Namespace: "ordinary-vpc"}}
+	r := createFakeSubnetReconciler([]client.Object{subnetCR})
+	patches := gomonkey.ApplyFunc(common2.CanReconcileSubnetResource, func(context.Context, client.Reader, client.Object) (bool, error) {
+		t.Error("disabled migration entered resource admission")
+		return true, nil
+	})
+	defer patches.Reset()
+	reachedLegacyLookup := false
+	patches.ApplyMethod(r.VPCService, "ListVPCInfo", func(*vpc.VPCService, string) []common.VPCResourceInfo {
+		reachedLegacyLookup = true
+		return nil
+	})
+	result, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(subnetCR)})
+	assert.NoError(t, err)
+	assert.Equal(t, ResultRequeueAfter10sec, result)
+	assert.True(t, reachedLegacyLookup, "ordinary Subnet reconciliation must still reach its original VPC lookup")
 }

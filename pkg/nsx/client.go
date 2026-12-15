@@ -23,6 +23,9 @@ import (
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt-mp/nsx/trust_management/principal_identities"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra"
 	infra_ip_blocks "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/ip_blocks"
+	infra_segments "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/segments"
+	segment_ports "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/segments/ports"
+	infra_shares "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/shares"
 
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/domains"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/domains/security_policies"
@@ -40,6 +43,7 @@ import (
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/vpcs/subnets/dhcp_server_config"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/vpcs/subnets/ip_pools"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/vpcs/subnets/ports"
+	subnet_state "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/vpcs/subnets/state"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/vpcs/vpc_endpoints"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/vpcs/vpc_service_endpoints"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/search"
@@ -119,11 +123,16 @@ type Client struct {
 	VpcGroupClient                     vpcs.GroupsClient
 	PortClient                         subnets.PortsClient
 	PortStateClient                    ports.StateClient
+	SegmentsClient                     infra.SegmentsClient
+	SegmentPortsClient                 infra_segments.PortsClient
+	SegmentPortStateClient             segment_ports.StateClient
 	IPPoolClient                       subnets.IpPoolsClient
 	IPAllocationClient                 ip_pools.IpAllocationsClient
 	DhcpServerConfigStatsClient        dhcp_server_config.StatsClient
+	SubnetDHCPServerLeasesClient       subnet_state.DhcpServerLeasesClient
 	IPAddressUsageClient               vpcs.IpAddressUsageClient
 	VPCIPBlockUsageClient              vpc_ip_blocks.UsageClient
+	VPCIPBlockAllocationStateClient    vpc_ip_blocks.AllocationStateClient
 	InfraIPBlockUsageClient            infra_ip_blocks.UsageClient
 	SubnetsClient                      vpcs.SubnetsClient
 	IPAddressAllocationClient          vpcs.IpAddressAllocationsClient
@@ -142,6 +151,7 @@ type Client struct {
 	TransitGatewayAttachmentClient     transit_gateways.AttachmentsClient
 	TransitGatewayStateClient          transit_gateways.StateClient
 	ShareClient                        infra.SharesClient
+	SharedResourceClient               infra_shares.ResourcesClient
 	LbAppProfileClient                 infra.LbAppProfilesClient
 	LbPersistenceProfilesClient        infra.LbPersistenceProfilesClient
 	LbMonitorProfilesClient            infra.LbMonitorProfilesClient
@@ -285,11 +295,16 @@ func NewClient(cf *config.NSXOperatorConfig) (*Client, error) {
 	vpcGroupClient := vpcs.NewGroupsClient(connector)
 	portClient := subnets.NewPortsClient(connectorAllowOverwrite)
 	portStateClient := ports.NewStateClient(connector)
+	segmentsClient := infra.NewSegmentsClient(connector)
+	segmentPortsClient := infra_segments.NewPortsClient(connectorAllowOverwrite)
+	segmentPortStateClient := segment_ports.NewStateClient(connector)
 	ipPoolClient := subnets.NewIpPoolsClient(connector)
 	ipAllocationClient := ip_pools.NewIpAllocationsClient(connector)
 	statsClient := dhcp_server_config.NewStatsClient(connector)
+	subnetDHCPServerLeasesClient := subnet_state.NewDhcpServerLeasesClient(connector)
 	ipAddressUsageClient := vpcs.NewIpAddressUsageClient(connector)
 	vpcIpBlockUsageClient := vpc_ip_blocks.NewUsageClient(connector)
+	vpcIPBlockAllocationStateClient := vpc_ip_blocks.NewAllocationStateClient(connector)
 	infraIPBlockUsageClient := infra_ip_blocks.NewUsageClient(connector)
 	subnetsClient := vpcs.NewSubnetsClient(connector)
 	subnetStatusClient := subnets.NewStatusClient(connector)
@@ -371,11 +386,16 @@ func NewClient(cf *config.NSXOperatorConfig) (*Client, error) {
 		ProjectIpv6NdraProfileClient:       projectIpv6NdraProfileClient,
 		IPBlockClient:                      ipBlockClient,
 		InfraIPBlockClient:                 infraIPBlockClient,
+		ShareClient:                        infra.NewSharesClient(connector),
+		SharedResourceClient:               infra_shares.NewResourcesClient(connector),
 		StaticRouteClient:                  staticRouteClient,
 		NATRuleClient:                      natRulesClient,
 		VpcGroupClient:                     vpcGroupClient,
 		PortClient:                         portClient,
 		PortStateClient:                    portStateClient,
+		SegmentsClient:                     segmentsClient,
+		SegmentPortsClient:                 segmentPortsClient,
+		SegmentPortStateClient:             segmentPortStateClient,
 		SubnetStatusClient:                 subnetStatusClient,
 		VPCSecurityClient:                  vpcSecurityClient,
 		VPCRuleClient:                      vpcRuleClient,
@@ -389,8 +409,10 @@ func NewClient(cf *config.NSXOperatorConfig) (*Client, error) {
 		IPPoolClient:                       ipPoolClient,
 		IPAllocationClient:                 ipAllocationClient,
 		DhcpServerConfigStatsClient:        statsClient,
+		SubnetDHCPServerLeasesClient:       subnetDHCPServerLeasesClient,
 		IPAddressUsageClient:               ipAddressUsageClient,
 		VPCIPBlockUsageClient:              vpcIpBlockUsageClient,
+		VPCIPBlockAllocationStateClient:    vpcIPBlockAllocationStateClient,
 		InfraIPBlockUsageClient:            infraIPBlockUsageClient,
 		SubnetsClient:                      subnetsClient,
 		IPAddressAllocationClient:          ipAddressAllocationClient,

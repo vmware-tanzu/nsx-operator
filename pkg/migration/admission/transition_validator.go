@@ -7,6 +7,7 @@ package admission
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -18,6 +19,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/namespaces"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/transition"
 )
 
 const TransitionValidationPath = "/validate-migration-transition"
@@ -44,6 +47,8 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 	var currentUID types.UID
 	isNamespace := false
 	hasAcceptedSNATAllocation := false
+	rollbackComplete := false
+	var namespaceNames []string
 	switch req.Resource.Resource {
 	case "controlplanenetworktransitions":
 		var oldObj, newObj api.ControlPlaneNetworkTransition
@@ -62,8 +67,10 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 			return admission.Errored(http.StatusBadRequest, err)
 		}
 		oldAction, newAction, oldGeneration, currentUID = oldObj.Spec.Action, newObj.Spec.Action, oldObj.Generation, oldObj.UID
+		namespaceNames = newObj.Spec.Namespaces
 		if oldObj.Status != nil {
 			status = &oldObj.Status.TransitionStatus
+			rollbackComplete = oldObj.Status.RollbackComplete
 		}
 	default:
 		return admission.Errored(http.StatusBadRequest, fmt.Errorf("unexpected migration resource %q", req.Resource.Resource))
@@ -79,7 +86,15 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 			return admission.Denied("Resolve the requested migration action before deleting the transition")
 		}
 		if status.LastAction == api.ActionEvaluate {
-			if !currentSuccessfulCheckpoint(status, oldGeneration, api.ActionEvaluate) || len(status.RequiredInputs) != 0 || hasAcceptedSNATAllocation {
+			if hasAcceptedSNATAllocation {
+				return admission.Denied("Resolve the unfinished Evaluate or accepted reservation before deleting the transition")
+			}
+			if status.Phase == api.PhaseEvaluationFailed && status.ActionState != api.ActionStateRunning {
+				// The Evaluate finalizer cleans up tracked workflows and
+				// unaccepted allocations after deletion is requested.
+				return admission.Allowed("deleting after failed Evaluate with no accepted SNAT reservation")
+			}
+			if !currentSuccessfulCheckpoint(status, oldGeneration, api.ActionEvaluate) || len(status.RequiredInputs) != 0 {
 				return admission.Denied("Resolve the unfinished Evaluate or accepted reservation before deleting the transition")
 			}
 			return admission.Allowed("current Evaluate completed without an accepted reservation")
@@ -91,7 +106,7 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 			if status.LastAction == api.ActionCommit && status.IrreversibleAction == string(api.ActionCommit) && status.Phase == api.PhaseCommitted {
 				return admission.Allowed("namespace batch is committed")
 			}
-			if status.LastAction == api.ActionRollback && status.IrreversibleAction == "" && status.Phase == api.PhaseRolledBack {
+			if status.LastAction == api.ActionRollback && rollbackComplete && status.IrreversibleAction == "" && status.Phase == api.PhaseRolledBack {
 				return admission.Allowed("namespace batch is fully rolled back")
 			}
 			return admission.Denied("Namespace inputs remain protected until the batch is committed or fully rolled back")
@@ -104,6 +119,14 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 	if req.Operation == admissionv1.Create {
 		if newAction != api.ActionEvaluate {
 			return admission.Denied("A transition must start with Evaluate")
+		}
+		if isNamespace && len(namespaceNames) != 0 {
+			if v.Reader == nil {
+				return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("namespace lifecycle reader is not configured"))
+			}
+			if response := validateNamespaceMembers(ctx, v.Reader, namespaceNames); response != nil {
+				return *response
+			}
 		}
 		return admission.Allowed("new transition starts with Evaluate")
 	}
@@ -123,6 +146,11 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 			return admission.Errored(http.StatusBadRequest, fmt.Errorf("the existing migration transition has no UID"))
 		}
 		if isNamespace {
+			if len(namespaceNames) != 0 {
+				if response := validateNamespaceMembers(ctx, v.Reader, namespaceNames); response != nil {
+					return *response
+				}
+			}
 			complete, err := stageOneComplete(ctx, v.Reader)
 			if err != nil {
 				return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("checking Stage 1 migration completion: %w", err))
@@ -136,7 +164,7 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 			return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("checking active migration Execute requests: %w", err))
 		}
 		if conflict != "" {
-			return admission.Denied(fmt.Sprintf("Migration transition %s is already using Execute; wait for it to reach a terminal phase", conflict))
+			return admission.Denied(fmt.Sprintf("Migration transition %s still holds the migration slot", conflict))
 		}
 		return admission.Allowed("current Evaluate succeeded")
 	}
@@ -146,6 +174,22 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 		status.IrreversibleAction == "" &&
 		(status.ActionState == api.ActionStateRunning || status.ActionState == api.ActionStateFailed || status.ActionState == api.ActionStateSucceeded) {
 		return admission.Allowed("namespace Execute may be rolled back before Commit")
+	}
+	if oldAction == api.ActionCommit && newAction == api.ActionRollback && isNamespace && status != nil &&
+		status.IrreversibleAction == "" && oldGeneration > 1 {
+		commitPreflight := status.LastAction == api.ActionCommit && status.ActionGeneration == oldGeneration &&
+			status.ObservedGeneration == oldGeneration &&
+			(status.ActionState == api.ActionStateRunning || status.ActionState == api.ActionStateFailed)
+		// Commit may be queued or Blocked before the engine records its
+		// checkpoint. The immediately preceding successful Execute still owns
+		// the batch, even if the controller observed the Commit generation.
+		commitRequested := status.LastAction == api.ActionExecute && status.ActionState == api.ActionStateSucceeded &&
+			status.ActionGeneration == oldGeneration-1 &&
+			(status.ObservedGeneration == oldGeneration-1 || status.ObservedGeneration == oldGeneration) &&
+			(status.Phase == api.PhaseCompleted || status.Phase == api.PhaseBlocked)
+		if commitPreflight || commitRequested {
+			return admission.Allowed("namespace Commit may be rolled back before its irreversible checkpoint")
+		}
 	}
 	if oldAction == api.ActionExecute && newAction == api.ActionCommit && isNamespace {
 		if currentSuccessfulCheckpoint(status, oldGeneration, api.ActionExecute) && status.Phase == api.PhaseCompleted && status.IrreversibleAction == "" {
@@ -158,10 +202,10 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 		}
 	}
 	if oldAction == api.ActionRollback && newAction == api.ActionEvaluate && isNamespace {
-		if currentSuccessfulCheckpoint(status, oldGeneration, api.ActionRollback) && status.Phase == api.PhaseRolledBack && status.IrreversibleAction == "" {
+		if currentSuccessfulCheckpoint(status, oldGeneration, api.ActionRollback) && status.Phase == api.PhaseRolledBack && rollbackComplete && status.IrreversibleAction == "" {
 			return admission.Allowed("whole-batch rollback succeeded; inputs may be evaluated again")
 		}
-		return admission.Denied("Complete and verify whole-batch Rollback before requesting Evaluate")
+		return admission.Denied("Complete and verify whole-batch Rollback, including rollbackComplete, before requesting Evaluate")
 	}
 	return admission.Denied(fmt.Sprintf("Illegal action change from %s to %s", oldAction, newAction))
 }
@@ -219,7 +263,8 @@ func findConflictingExecute(ctx context.Context, reader client.Reader, currentUI
 		if other.Status != nil {
 			otherStatus = &other.Status.TransitionStatus
 		}
-		if other.UID != currentUID && executeOccupiesTransition(other.Spec.Action, otherStatus) {
+		if other.UID != currentUID && (transition.NamespaceBatchUnresolved(other) ||
+			(other.Spec.Action == api.ActionExecute && other.DeletionTimestamp.IsZero() && executeOccupiesTransition(other.Spec.Action, otherStatus))) {
 			conflicts = append(conflicts, "namespacenetworktransitions/"+other.Name)
 		}
 	}
@@ -271,6 +316,19 @@ func decodeObjects(req admission.Request, oldObj, newObj any) error {
 		if err := json.Unmarshal(req.Object.Raw, newObj); err != nil {
 			return fmt.Errorf("invalid new object: %w", err)
 		}
+	}
+	return nil
+}
+
+func validateNamespaceMembers(ctx context.Context, reader client.Reader, names []string) *admission.Response {
+	if err := namespaces.Validate(ctx, reader, names); err != nil {
+		var unavailable *namespaces.UnavailableError
+		if errors.As(err, &unavailable) {
+			response := admission.Denied(fmt.Sprintf("Namespace batch members are unavailable: %v", err))
+			return &response
+		}
+		response := admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("validating namespace batch members: %w", err))
+		return &response
 	}
 	return nil
 }

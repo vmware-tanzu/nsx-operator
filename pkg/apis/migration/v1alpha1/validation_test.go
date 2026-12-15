@@ -486,6 +486,7 @@ func TestInputAdmission(t *testing.T) {
 					lockedStatus := map[string]any{"lastAction": string(action), "actionState": string(state), "actionGeneration": int64(1), "observedGeneration": int64(1)}
 					if action == ActionRollback && state == ActionStateSucceeded {
 						lockedStatus["phase"] = "RolledBack"
+						lockedStatus["rollbackComplete"] = true
 					}
 					locked["status"] = lockedStatus
 					label := string(action) + "/" + string(state)
@@ -522,6 +523,9 @@ func TestInputAdmission(t *testing.T) {
 					if state != "" {
 						rolledBack["status"].(map[string]any)["actionState"] = string(state)
 					}
+					if state == ActionStateSucceeded {
+						rolledBack["status"].(map[string]any)["rollbackComplete"] = true
+					}
 					if state != ActionStateSucceeded {
 						delete(rolledBack["status"].(map[string]any), "phase")
 					}
@@ -549,6 +553,48 @@ func TestInputAdmission(t *testing.T) {
 					check(label+" supply missing configuration", rolledBack, func(o map[string]any) {
 						spec(o)["networkConfiguration"] = inputs(example)
 					}, state == ActionStateSucceeded)
+				}
+				verifiedRollback := runtime.DeepCopyJSON(example)
+				object(verifiedRollback["metadata"], "metadata")["generation"] = int64(2)
+				spec(verifiedRollback)["action"] = "Rollback"
+				verifiedRollback["status"] = map[string]any{
+					"lastAction": "Rollback", "actionState": "Succeeded", "actionGeneration": int64(2),
+					"observedGeneration": int64(2), "phase": "RolledBack", "rollbackComplete": true,
+				}
+				check("fresh Evaluate requires current rollback checkpoint", verifiedRollback, func(o map[string]any) {
+					spec(o)["action"] = "Evaluate"
+					subnet(o)["gatewayAddress"] = "10.2.1.254"
+				}, true)
+				for _, missing := range []string{"actionState", "actionGeneration", "observedGeneration", "phase", "rollbackComplete"} {
+					old := runtime.DeepCopyJSON(verifiedRollback)
+					delete(object(old["status"], "status"), missing)
+					spec(old)["action"] = "Evaluate"
+					check("missing rollback "+missing+" permits unchanged inputs", old, func(o map[string]any) {
+						object(o["metadata"], "metadata")["labels"] = map[string]any{"test": "unchanged"}
+					}, true)
+					t.Run("missing rollback "+missing+" rejects input changes without CEL errors", func(t *testing.T) {
+						updated := runtime.DeepCopyJSON(old)
+						subnet(updated)["gatewayAddress"] = "10.2.1.254"
+						errs, _ := validator.Validate(context.Background(), field.NewPath("resource"), structural, updated, old, celconfig.RuntimeCELCostBudget)
+						require.NotEmpty(t, errs)
+						require.NotContains(t, errs.ToAggregate().Error(), "no such key")
+					})
+				}
+				for _, mutateStatus := range []struct {
+					name  string
+					apply func(map[string]any)
+				}{
+					{"stale action generation", func(s map[string]any) { s["actionGeneration"] = int64(1) }},
+					{"stale observed generation", func(s map[string]any) { s["observedGeneration"] = int64(1) }},
+					{"rollback did not complete", func(s map[string]any) { s["rollbackComplete"] = false }},
+					{"wrong phase", func(s map[string]any) { s["phase"] = "Failed" }},
+				} {
+					staleRollback := runtime.DeepCopyJSON(verifiedRollback)
+					mutateStatus.apply(object(staleRollback["status"], "status"))
+					check("fresh Evaluate rejects "+mutateStatus.name, staleRollback, func(o map[string]any) {
+						spec(o)["action"] = "Evaluate"
+						subnet(o)["gatewayAddress"] = "10.2.1.254"
+					}, false)
 				}
 				// Even an inconsistent stored rollback-success status must not bypass Commit.
 				committed := runtime.DeepCopyJSON(example)
@@ -618,20 +664,20 @@ func TestInputAdmission(t *testing.T) {
 					delete(spec(o), "targetLBProvider")
 					inputs(o)["lbSNATIPs"] = []any{ipv4}
 				}, true)
-				fallback := runtime.DeepCopyJSON(example)
-				spec(fallback)["targetLBProvider"] = "NSX_LB"
-				check("add IPv4 LB SNAT fallback during evaluation", fallback, func(o map[string]any) { inputs(o)["lbSNATIPs"] = []any{ipv4} }, true)
+				withSNATInput := runtime.DeepCopyJSON(example)
+				spec(withSNATInput)["targetLBProvider"] = "NSX_LB"
+				check("add IPv4 LB SNAT input during evaluation", withSNATInput, func(o map[string]any) { inputs(o)["lbSNATIPs"] = []any{ipv4} }, true)
 				for _, action := range []string{"Execute"} {
-					check("cannot add LB SNAT fallback with "+action, fallback, func(o map[string]any) {
+					check("cannot add LB SNAT input with "+action, withSNATInput, func(o map[string]any) {
 						spec(o)["action"] = action
 						inputs(o)["lbSNATIPs"] = []any{ipv4}
 					}, false)
 				}
-				inputs(fallback)["lbSNATIPs"] = []any{ipv4}
-				check("correct LB SNAT fallback before reservation", fallback, func(o map[string]any) { inputs(o)["lbSNATIPs"] = []any{"10.2.1.51"} }, true)
-				check("remove LB SNAT fallback before reservation", fallback, func(o map[string]any) { delete(inputs(o), "lbSNATIPs") }, true)
+				inputs(withSNATInput)["lbSNATIPs"] = []any{ipv4}
+				check("correct LB SNAT input before reservation", withSNATInput, func(o map[string]any) { inputs(o)["lbSNATIPs"] = []any{"10.2.1.51"} }, true)
+				check("remove LB SNAT input before reservation", withSNATInput, func(o map[string]any) { delete(inputs(o), "lbSNATIPs") }, true)
 				ipv4Allocation := map[string]any{"ipAddress": ipv4, "allocationRef": map[string]any{"namespace": "vmware-system-netop", "name": "lb-snat-ipv4"}}
-				accepted := runtime.DeepCopyJSON(fallback)
+				accepted := runtime.DeepCopyJSON(withSNATInput)
 				inputs(accepted)["lbSNATIPs"] = []any{ipv4}
 				accepted["status"] = map[string]any{"lbSNATIPAllocations": []any{ipv4Allocation}}
 				check("user-supplied address allocation may omit source reference", nil, func(o map[string]any) {
@@ -649,18 +695,18 @@ func TestInputAdmission(t *testing.T) {
 					r := object(o["status"], "status")["lbSNATIPAllocations"].([]any)[0].(map[string]any)
 					r["allocationRef"].(map[string]any)["name"] = "replacement-allocation"
 				}, false)
-				automatic := runtime.DeepCopyJSON(fallback)
+				automatic := runtime.DeepCopyJSON(withSNATInput)
 				delete(inputs(automatic), "lbSNATIPs")
 				automatic["status"] = accepted["status"]
-				check("automatic IPv4 allocation prevents later IPv4 fallback", automatic, func(o map[string]any) { inputs(o)["lbSNATIPs"] = []any{ipv4} }, false)
-				check("automatic IPv4 allocation rejects IPv6 fallback", automatic, func(o map[string]any) { inputs(o)["lbSNATIPs"] = []any{ipv6} }, false)
+				check("automatic IPv4 allocation prevents later IPv4 input", automatic, func(o map[string]any) { inputs(o)["lbSNATIPs"] = []any{ipv4} }, false)
+				check("automatic IPv4 allocation rejects IPv6 input", automatic, func(o map[string]any) { inputs(o)["lbSNATIPs"] = []any{ipv6} }, false)
 				missingProject := runtime.DeepCopyJSON(accepted)
 				delete(spec(missingProject), "nsxProjectID")
 				check("accepted allocation cannot select project", missingProject, func(o map[string]any) { spec(o)["nsxProjectID"] = "other" }, false)
 				unresolved := runtime.DeepCopyJSON(accepted)
 				delete(spec(unresolved), "targetLBProvider")
 				check("accepted allocation cannot select provider", unresolved, func(o map[string]any) { spec(o)["targetLBProvider"] = "NSX_LB" }, false)
-				planned := runtime.DeepCopyJSON(fallback)
+				planned := runtime.DeepCopyJSON(withSNATInput)
 				delete(inputs(planned), "lbSNATIPs")
 				planned["status"] = map[string]any{"lastAction": "Execute", "actionState": "Succeeded"}
 				check("cannot add LB SNAT input after Execute", planned, func(o map[string]any) { inputs(o)["lbSNATIPs"] = []any{ipv4} }, false)
@@ -683,8 +729,8 @@ func TestInputAdmission(t *testing.T) {
 				}
 				check("FLB source provider", nil, func(o map[string]any) { o["status"] = map[string]any{"sourceLBProvider": "VSPHERE_FOUNDATION"} }, true)
 				check("singleton", example, func(o map[string]any) { o["metadata"].(map[string]any)["name"] = "another" }, false)
-				check("change project", example, func(o map[string]any) { spec(o)["nsxProjectID"] = "other" }, false)
-				check("remove project", example, func(o map[string]any) { delete(spec(o), "nsxProjectID") }, false)
+				check("correct project during Evaluate", example, func(o map[string]any) { spec(o)["nsxProjectID"] = "other" }, true)
+				check("remove project during Evaluate", example, func(o map[string]any) { delete(spec(o), "nsxProjectID") }, true)
 				empty := runtime.DeepCopyJSON(example)
 				delete(spec(empty), "nsxProjectID")
 				check("supply project", empty, func(o map[string]any) { spec(o)["nsxProjectID"] = "project" }, true)

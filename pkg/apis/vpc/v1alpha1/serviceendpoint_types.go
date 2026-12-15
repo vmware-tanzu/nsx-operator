@@ -9,8 +9,9 @@ import (
 
 // ServiceEndpointSpec defines the desired state of ServiceEndpoint.
 type ServiceEndpointSpec struct {
-	// ServiceEndpointIP is the IP address of the VPC service endpoint.
+	// ServiceEndpointIP is the IP address of the VPC service endpoint. It must be a valid IPv4 or IPv6 address.
 	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:XValidation:rule="isIP(self)",message="must be a valid IP address"
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="Value is immutable"
 	ServiceEndpointIP string `json:"serviceEndpointIP"`
 }
@@ -32,7 +33,8 @@ type ServiceEndpoint struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   ServiceEndpointSpec   `json:"spec,omitempty"`
+	// +kubebuilder:validation:Required
+	Spec   ServiceEndpointSpec   `json:"spec"`
 	Status ServiceEndpointStatus `json:"status,omitempty"`
 }
 

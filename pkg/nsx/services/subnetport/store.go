@@ -23,6 +23,8 @@ func keyFunc(obj interface{}) (string, error) {
 	switch v := obj.(type) {
 	case *model.VpcSubnetPort:
 		return *v.Id, nil
+	case *model.SegmentPort:
+		return *v.Id, nil
 	case types.UID:
 		return string(v), nil
 	case string:
@@ -163,6 +165,9 @@ type SubnetPortStore struct {
 }
 
 type CountInfo struct {
+	// requestedIPs protects explicit addresses while a port is being created.
+	// It is guarded by lock, together with the capacity counters.
+	requestedIPs sets.Set[string]
 	// dirtyDhcpCount/dirtyStaticCount defines the number of IPv4 addresses requested by
 	// SubnetPorts under creation in the Subnet, split by the pool the address is allocated
 	// from. On a non-mixed-mode Subnet only one of the two pools exists and is used.
@@ -174,17 +179,14 @@ type CountInfo struct {
 	lock                 sync.Mutex
 	// totalDhcpIP/totalStaticIP defines the number of available IPv4 in the Subnet's DHCP
 	// pool and static IP pool respectively.
-	totalDhcpIP   int
-	totalStaticIP int
-	// totalDhcpIPv6/totalStaticIPv6 are the IPv6 equivalents of totalDhcpIP/totalStaticIP.
-	// totalDhcpIPv6 is only populated on NSX versions that expose DHCPv6 pool statistics
-	// via dhcp-server-config-stats (see checkIPv6Capacity); on older versions the
-	// DHCPv6-sourced capacity check is skipped and this field stays unused.
-	// Since DHCPv6 pools (e.g. /64) can exceed int64, big.Int is used.
-	totalDhcpIPv6 *big.Int
-	// TODO: revisit when NSX supports static IP pool size larger than int64.
-	totalStaticIPv6    int
-	exhaustedCheckTime time.Time
+	relayCapacityInitialized bool
+	totalDhcpIP              int
+	totalStaticIP            int
+	// IPv6 pools (e.g. /64) can exceed int64, so big.Int is used.
+	totalDhcpServerIPv6 *big.Int
+	totalDhcpRelayIPv6  *big.Int
+	totalStaticIPv6     *big.Int
+	exhaustedCheckTime  time.Time
 }
 
 func (vs *SubnetPortStore) Apply(i interface{}) error {

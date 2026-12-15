@@ -131,13 +131,17 @@ generate-migration: controller-gen ## Generate migration API deepcopy implementa
 
 manifests-migration: controller-gen ## Generate migration CRDs and RBAC for the shared NCP Pod.
 	$(CONTROLLER_GEN) crd:headerFile=hack/migration-boilerplate.yaml.txt paths="github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1" output:crd:artifacts:config=build/yaml/crd/migration/
-	$(CONTROLLER_GEN) rbac:roleName=supervisor-network-migration-operator,headerFile=hack/migration-boilerplate.yaml.txt paths="./pkg/migration/controllers/..." output:rbac:dir=build/yaml/migration/rbac/
+	$(CONTROLLER_GEN) rbac:roleName=supervisor-network-migration-operator,headerFile=hack/migration-boilerplate.yaml.txt paths="./pkg/migration/..." output:rbac:dir=build/yaml/migration/rbac/
 
 test-migration: generate-migration manifests-migration test-migration-api ## Test the migration framework, API admission, and shared configuration.
 	go test ./cmd_migration/... ./pkg/migration/... ./pkg/nsx/services/migration/... ./pkg/config
 
 test-migration-api: generate-migration manifests-migration ## Test migration API admission and serialization in the API module.
 	cd pkg/apis && go test ./migration/v1alpha1
+
+.PHONY: test-vpc-api
+test-vpc-api: ## Test VPC APIs in the API module.
+	cd pkg/apis && go test ./vpc/v1alpha1
 
 .PHONY: build-clean
 build-clean: generate fmt vet ## Build clean binary.
@@ -221,16 +225,19 @@ generated: code-generator
 	./hack/update-codegen.sh
 
 OPENAPI_GEN = $(shell pwd)/bin/openapi-gen
+# Use go.mod's Go version for package loading: a newer Go on PATH may expose
+# standard-library syntax that the generator's parser does not support.
+OPENAPI_GOTOOLCHAIN ?= $(shell awk '$$1 == "go" {print "go" $$2; exit}' go.mod)
 # openapi-gen moved from k8s.io/code-generator to k8s.io/kube-openapi (since ~v0.27).
 # We install it directly via "go install" in the project root so it uses the
 # version already pinned in go.mod without needing to create a throw-away module.
 .PHONY: openapi-gen
 openapi-gen: ## Build openapi-gen binary into bin/ (uses k8s.io/kube-openapi version from go.mod).
-	@[ -f $(OPENAPI_GEN) ] || GOBIN=$(CURDIR)/bin go install k8s.io/kube-openapi/cmd/openapi-gen
+	@[ -f $(OPENAPI_GEN) ] || GOTOOLCHAIN=$(OPENAPI_GOTOOLCHAIN) GOBIN=$(CURDIR)/bin go install k8s.io/kube-openapi/cmd/openapi-gen
 
 .PHONY: generate-eas-openapi
 generate-eas-openapi: openapi-gen ## Generate OpenAPI definitions for EAS types plus the apimachinery meta/v1 and version types they reference.
-	$(OPENAPI_GEN) \
+	GOTOOLCHAIN=$(OPENAPI_GOTOOLCHAIN) $(OPENAPI_GEN) \
 	  --output-dir     pkg/apis/eas/v1alpha1 \
 	  --output-pkg     github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1 \
 	  --output-file    zz_generated.openapi.go \

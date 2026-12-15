@@ -192,7 +192,7 @@ func (r *NSXServiceAccountReconciler) reconcile(ctx context.Context, req ctrl.Re
 			if err := r.Client.Update(ctx, obj); err != nil {
 				log.Error(err, "add finalizer", "nsxserviceaccount", req.NamespacedName)
 				r.StatusUpdater.UpdateFail(ctx, obj, err, "", updateNSXServiceAccountStatuswithError)
-				return ResultRequeue, err
+				return ResultNormal, err
 			}
 			log.Debug("added finalizer on CR", "nsxserviceaccount", req.NamespacedName)
 		}
@@ -210,7 +210,7 @@ func (r *NSXServiceAccountReconciler) reconcile(ctx context.Context, req ctrl.Re
 					} else {
 						log.Error(err, "update realized failed, would retry exponentially", "nsxserviceaccount", req.NamespacedName)
 						r.StatusUpdater.IncreaseDeleteFailTotal()
-						return ResultRequeue, err
+						return ResultNormal, err
 					}
 				}
 			}
@@ -218,7 +218,7 @@ func (r *NSXServiceAccountReconciler) reconcile(ctx context.Context, req ctrl.Re
 			// proceed even when recreating missing NSX resources is deferred.
 			if err := r.Service.UpdateConnectionInfoIfNeeded(ctx, obj); err != nil {
 				r.StatusUpdater.UpdateFail(ctx, obj, err, "", updateNSXServiceAccountStatuswithError)
-				return ResultRequeue, err
+				return ResultNormal, err
 			}
 			if restoreDeferred != nil {
 				return restoreResult, restoreDeferred
@@ -234,7 +234,7 @@ func (r *NSXServiceAccountReconciler) reconcile(ctx context.Context, req ctrl.Re
 				return ctrl.Result{RequeueAfter: backoff.RequeueAfter}, backoff
 			}
 			r.StatusUpdater.UpdateFail(ctx, obj, err, "", updateNSXServiceAccountStatuswithError)
-			return ResultRequeue, err
+			return ResultNormal, err
 		}
 		r.StatusUpdater.UpdateSuccess(ctx, obj, nil)
 	} else {
@@ -245,13 +245,13 @@ func (r *NSXServiceAccountReconciler) reconcile(ctx context.Context, req ctrl.Re
 				Name:      obj.Name,
 			}, obj.UID); err != nil {
 				r.StatusUpdater.DeleteFail(req.NamespacedName, obj, err)
-				return ResultRequeue, err
+				return ResultNormal, err
 			}
 			controllerutil.RemoveFinalizer(obj, servicecommon.NSXServiceAccountFinalizerName)
 			if err := r.Client.Update(ctx, obj); err != nil {
 				log.Error(err, "removing finalizer failed, would retry exponentially", "nsxserviceaccount", req.NamespacedName)
 				r.StatusUpdater.DeleteFail(req.NamespacedName, obj, err)
-				return ResultRequeue, err
+				return ResultNormal, err
 			}
 			r.StatusUpdater.DeleteSuccess(req.NamespacedName, nil)
 		} else {

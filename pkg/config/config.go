@@ -96,13 +96,23 @@ type configCache struct {
 }
 
 type DefaultConfig struct {
-	Debug bool `ini:"debug"`
+	Debug         bool `ini:"debug"`
+	AntreaNSXOnly bool `ini:"antrea_nsx_only"`
 }
 
 type CoeConfig struct {
 	Cluster          string `ini:"cluster"`
 	EnableVPCNetwork bool   `ini:"enable_vpc_network"`
 	EnableSha        bool   `ini:"enable_sha"`
+	// EnableNetworkMigration opts into migration address allocation and shared-owner synchronization.
+	// It is read at startup and defaults to false.
+	EnableNetworkMigration bool `ini:"enable_network_migration"`
+}
+
+// NetworkMigrationEnabled reports whether migration support is explicitly enabled.
+// It is independent of the migration operator process and other VPC feature flags.
+func (operatorConfig *NSXOperatorConfig) NetworkMigrationEnabled() bool {
+	return operatorConfig != nil && operatorConfig.CoeConfig != nil && operatorConfig.EnableNetworkMigration
 }
 
 type NsxConfig struct {
@@ -274,6 +284,7 @@ func LoadConfigFromFile() (*NSXOperatorConfig, error) {
 		return nil, err
 	}
 
+	configLog.Infof("Network migration support enabled: %t", nsxOperatorConfig.NetworkMigrationEnabled())
 	return nsxOperatorConfig, nil
 }
 
@@ -304,7 +315,25 @@ func NewNSXOpertorConfig() *NSXOperatorConfig {
 	return defaultNSXOperatorConfig
 }
 
+func (operatorConfig *NSXOperatorConfig) IsAntreaNSXOnly() bool {
+	return operatorConfig != nil && operatorConfig.DefaultConfig != nil && operatorConfig.AntreaNSXOnly
+}
+
+func (operatorConfig *NSXOperatorConfig) applyAntreaNSXOnly() {
+	if !operatorConfig.IsAntreaNSXOnly() {
+		return
+	}
+	if operatorConfig.CoeConfig != nil {
+		operatorConfig.CoeConfig.EnableVPCNetwork = false
+	}
+	if operatorConfig.K8sConfig == nil {
+		operatorConfig.K8sConfig = &K8sConfig{}
+	}
+	operatorConfig.K8sConfig.EnableAntreaNSXInterworking = true
+}
+
 func (operatorConfig *NSXOperatorConfig) validate() error {
+	operatorConfig.applyAntreaNSXOnly()
 	if err := operatorConfig.CoeConfig.validate(); err != nil {
 		return err
 	}

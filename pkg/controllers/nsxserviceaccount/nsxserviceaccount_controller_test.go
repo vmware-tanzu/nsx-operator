@@ -154,7 +154,7 @@ func TestNSXServiceAccountReconciler_Reconcile(t *testing.T) {
 				return patches
 			},
 			args:    requestArgs,
-			want:    ResultRequeue,
+			want:    ResultNormal,
 			wantErr: true,
 			expectedCR: &nsxvmwarecomv1alpha1.NSXServiceAccount{
 				ObjectMeta: metav1.ObjectMeta{
@@ -196,7 +196,7 @@ func TestNSXServiceAccountReconciler_Reconcile(t *testing.T) {
 				return patches
 			},
 			args:    requestArgs,
-			want:    ResultRequeue,
+			want:    ResultNormal,
 			wantErr: true,
 			expectedCR: &nsxvmwarecomv1alpha1.NSXServiceAccount{
 				ObjectMeta: metav1.ObjectMeta{
@@ -274,7 +274,7 @@ func TestNSXServiceAccountReconciler_Reconcile(t *testing.T) {
 			name: "RefreshNSXManagersAfterRestart",
 			prepareFunc: func(t *testing.T, r *NSXServiceAccountReconciler, ctx context.Context) *gomonkey.Patches {
 				r.Service.Client = r.Client
-				r.Service.NSXConfig.NsxApiManagers = []string{"new-manager-1:443", "new-manager-2:443"}
+				r.Service.NSXConfig.NsxApiManagers = []string{"https://192-163-128-2.private.broadcom.net", "https://new-manager-2:443"}
 				require.NoError(t, r.Client.Create(ctx, &nsxvmwarecomv1alpha1.NSXServiceAccount{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:       requestArgs.req.Name,
@@ -303,7 +303,7 @@ func TestNSXServiceAccountReconciler_Reconcile(t *testing.T) {
 				},
 				Status: nsxvmwarecomv1alpha1.NSXServiceAccountStatus{
 					Phase:       nsxvmwarecomv1alpha1.NSXServiceAccountPhaseRealized,
-					NSXManagers: []string{"new-manager-1:443", "new-manager-2:443"},
+					NSXManagers: []string{"192-163-128-2.private.broadcom.net", "new-manager-2:443"},
 					ClusterID:   "existing-cluster",
 					Secrets:     []nsxvmwarecomv1alpha1.NSXSecret{{Name: "existing-secret", Namespace: "ns1"}},
 				},
@@ -332,7 +332,7 @@ func TestNSXServiceAccountReconciler_Reconcile(t *testing.T) {
 				return patches
 			},
 			args:    requestArgs,
-			want:    ResultRequeue,
+			want:    ResultNormal,
 			wantErr: true,
 			expectedCR: &nsxvmwarecomv1alpha1.NSXServiceAccount{
 				ObjectMeta: metav1.ObjectMeta{
@@ -450,7 +450,7 @@ func TestNSXServiceAccountReconciler_Reconcile(t *testing.T) {
 				return patches
 			},
 			args:    requestArgs,
-			want:    ResultRequeue,
+			want:    ResultNormal,
 			wantErr: true,
 			expectedCR: &nsxvmwarecomv1alpha1.NSXServiceAccount{
 				ObjectMeta: metav1.ObjectMeta{
@@ -492,7 +492,7 @@ func TestNSXServiceAccountReconciler_Reconcile(t *testing.T) {
 				return patches
 			},
 			args:    requestArgs,
-			want:    ResultRequeue,
+			want:    ResultNormal,
 			wantErr: true,
 			expectedCR: &nsxvmwarecomv1alpha1.NSXServiceAccount{
 				ObjectMeta: metav1.ObjectMeta{
@@ -585,6 +585,12 @@ func TestNSXServiceAccountReconciler_Reconcile(t *testing.T) {
 	}
 }
 
+func clearCCPConnectionCapacityFull() {
+	// Expire the service's process-local backoff through its clock-aware API;
+	// production code must not expose a reset solely for another package's tests.
+	nsxsasvc.CCPConnectionCapacityFullBackoffRequeue(time.Now().Add(24 * time.Hour))
+}
+
 func newCapacityTestReconciler() *NSXServiceAccountReconciler {
 	r := newFakeNSXServiceAccountReconciler()
 	nsxvmwarecomv1alpha1.AddToScheme(r.Scheme)
@@ -618,7 +624,7 @@ func TestNSXServiceAccountReconciler_Reconcile_CapacityBackoff(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			nsxsasvc.MarkCCPConnectionCapacityFull()
-			t.Cleanup(nsxsasvc.ClearCCPConnectionCapacityFull)
+			t.Cleanup(clearCCPConnectionCapacityFull)
 			ctx := context.Background()
 			r := newCapacityTestReconciler()
 			obj := &nsxvmwarecomv1alpha1.NSXServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "account", Namespace: "ns1"}}
@@ -662,8 +668,8 @@ func TestNSXServiceAccountReconciler_Reconcile_CapacityBackoff(t *testing.T) {
 }
 
 func TestRestoreReconcileContinuesAfterCapacityDeferral(t *testing.T) {
-	nsxsasvc.ClearCCPConnectionCapacityFull()
-	t.Cleanup(nsxsasvc.ClearCCPConnectionCapacityFull)
+	clearCCPConnectionCapacityFull()
+	t.Cleanup(clearCCPConnectionCapacityFull)
 	r := newCapacityTestReconciler()
 	ctx := context.Background()
 	for _, name := range []string{"account-a", "account-b"} {
@@ -778,8 +784,8 @@ func TestNSXServiceAccountReconciler_RestoreReconcile(t *testing.T) {
 		{"CapacityBackoff", reconcile.Result{RequeueAfter: time.Minute}, nsxsasvc.CCPBackoffError{RequeueAfter: time.Minute}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			nsxsasvc.ClearCCPConnectionCapacityFull()
-			t.Cleanup(nsxsasvc.ClearCCPConnectionCapacityFull)
+			clearCCPConnectionCapacityFull()
+			t.Cleanup(clearCCPConnectionCapacityFull)
 			r := newFakeNSXServiceAccountReconciler()
 			nsxvmwarecomv1alpha1.AddToScheme(r.Scheme)
 			ctx := context.TODO()
@@ -1293,8 +1299,8 @@ func TestNSXServiceAccountReconciler_serviceMapFunc(t *testing.T) {
 func TestCapacityBackoffAfterRestartKeepsRealizedAccountUsable(t *testing.T) {
 	// Restart loses the old in-memory mark; the first rejected creation relearns it.
 	nsxsasvc.MarkCCPConnectionCapacityFull()
-	nsxsasvc.ClearCCPConnectionCapacityFull()
-	t.Cleanup(nsxsasvc.ClearCCPConnectionCapacityFull)
+	clearCCPConnectionCapacityFull()
+	t.Cleanup(clearCCPConnectionCapacityFull)
 	r := newFakeNSXServiceAccountReconciler()
 	r.Service = &nsxsasvc.NSXServiceAccountService{Service: servicecommon.Service{
 		NSXClient: &nsx.Client{}, NSXConfig: &config.NSXOperatorConfig{NsxConfig: &config.NsxConfig{}},

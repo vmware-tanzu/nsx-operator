@@ -288,7 +288,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `fqdn` _string_ | FQDN is the fully qualified domain name returned by NSX after a successful sync. |  |  |
+| `fqdn` _string_ | FQDN is the fully qualified domain name returned after a successful sync. |  |  |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.24/#condition-v1-meta) array_ | Conditions represents the latest available observations of the DNSRecord's current state. |  |  |
 
 
@@ -346,9 +346,9 @@ _Appears in:_
 | `allocationIPs` _string_ | AllocationIPs specifies the Allocated IP addresses in CIDR or single IP Address format. |  |  |
 | `ipv6AllocationPrefixLength` _integer_ | IPv6AllocationPrefixLength specifies the prefix length of IPv6 addresses.<br />Defaults to 64 when ipAddressType is IPv6 and this field is not specified.<br />Supported starting with VCF 9.2.0. |  | Maximum: 128 <br />Minimum: 64 <br /> |
 | `ipAddressType` _[IPAllocationAddressType](#ipallocationaddresstype)_ | IPAddressType specifies the IP address type of the IPAddressAllocation.<br />Supported starting with VCF 9.2.0. | IPv4 | Enum: [IPv4 IPv6] <br /> |
-| `usedFor` _string_ | UsedFor specifies the intent/use case for the IP allocation.<br />Only LB_FRONTEND is supported. When set, IPs are allocated from LoadBalancerVPC if configured in VPCNetworkConfiguration, otherwise from the namespace's default VPC. |  | Enum: [LB_FRONTEND] <br /> |
+| `usedFor` _string_ | UsedFor specifies the intent/use case for the IP allocation.<br />Only LB_FRONTEND is supported. When set, IPs are allocated from LoadBalancerVPC if configured in VPCNetworkConfiguration, otherwise from the namespace's default VPC. |  | Enum: [LB_FRONTEND] <br />Optional at creation. The field cannot be added, changed, or removed after creation. |
 | `ipBlockName` _string_ | IPBlockName specifies the name of the IPBlock to allocate IP addresses. |  |  |
-| `dnsHostName` _string_ | DNSHostName specifies the DNS name used when auto-creating DNS records.<br />It must be a valid DNS label or domain, with labels up to 63 characters and a total length of at most 253 characters.<br />The operator normalizes it to lowercase before sending it to NSX. |  | MaxLength: 253 <br />Pattern: `^[A-Za-z0-9]([-A-Za-z0-9]\{0,61\}[A-Za-z0-9])?(\.[A-Za-z0-9]([-A-Za-z0-9]\{0,61\}[A-Za-z0-9])?)*$` <br /> |
+| `dnsHostName` _string_ | DNSHostName specifies the DNS host name used when auto-creating DNS records.<br />It must be a valid DNS label or domain, with labels up to 63 characters and a total length of at most 253 characters. |  | MaxLength: 253 <br />Pattern: `^[A-Za-z0-9]([-A-Za-z0-9]\{0,61\}[A-Za-z0-9])?(\.[A-Za-z0-9]([-A-Za-z0-9]\{0,61\}[A-Za-z0-9])?)*$` <br /> |
 
 
 #### IPAddressAllocationStatus
@@ -781,7 +781,7 @@ ServiceEndpoint is the Schema for the serviceendpoints API.
 | `apiVersion` _string_ | `crd.nsx.vmware.com/v1alpha1` | | |
 | `kind` _string_ | `ServiceEndpoint` | | |
 | `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.24/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
-| `spec` _[ServiceEndpointSpec](#serviceendpointspec)_ |  |  |  |
+| `spec` _[ServiceEndpointSpec](#serviceendpointspec)_ |  |  | Required: \{\} <br /> |
 | `status` _[ServiceEndpointStatus](#serviceendpointstatus)_ |  |  |  |
 
 
@@ -798,7 +798,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `serviceEndpointIP` _string_ | ServiceEndpointIP is the IP address of the VPC service endpoint. |  | Required: \{\} <br /> |
+| `serviceEndpointIP` _string_ | ServiceEndpointIP is the IP address of the VPC service endpoint. It must be a valid IPv4 or IPv6 address. |  | Required: \{\} <br /> |
 
 
 #### ServiceEndpointStatus
@@ -1415,7 +1415,7 @@ VPCEndpoint is the Schema for the vpcendpoints API.
 | `apiVersion` _string_ | `crd.nsx.vmware.com/v1alpha1` | | |
 | `kind` _string_ | `VPCEndpoint` | | |
 | `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.24/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
-| `spec` _[VPCEndpointSpec](#vpcendpointspec)_ |  |  |  |
+| `spec` _[VPCEndpointSpec](#vpcendpointspec)_ |  |  | Required: \{\} <br /> |
 | `status` _[VPCEndpointStatus](#vpcendpointstatus)_ |  |  |  |
 
 
@@ -1433,7 +1433,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `serviceEndpointName` _string_ | ServiceEndpointName is the VPC service endpoint name being consumed. |  | Required: \{\} <br /> |
-| `ipAllocationName` _string_ | IPAllocationName defines the IPAddressAllocation CR name that supplies the IP of VPC endpoint. |  | Required: \{\} <br /> |
+| `ipAllocationName` _string_ | IPAllocationName defines the IPAddressAllocation CR name that supplies the IP of VPC endpoint. |  | MaxLength: 253 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` <br />Required: \{\} <br /> |
 
 
 #### VPCEndpointStatus

@@ -49,7 +49,7 @@ type IPAddressAllocationList struct {
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.allocationSize) || has(self.allocationSize)", message="allocationSize is required once set"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.allocationIPs) || has(self.allocationIPs)", message="allocationIPs is required once set"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.ipv6AllocationPrefixLength) || has(self.ipv6AllocationPrefixLength)", message="ipv6AllocationPrefixLength is required once set"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.usedFor) || has(self.usedFor)", message="usedFor is required once set"
+// +kubebuilder:validation:XValidation:rule="has(self.usedFor) == has(oldSelf.usedFor)", message="usedFor cannot be added or removed after creation"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.ipBlockName) || has(self.ipBlockName)", message="ipBlockName is required once set"
 // +kubebuilder:validation:XValidation:rule="!has(self.allocationSize) || !has(self.ipAddressType) || self.ipAddressType == 'IPv4'", message="allocationSize can only be set when ipAddressType is IPv4"
 // +kubebuilder:validation:XValidation:rule="!has(self.ipv6AllocationPrefixLength) || self.ipAddressType == 'IPv6'", message="ipv6AllocationPrefixLength can only be set when ipAddressType is IPv6"
@@ -92,10 +92,9 @@ type IPAddressAllocationSpec struct {
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="Value is immutable"
 	IPBlockName string `json:"ipBlockName,omitempty"`
-	// DNSHostName specifies the DNS name used when auto-creating DNS records.
+	// DNSHostName specifies the DNS host name used when auto-creating DNS records.
 	// It must be a valid DNS label or domain, with labels up to 63 characters
-	// and a total length of at most 253 characters. The operator normalizes it
-	// to lowercase before sending it to NSX.
+	// and a total length of at most 253 characters.
 	// +optional
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([-A-Za-z0-9]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([-A-Za-z0-9]{0,61}[A-Za-z0-9])?)*$`

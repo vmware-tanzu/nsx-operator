@@ -2006,10 +2006,73 @@ func TestSubnetPortReconciler_Reconcile_RADeactivated(t *testing.T) {
 		raErr               error
 		expectRADeactivated bool
 		expectReconcileErr  bool
+		vmOwner             bool
+		imageFetcher        bool
+		interfaceIPType     v1alpha1.IPAddressType
+		oldAttachmentID     string
+		clearOldResolverIPs bool
+		dnsResolverIPs      []string
+		wantDNSResolverIPs  []string
 	}{
 		{name: "RA deactivated", raDeactivated: true, expectRADeactivated: true},
 		{name: "RA not deactivated", raDeactivated: false, expectRADeactivated: false},
 		{name: "RA lookup error fails reconcile", raErr: errors.New("lookup failed"), expectReconcileErr: true},
+		{
+			name:                "VM owner status includes matching IPv4 resolver",
+			raDeactivated:       true,
+			expectRADeactivated: true,
+			vmOwner:             true,
+			interfaceIPType:     v1alpha1.IPAddressTypeIPv4,
+			dnsResolverIPs:      []string{"192.0.2.53", "2001:db8::53"},
+			wantDNSResolverIPs:  []string{"192.0.2.53"},
+		},
+		{
+			name:                "VM owner status includes matching IPv6 resolver",
+			raDeactivated:       true,
+			expectRADeactivated: true,
+			vmOwner:             true,
+			interfaceIPType:     v1alpha1.IPAddressTypeIPv6,
+			dnsResolverIPs:      []string{"192.0.2.53", "2001:db8::53"},
+			wantDNSResolverIPs:  []string{"2001:db8::53"},
+		},
+		{
+			name:                "VM owner dual-stack status includes both resolvers",
+			raDeactivated:       true,
+			expectRADeactivated: true,
+			vmOwner:             true,
+			interfaceIPType:     v1alpha1.IPAddressTypeIPv4IPv6,
+			dnsResolverIPs:      []string{"192.0.2.53", "2001:db8::53"},
+			wantDNSResolverIPs:  []string{"192.0.2.53", "2001:db8::53"},
+		},
+		{
+			name:                "existing VM attachment preserves resolver status",
+			raDeactivated:       true,
+			expectRADeactivated: true,
+			vmOwner:             true,
+			interfaceIPType:     v1alpha1.IPAddressTypeIPv4,
+			oldAttachmentID:     "attachment-id",
+			dnsResolverIPs:      []string{"192.0.2.53", "2001:db8::53"},
+			wantDNSResolverIPs:  []string{"198.51.100.53"},
+		},
+		{
+			name:                "existing VM attachment does not backfill resolver status",
+			raDeactivated:       true,
+			expectRADeactivated: true,
+			vmOwner:             true,
+			interfaceIPType:     v1alpha1.IPAddressTypeIPv4,
+			oldAttachmentID:     "attachment-id",
+			clearOldResolverIPs: true,
+			dnsResolverIPs:      []string{"192.0.2.53", "2001:db8::53"},
+		},
+		{
+			name:                "image fetcher VM status omits resolver IPs",
+			raDeactivated:       true,
+			expectRADeactivated: true,
+			vmOwner:             true,
+			imageFetcher:        true,
+			interfaceIPType:     v1alpha1.IPAddressTypeIPv4,
+			dnsResolverIPs:      []string{"192.0.2.53", "2001:db8::53"},
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			mockCtl := gomock.NewController(t)
@@ -2030,7 +2093,7 @@ func TestSubnetPortReconciler_Reconcile_RADeactivated(t *testing.T) {
 			subnetService := &mock.MockSubnetServiceProvider{}
 			ipAllocationService := &mock.MockIPAddressAllocationProvider{}
 			vpcService := &mock.MockVPCServiceProvider{}
-			vpcService.On("IsRADeactivatedByVPCPath", testifymock.Anything).Return(tt.raDeactivated, tt.raErr)
+			vpcService.On("GetSubnetPortVPCConfigByVPCPath", testifymock.Anything).Return(tt.raDeactivated, tt.dnsResolverIPs, tt.raErr)
 
 			r := &SubnetPortReconciler{
 				Client:                     k8sClient,
@@ -2048,16 +2111,49 @@ func TestSubnetPortReconciler_Reconcile_RADeactivated(t *testing.T) {
 
 			// 1st Get: Reconciler fetching the CR. 2nd Get: updateSubnetPortStatusConditions
 			// re-fetching the latest CR before persisting the merged status.
-			k8sClient.EXPECT().Get(ctx, gomock.Any(), gomock.Any()).Return(nil).Do(
+			k8sClient.EXPECT().Get(ctx, gomock.Any(), gomock.AssignableToTypeOf(&v1alpha1.SubnetPort{})).Return(nil).Do(
 				func(_ context.Context, _ client.ObjectKey, obj client.Object, option ...client.GetOption) error {
 					v1sp := obj.(*v1alpha1.SubnetPort)
+					v1sp.Namespace = "dummy"
 					v1sp.Spec.Subnet = "subnet1"
+					v1sp.Spec.InterfaceIPType = tt.interfaceIPType
+					v1sp.Spec.StaticIPAllocationType = v1alpha1.StaticIPAllocationTypeNone
+					v1sp.Status.Attachment.ID = tt.oldAttachmentID
+					if !tt.clearOldResolverIPs {
+						v1sp.Status.NetworkInterfaceConfig.DNSResolverIPs = []string{"198.51.100.53"}
+					}
+					if tt.vmOwner {
+						v1sp.OwnerReferences = []metav1.OwnerReference{{
+							APIVersion: vmv1alpha1.GroupVersion.String(),
+							Kind:       servicecommon.ResourceTypeVirtualMachine,
+							Name:       "vm-1",
+							UID:        "vm-uid",
+						}}
+						v1sp.Annotations = map[string]string{servicecommon.AnnotationAttachmentRef: "VirtualMachine/vm-1/eth0"}
+					}
+					if tt.imageFetcher {
+						v1sp.Labels = map[string]string{servicecommon.LabelImageFetcher: "true"}
+					}
 					return nil
 				}).Times(2)
+			if tt.vmOwner {
+				k8sClient.EXPECT().Get(ctx, types.NamespacedName{Namespace: "dummy", Name: "vm-1"}, gomock.AssignableToTypeOf(&vmv1alpha1.VirtualMachine{})).Return(nil).Do(
+					func(_ context.Context, _ client.ObjectKey, obj client.Object, option ...client.GetOption) error {
+						vm := obj.(*vmv1alpha1.VirtualMachine)
+						vm.Name = "vm-1"
+						vm.Namespace = "dummy"
+						vm.Labels = map[string]string{"vm-label": "value"}
+						return nil
+					})
+			}
 
 			patchesCheckAndGetSubnetPathForSubnetPort := gomonkey.ApplyFunc((*SubnetPortReconciler).CheckAndGetSubnetPathForSubnetPort,
 				func(r *SubnetPortReconciler, ctx context.Context, subnetPort *v1alpha1.SubnetPort) (bool, bool, string, *types.UID, *sync.RWMutex, v1alpha1.IPAddressType, v1alpha1.StaticIPAllocationType, error) {
-					return true, false, "/orgs/default/projects/default/vpcs/vpc1/subnets/subnet-1", nil, nil, v1alpha1.IPAddressTypeIPv4, "", nil
+					interfaceIPType := tt.interfaceIPType
+					if interfaceIPType == "" {
+						interfaceIPType = v1alpha1.IPAddressTypeIPv4
+					}
+					return true, false, "/orgs/default/projects/default/vpcs/vpc1/subnets/subnet-1", nil, nil, interfaceIPType, "", nil
 				})
 			defer patchesCheckAndGetSubnetPathForSubnetPort.Reset()
 
@@ -2096,7 +2192,10 @@ func TestSubnetPortReconciler_Reconcile_RADeactivated(t *testing.T) {
 			})
 			defer patchesIPAllocDelete.Reset()
 
-			attachmentID := "attachment-id"
+			attachmentID := tt.oldAttachmentID
+			if attachmentID == "" {
+				attachmentID = "attachment-id"
+			}
 			portState := &model.SegmentPortState{
 				RealizedBindings: []model.AddressBindingEntry{},
 				Attachment: &model.SegmentPortAttachmentState{
@@ -2131,6 +2230,7 @@ func TestSubnetPortReconciler_Reconcile_RADeactivated(t *testing.T) {
 			assert.NoError(t, err)
 			if assert.NotNil(t, statusWriter.captured) {
 				assert.Equal(t, tt.expectRADeactivated, statusWriter.captured.Status.NetworkInterfaceConfig.RADeactivated)
+				assert.Equal(t, tt.wantDNSResolverIPs, statusWriter.captured.Status.NetworkInterfaceConfig.DNSResolverIPs)
 			}
 		})
 	}
@@ -3124,7 +3224,7 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 						}}
 					})
 				patches.ApplyFunc((*subnetport.SubnetPortService).AllocatePortFromSubnet,
-					func(s *subnetport.SubnetPortService, nsxSubnet *model.VpcSubnet, sharedSubnet bool, interfaceType v1alpha1.IPAddressType, staticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding) (bool, error) {
+					func(s *subnetport.SubnetPortService, nsxSubnet *model.VpcSubnet, sharedSubnet bool, interfaceType v1alpha1.IPAddressType, staticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding, portUID ...types.UID) (bool, error) {
 						return true, nil
 					})
 				return patches
@@ -3238,7 +3338,7 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 				})
 
 				patches.ApplyFunc(common.AllocateSubnetFromSubnetSet,
-					func(client client.Client, apiReader client.Reader, subnetSet *v1alpha1.SubnetSet, vpcService servicecommon.VPCServiceProvider, subnetService servicecommon.SubnetServiceProvider, subnetPortService servicecommon.SubnetPortServiceProvider, interfaceType v1alpha1.IPAddressType, rawStaticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding) (string, v1alpha1.StaticIPAllocationType, *types.UID, *sync.RWMutex, error) {
+					func(client client.Client, apiReader client.Reader, subnetSet *v1alpha1.SubnetSet, vpcService servicecommon.VPCServiceProvider, subnetService servicecommon.SubnetServiceProvider, subnetPortService servicecommon.SubnetPortServiceProvider, interfaceType v1alpha1.IPAddressType, rawStaticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding, enableNetworkMigration bool, portUID ...types.UID) (string, v1alpha1.StaticIPAllocationType, *types.UID, *sync.RWMutex, error) {
 						return "subnet-path-1", v1alpha1.StaticIPAllocationTypeIPv4, nil, nil, nil
 					})
 				return patches
@@ -3296,7 +3396,7 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 					})
 
 				patches.ApplyFunc(common.AllocateSubnetFromSubnetSet,
-					func(client client.Client, apiReader client.Reader, subnetSet *v1alpha1.SubnetSet, vpcService servicecommon.VPCServiceProvider, subnetService servicecommon.SubnetServiceProvider, subnetPortService servicecommon.SubnetPortServiceProvider, interfaceType v1alpha1.IPAddressType, rawStaticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding) (string, v1alpha1.StaticIPAllocationType, *types.UID, *sync.RWMutex, error) {
+					func(client client.Client, apiReader client.Reader, subnetSet *v1alpha1.SubnetSet, vpcService servicecommon.VPCServiceProvider, subnetService servicecommon.SubnetServiceProvider, subnetPortService servicecommon.SubnetPortServiceProvider, interfaceType v1alpha1.IPAddressType, rawStaticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding, enableNetworkMigration bool, portUID ...types.UID) (string, v1alpha1.StaticIPAllocationType, *types.UID, *sync.RWMutex, error) {
 						return "subnet-path-1", v1alpha1.StaticIPAllocationTypeIPv4, nil, nil, nil
 					})
 				return patches
@@ -4011,7 +4111,8 @@ func TestSubnetPortReconciler_RestoreReconcile(t *testing.T) {
 		Client:    k8sClient,
 		APIReader: k8sClient,
 		SubnetPortService: &subnetport.SubnetPortService{
-			SubnetPortStore: &subnetport.SubnetPortStore{},
+			SubnetPortStore:  &subnetport.SubnetPortStore{},
+			SegmentPortStore: &subnetport.SegmentPortStore{},
 		},
 	}
 	patches := gomonkey.ApplyFunc((*servicecommon.ResourceStore).ListIndexFuncValues, func(s *servicecommon.ResourceStore, key string) sets.Set[string] {
@@ -5065,6 +5166,7 @@ func TestSubnetPortReconciler_updateSubnetPortStatusConditions(t *testing.T) {
 		newConditions    []v1alpha1.Condition
 		expectErr        bool
 		expectConditions bool
+		notFound         bool
 	}{
 		{
 			name: "conditions updated",
@@ -5100,14 +5202,28 @@ func TestSubnetPortReconciler_updateSubnetPortStatusConditions(t *testing.T) {
 			expectErr:        false,
 			expectConditions: false,
 		},
+		{
+			name: "deleted SubnetPort stops status retry",
+			subnetPort: &v1alpha1.SubnetPort{
+				ObjectMeta: metav1.ObjectMeta{Name: "sp-3", Namespace: "ns-1"},
+				Status: v1alpha1.SubnetPortStatus{
+					Conditions: []v1alpha1.Condition{{Type: v1alpha1.Ready, Status: corev1.ConditionTrue}},
+				},
+			},
+			newConditions: []v1alpha1.Condition{{Type: v1alpha1.Ready, Status: corev1.ConditionFalse}},
+			notFound:      true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, key types.NamespacedName, obj *v1alpha1.SubnetPort, opts ...client.GetOption) error {
+				if tt.notFound {
+					return apierrors.NewNotFound(corev1.Resource("subnetports"), tt.subnetPort.Name)
+				}
 				obj.Status = tt.latestSubnetPort.Status
 				return nil
-			})
+			}).Times(1)
 			if tt.expectConditions {
 				fakewriter := fakeStatusWriter{}
 				k8sClient.EXPECT().Status().Return(fakewriter)
@@ -7025,6 +7141,18 @@ func TestSubnetPortReconciler_Reconcile_ReuseSubnetPort(t *testing.T) {
 			return portState, nil
 		})
 	defer patchesReuse.Reset()
+
+	// Reuse must bypass ordinary CIDR selection/reservation and its deferred
+	// release, including on retry. The existing port owns its allocation.
+	patchesReuse.ApplyMethod(r, "CheckAndGetSubnetPathForSubnetPort",
+		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort) (bool, bool, string, *types.UID, *sync.RWMutex, v1alpha1.IPAddressType, v1alpha1.StaticIPAllocationType, error) {
+			t.Error("reused ports must not allocate a new address")
+			return false, false, "", nil, nil, "", "", fmt.Errorf("unexpected allocation")
+		})
+	patchesReuse.ApplyMethod(r.SubnetPortService, "ReleasePortInSubnet",
+		func(_ *subnetport.SubnetPortService, _ string, _ v1alpha1.IPAddressType, _ v1alpha1.StaticIPAllocationType, _ []v1alpha1.PortAddressBinding) {
+			t.Error("reused ports must not release an unreserved address")
+		})
 
 	patchesReuse.ApplyPrivateMethod(r, "updateSubnetPortIPType",
 		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet) error {

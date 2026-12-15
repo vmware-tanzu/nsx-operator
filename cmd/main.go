@@ -146,7 +146,7 @@ func startServiceController(mgr manager.Manager, nsxClient *nsx.Client) {
 
 	checkLicense(nsxClient, cf.LicenseValidationInterval)
 
-	if cf.K8sConfig.EnableRestore && config.HasVPCNamespaces() {
+	if cf.K8sConfig.EnableRestore && (config.HasVPCNamespaces() || cf.IsAntreaNSXOnly()) {
 		var err error
 		restoreMode, err = pkgutil.CompareNSXRestore(mgr.GetClient(), nsxClient)
 		if err != nil {
@@ -283,7 +283,7 @@ func startServiceController(mgr manager.Manager, nsxClient *nsx.Client) {
 			pod.NewPodReconciler(reconcilerMgr, subnetPortService, subnetService, vpcService, nodeService),
 			subnetport.NewSubnetPortReconciler(reconcilerMgr, subnetPortService, subnetService, vpcService, ipAddressAllocationService, nodeService),
 			// Reconcile ServiceEndpoint before VPCEndpoint, which depends on it.
-			serviceendpoint.NewServiceEndpointReconciler(reconcilerMgr, serviceEndpointService),
+			serviceendpoint.NewServiceEndpointReconciler(reconcilerMgr, serviceEndpointService, vpcEndpointService),
 			vpcendpoint.NewVPCEndpointReconciler(reconcilerMgr, vpcEndpointService),
 			networkpolicycontroller.NewNetworkPolicyReconciler(reconcilerMgr, commonService, vpcService),
 			gateway.NewGatewayReconciler(reconcilerMgr, dnsRecordService),
@@ -325,7 +325,9 @@ func startServiceController(mgr manager.Manager, nsxClient *nsx.Client) {
 	}
 
 	if restoreMode {
-		subnetSetReconcile.EnableRestoreMode()
+		if subnetSetReconcile != nil {
+			subnetSetReconcile.EnableRestoreMode()
+		}
 		err := pkgutil.ProcessRestore(reconcilerList, mgr.GetClient())
 		if err != nil {
 			log.Error(err, "Failed to process restore")
@@ -425,9 +427,14 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := config.InitMixedMode(context.Background(), cfg, cf.CoeConfig.EnableVPCNetwork); err != nil {
-		log.Error(err, "Failed to initialize mixed mode state")
-		os.Exit(1)
+	if cf.IsAntreaNSXOnly() {
+		log.Info("Running in Antrea-NSX-Only mode, disabling VPC and mixed-mode networking")
+		config.InitAntreaNSXOnlyMode()
+	} else {
+		if err := config.InitMixedMode(context.Background(), cfg, cf.CoeConfig.EnableVPCNetwork); err != nil {
+			log.Error(err, "Failed to initialize mixed mode state")
+			os.Exit(1)
+		}
 	}
 	util.SetHasVPCNamespacesFunc(config.HasVPCNamespaces)
 

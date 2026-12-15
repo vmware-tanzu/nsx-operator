@@ -67,6 +67,27 @@ func ParseVPCResourcePath(nsxResourcePath string) (VPCResourceInfo, error) {
 	return info, nil
 }
 
+// BuildIPBlockPath resolves an IPAddressAllocation IPBlockName to its NSX path.
+// An empty name means no explicit IPBlock was requested.
+func BuildIPBlockPath(rawBlock, orgID string) (*string, error) {
+	rawBlock = strings.TrimSpace(rawBlock)
+	if rawBlock == "" {
+		return nil, nil
+	}
+
+	projectID, ipBlockID, found := strings.Cut(rawBlock, ":")
+	projectID = strings.TrimSpace(projectID)
+	ipBlockID = strings.TrimSpace(ipBlockID)
+	if !found || ipBlockID == "" || strings.ContainsAny(projectID+ipBlockID, ":/") {
+		return nil, fmt.Errorf("invalid IPBlockName format %q, expected ':<ipBlockID>' or '<project ID>:<ipBlockID>'", rawBlock)
+	}
+
+	if projectID == "" {
+		return String("/infra/ip-blocks/" + ipBlockID), nil
+	}
+	return String(fmt.Sprintf("/orgs/%s/projects/%s/infra/ip-blocks/%s", orgID, projectID, ipBlockID)), nil
+}
+
 // parse org id and project id from nsxProject path
 // example /orgs/default/projects/nsx_operator_e2e_test
 func NSXProjectPathToId(path string) (string, string, error) {

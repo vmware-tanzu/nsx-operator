@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -80,8 +81,8 @@ func readManifestDocuments(t *testing.T, path string) [][]byte {
 	return documents
 }
 
-func TestLeaseRBACMatchesSharedNCPServiceAccount(t *testing.T) {
-	var leaseRole rbacv1.Role
+func TestMigrationRoleMatchesSharedNCPServiceAccount(t *testing.T) {
+	var migrationRole rbacv1.Role
 	for _, doc := range readManifestDocuments(t, "../../build/yaml/migration/rbac/role.yaml") {
 		var resource struct{ Kind string }
 		require.NoError(t, json.Unmarshal(doc, &resource))
@@ -96,13 +97,15 @@ func TestLeaseRBACMatchesSharedNCPServiceAccount(t *testing.T) {
 				require.NotContains(t, rule.Resources, "namespacenetworktransitions/finalizers")
 			}
 		case "Role":
-			require.NoError(t, json.Unmarshal(doc, &leaseRole))
+			require.NoError(t, json.Unmarshal(doc, &migrationRole))
 		}
 	}
-	require.Equal(t, "vmware-system-nsx", leaseRole.Namespace)
-	require.Len(t, leaseRole.Rules, 1)
-	require.Equal(t, []string{"leases"}, leaseRole.Rules[0].Resources)
-	require.ElementsMatch(t, []string{"get", "create", "update"}, leaseRole.Rules[0].Verbs)
+	require.Equal(t, "vmware-system-nsx", migrationRole.Namespace)
+	require.ElementsMatch(t, []rbacv1.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"configmaps"}, ResourceNames: []string{"nsx-ncp-config"}, Verbs: []string{"get"}},
+		{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"list"}},
+		{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, Verbs: []string{"create", "get", "update"}},
+	}, migrationRole.Rules)
 	bindings := 0
 	for _, doc := range readManifestDocuments(t, "../../build/yaml/migration/rbac/bindings.yaml") {
 		var resource struct{ Kind string }
@@ -110,12 +113,91 @@ func TestLeaseRBACMatchesSharedNCPServiceAccount(t *testing.T) {
 		if resource.Kind == "RoleBinding" {
 			var binding rbacv1.RoleBinding
 			require.NoError(t, json.Unmarshal(doc, &binding))
-			require.Equal(t, leaseRole.Namespace, binding.Namespace)
-			require.Equal(t, leaseRole.Name, binding.RoleRef.Name)
+			require.Equal(t, migrationRole.Namespace, binding.Namespace)
+			require.Equal(t, migrationRole.Name, binding.RoleRef.Name)
 			require.Equal(t, "Role", binding.RoleRef.Kind)
 			require.Contains(t, binding.Subjects, rbacv1.Subject{Kind: "ServiceAccount", Name: "ncp-svc-account", Namespace: "vmware-system-nsx"})
 			bindings++
 		}
 	}
 	require.Equal(t, 1, bindings)
+}
+
+func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
+	var role rbacv1.ClusterRole
+	for _, doc := range readManifestDocuments(t, "../../build/yaml/migration/rbac/role.yaml") {
+		var resource struct{ Kind string }
+		require.NoError(t, json.Unmarshal(doc, &resource))
+		if resource.Kind == "ClusterRole" {
+			require.NoError(t, json.Unmarshal(doc, &role))
+		}
+	}
+	sourcePermissions := map[string]map[string]bool{}
+	statusPatches := false
+	stagingShare := false
+	stagingVPCConfig := false
+	for _, rule := range role.Rules {
+		if slices.Contains(rule.Resources, "supervisornamespaces") && slices.Contains(rule.Verbs, "patch") {
+			stagingShare = true
+			require.Equal(t, []string{"iaas.vmware.com"}, rule.APIGroups)
+			require.Equal(t, []string{"vmware-system-net-staging"}, rule.ResourceNames)
+			require.ElementsMatch(t, []string{"get", "patch"}, rule.Verbs)
+		}
+		if slices.Contains(rule.Resources, "vpcnetworkconfigurations") {
+			stagingVPCConfig = true
+			require.Equal(t, []string{"crd.nsx.vmware.com"}, rule.APIGroups)
+			require.ElementsMatch(t, []string{"get"}, rule.Verbs)
+		}
+		for _, group := range rule.APIGroups {
+			if group == "netoperator.vmware.com" {
+				for _, resource := range rule.Resources {
+					if sourcePermissions[resource] == nil {
+						sourcePermissions[resource] = map[string]bool{}
+					}
+					for _, verb := range rule.Verbs {
+						sourcePermissions[resource][verb] = true
+					}
+				}
+			}
+		}
+		for _, resource := range rule.Resources {
+			if resource == "controlplanenetworktransitions" {
+				require.ElementsMatch(t, []string{"get", "list", "patch", "watch"}, rule.Verbs)
+			}
+			if resource == "controlplanenetworktransitions/status" {
+				statusPatches = true
+				// The controller reads the CR and writes its status after inspection.
+				require.ElementsMatch(t, []string{"get", "patch", "update"}, rule.Verbs)
+				require.Contains(t, rule.Resources, "namespacenetworktransitions/status")
+			}
+		}
+	}
+	expectedSourcePermissions := map[string][]string{
+		"networks":                      {"get", "list"},
+		"networkinterfaces":             {"list"},
+		"vdnsubnetlinks":                {"create", "get", "list"},
+		"vspheredistributednetworks":    {"get", "list"},
+		"ippools":                       {"get", "list"},
+		"ipaddressallocations":          {"get", "list", "create", "delete"},
+		"workloadnetworkconfigurations": {"get"},
+	}
+	actualResources := make([]string, 0, len(sourcePermissions))
+	for resource := range sourcePermissions {
+		actualResources = append(actualResources, resource)
+	}
+	expectedResources := make([]string, 0, len(expectedSourcePermissions))
+	for resource := range expectedSourcePermissions {
+		expectedResources = append(expectedResources, resource)
+	}
+	require.ElementsMatch(t, expectedResources, actualResources)
+	for resource, expectedVerbs := range expectedSourcePermissions {
+		actualVerbs := make([]string, 0, len(sourcePermissions[resource]))
+		for verb := range sourcePermissions[resource] {
+			actualVerbs = append(actualVerbs, verb)
+		}
+		require.ElementsMatch(t, expectedVerbs, actualVerbs, "unexpected verbs for %s", resource)
+	}
+	require.True(t, statusPatches)
+	require.True(t, stagingShare)
+	require.True(t, stagingVPCConfig)
 }

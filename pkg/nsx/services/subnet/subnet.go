@@ -73,8 +73,7 @@ func InitializeSubnetService(service common.Service, subnetPortService common.Su
 	builder, _ := common.PolicyPathVpcSubnet.NewPolicyTreeBuilder()
 
 	wg := sync.WaitGroup{}
-	wgDone := make(chan bool)
-	fatalErrors := make(chan error)
+	fatalErrors := make(chan error, 1)
 	subnetService := &SubnetService{
 		Service:           service,
 		SubnetStore:       buildSubnetStore(),
@@ -91,14 +90,9 @@ func InitializeSubnetService(service common.Service, subnetPortService common.Su
 
 	wg.Add(1)
 	go subnetService.InitializeResourceStore(&wg, fatalErrors, ResourceTypeSubnet, nil, subnetService.SubnetStore)
-	go func() {
-		wg.Wait()
-		close(wgDone)
-	}()
-	select {
-	case <-wgDone:
-		break
-	case err := <-fatalErrors:
+	wg.Wait()
+	close(fatalErrors)
+	for err := range fatalErrors {
 		return subnetService, err
 	}
 	return subnetService, nil
@@ -430,6 +424,9 @@ func (service *SubnetService) UpdateSubnetSetStatus(obj *v1alpha1.SubnetSet) err
 		}
 		subnetInfoList = append(subnetInfoList, subnetInfo)
 	}
+	// Sort the subnetInfoList to ensure the SubnetSet status is updated in a deterministic
+	// order, as the Subnet store returns the NSX Subnets in a nondeterministic order.
+	sortSubnetInfoList(subnetInfoList)
 	if reflect.DeepEqual(obj.Status.Subnets, subnetInfoList) {
 		return nil
 	}
@@ -710,6 +707,8 @@ func (service *SubnetService) MapNSXSubnetToSubnetCR(subnetCR *v1alpha1.Subnet, 
 	subnetCR.Spec.IPv4SubnetSize = 0
 	subnetCR.Spec.VLANConnectionName = ""
 	subnetCR.Spec.AdvancedConfig = v1alpha1.SubnetAdvancedConfig{}
+	subnetCR.Spec.SubnetDHCPConfig = v1alpha1.SubnetDHCPConfig{}
+	subnetCR.Spec.SubnetDHCPv6Config = v1alpha1.SubnetDHCPv6Config{}
 
 	// Map AccessMode
 	if nsxSubnet.AccessMode != nil {
@@ -925,6 +924,11 @@ func (service *SubnetService) BuildSubnetCR(ns, subnetName, vpcFullID, associate
 	// Initialize subnetCR spec from nsxSubnet if available
 	if nsxSubnet != nil {
 		service.MapNSXSubnetToSubnetCR(subnetCR, nsxSubnet)
+		if segmentPath := nsxutil.FindTag(nsxSubnet.Tags, common.TagScopeWCPSegmentTrackingSubnet); segmentPath != "" {
+			subnetCR.Annotations[common.AnnotationSegmentPath] = segmentPath
+			subnetCR.Spec.IPAddressType = ""
+			subnetCR.Spec.AdvancedConfig.ConnectivityState = ""
+		}
 	}
 
 	log.Info("Build Subnet CR", "Subnet", subnetCR)
@@ -1057,6 +1061,14 @@ func (service *SubnetService) GetSharedSubnetResourceMapSnapshot() map[string]se
 		snapshot[associatedResource] = namespacedNames.Clone()
 	}
 	return snapshot
+}
+
+// HasSharedSubnetResource reports whether the source has a registered shared Subnet.
+func (service *SubnetService) HasSharedSubnetResource(associatedResource string) bool {
+	service.sharedSubnetResourceMapMutex.RLock()
+	defer service.sharedSubnetResourceMapMutex.RUnlock()
+
+	return len(service.SharedSubnetResourceMap[associatedResource]) > 0
 }
 
 // AddSharedSubnetToResourceMap adds a shared subnet CR to the resource map
@@ -1267,6 +1279,19 @@ func (service *SubnetService) removeSubnetSetConditionOnSuccess(obj client.Objec
 	if retryErr != nil {
 		log.Error(retryErr, "Failed to update SubnetSet status", "SubnetSet", obj.GetName())
 	}
+}
+
+// sortSubnetInfoList sorts the SubnetInfo list in place by network addresses
+// (falling back to gateway addresses) to produce a deterministic order.
+func sortSubnetInfoList(subnetInfoList []v1alpha1.SubnetInfo) {
+	sort.SliceStable(subnetInfoList, func(i, j int) bool {
+		iKey := strings.Join(subnetInfoList[i].NetworkAddresses, ",")
+		jKey := strings.Join(subnetInfoList[j].NetworkAddresses, ",")
+		if iKey != jKey {
+			return iKey < jKey
+		}
+		return strings.Join(subnetInfoList[i].GatewayAddresses, ",") < strings.Join(subnetInfoList[j].GatewayAddresses, ",")
+	})
 }
 
 func splitAddressesByIPType(addresses []string) ([]string, []string) {

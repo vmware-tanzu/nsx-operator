@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -39,27 +41,16 @@ func (v NamespaceLifecycleValidator) Handle(ctx context.Context, req admission.R
 	if req.SubResource != "" || (req.Operation != admissionv1.Create && req.Operation != admissionv1.Update && req.Operation != admissionv1.Delete) {
 		return admission.Allowed("not a SupervisorNamespace lifecycle request")
 	}
-	if req.Resource.Group != SupervisorNamespaceGroup || req.Resource.Resource != "supervisornamespaces" {
+	isNamespace := req.Resource.Group == "" && req.Resource.Resource == "namespaces"
+	if !isNamespace && (req.Resource.Group != SupervisorNamespaceGroup || req.Resource.Resource != "supervisornamespaces") {
 		return admission.Errored(http.StatusBadRequest, fmt.Errorf("unexpected namespace API resource %s", req.Resource.String()))
+	}
+	if isNamespace && req.Operation == admissionv1.Update {
+		return admission.Allowed("not a Kubernetes Namespace create or delete request")
 	}
 	if v.Reader == nil {
 		return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("namespace lifecycle reader is not configured"))
 	}
-	if req.Name == "" {
-		return admission.Errored(http.StatusBadRequest, fmt.Errorf("SupervisorNamespace name is required"))
-	}
-
-	protectedBy, err := v.protectingTransition(ctx, req.Name)
-	if err != nil {
-		return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("checking namespace migration protection: %w", err))
-	}
-	if req.Operation == admissionv1.Delete {
-		if protectedBy != nil {
-			return admission.Denied(fmt.Sprintf("SupervisorNamespace %q is protected by unresolved migration transition %s", req.Name, protectedBy.name))
-		}
-		return admission.Allowed("namespace is outside unresolved migration scope")
-	}
-
 	var object, oldObject *unstructured.Unstructured
 	if req.Operation == admissionv1.Create || req.Operation == admissionv1.Update {
 		object = &unstructured.Unstructured{}
@@ -67,45 +58,96 @@ func (v NamespaceLifecycleValidator) Handle(ctx context.Context, req admission.R
 			return admission.Errored(http.StatusBadRequest, fmt.Errorf("decoding SupervisorNamespace: %w", err))
 		}
 	}
-	if req.Operation == admissionv1.Update {
+	if req.Operation == admissionv1.Update || req.Operation == admissionv1.Delete {
 		oldObject = &unstructured.Unstructured{}
 		if err := json.Unmarshal(req.OldObject.Raw, &oldObject.Object); err != nil {
 			return admission.Errored(http.StatusBadRequest, fmt.Errorf("decoding old SupervisorNamespace: %w", err))
 		}
 	}
 
-	if protectedBy != nil {
-		if req.Operation == admissionv1.Create {
-			return admission.Denied(fmt.Sprintf("SupervisorNamespace %q is protected by unresolved migration transition %s", req.Name, protectedBy.name))
+	name := req.Name
+	if name == "" && object != nil {
+		name = object.GetName()
+	}
+	if name == "" && oldObject != nil {
+		name = oldObject.GetName()
+	}
+	// Validating admission normally receives the generated name. Keep accepting a
+	// name-less generateName request for compatibility with direct callers.
+	hasGeneratedName := req.Operation == admissionv1.Create && object != nil && object.GetGenerateName() != ""
+	if name == "" && !hasGeneratedName {
+		return admission.Errored(http.StatusBadRequest, fmt.Errorf("SupervisorNamespace name is required"))
+	}
+	if req.Operation == admissionv1.Create || req.Operation == admissionv1.Delete {
+		if name != "" {
+			protection, err := findNamespaceProtectionFor(ctx, v.Reader, name, namespaceTransitionPinsNamespace)
+			if err != nil {
+				return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("checking namespace lifecycle protection: %w", err))
+			}
+			if protection != nil {
+				return admission.Denied(fmt.Sprintf("namespace %q cannot be created or deleted while transition %s remains uncommitted", name, protection.name))
+			}
 		}
+		if isNamespace || req.Operation == admissionv1.Delete {
+			return admission.Allowed("namespace is outside uncommitted migration scope")
+		}
+	}
+
+	var protectedBy *namespaceProtection
+	if req.Operation == admissionv1.Update && name != "" {
+		var err error
+		protectedBy, err = v.protectingTransition(ctx, name)
+		if err != nil {
+			return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("checking namespace migration protection: %w", err))
+		}
+	}
+	if protectedBy != nil {
 		if req.UserInfo.Username != v.ControllerUser || v.ControllerUser == "" || !protectedBy.controllerMayChange ||
+			oldObject.GetUID() == "" || oldObject.GetUID() != object.GetUID() ||
+			!oldObject.GetDeletionTimestamp().IsZero() || !object.GetDeletionTimestamp().IsZero() ||
 			!onlyVPCNetworkConfigChanged(oldObject, object) {
-			return admission.Denied(fmt.Sprintf("SupervisorNamespace %q is protected by unresolved migration transition %s; only its migration controller may change the network provider configuration", req.Name, protectedBy.name))
+			return admission.Denied(fmt.Sprintf("SupervisorNamespace %q is protected by unresolved migration transition %s; only its migration controller may change the network provider configuration", name, protectedBy.name))
 		}
 		return admission.Allowed("designated migration controller changed only network provider configuration")
 	}
 
 	if req.Operation == admissionv1.Create {
+		requestsVDS := explicitlyRequestsVDS(object)
+		requestsVPC := hasVPCNetworkConfig(object) || explicitlyRequestsVPC(object)
+
 		coexistence, err := v.inCoexistenceMode(ctx)
 		if err != nil {
 			return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("checking Stage 1 completion: %w", err))
 		}
-		if !coexistence && (hasVPCNetworkConfig(object) || explicitlyRequestsVPC(object)) {
+		if !coexistence && requestsVPC {
 			return admission.Denied("Stage 1 is not complete; new namespaces must use VDS networking")
 		}
-		if coexistence && explicitlyRequestsVDS(object) {
+		if coexistence && requestsVDS {
 			return admission.Denied("Cluster is in NSX VPC migration coexistence mode; new namespaces must use VPC network configuration")
 		}
-		// In coexistence mode, omitted provider selection is intentional: the
-		// Supervisor namespace API defaults the new namespace to VPC.
 		if coexistence {
-			return admission.Allowed("Supervisor defaults a new namespace to VPC in coexistence mode")
+			return admission.Allowed("new namespace defaults to VPC in coexistence mode")
 		}
-		// VDS is the only available provider until Stage 1 completes, so keep
-		// accepting new namespaces throughout Stage 1.
-		return admission.Allowed("new namespace is admitted on the Stage 1 VDS provider")
+		return admission.Allowed("new namespace defaults to VDS during Stage 1")
 	}
 	if req.Operation == admissionv1.Update && namespaceProviderConfigurationChanged(oldObject, object) {
+		if req.Name == "vmware-system-net-staging" && v.ControllerUser != "" && req.UserInfo.Username == v.ControllerUser &&
+			onlyStagingSharesAdded(oldObject, object) {
+			if !oldObject.GetDeletionTimestamp().IsZero() || !object.GetDeletionTimestamp().IsZero() {
+				return admission.Denied("staging SupervisorNamespace is being deleted")
+			}
+			var transitions api.NamespaceNetworkTransitionList
+			if err := v.Reader.List(ctx, &transitions); err != nil {
+				return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("checking staging share Execute checkpoint: %w", err))
+			}
+			for i := range transitions.Items {
+				t := &transitions.Items[i]
+				if t.DeletionTimestamp.IsZero() && t.Spec.Action == api.ActionExecute && namespaceControllerMayChange(t) {
+					return admission.Allowed("migration controller added staging subnet shares during Namespace Execute")
+				}
+			}
+			return admission.Denied("staging subnet shares require an active Namespace Execute checkpoint")
+		}
 		coexistence, err := v.inCoexistenceMode(ctx)
 		if err != nil {
 			return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("checking namespace provider update: %w", err))
@@ -124,6 +166,36 @@ func (v NamespaceLifecycleValidator) Handle(ctx context.Context, req admission.R
 	// Existing, unprotected namespaces remain usable. The migration-scope guard
 	// above blocks conflicting edits only for namespaces in unresolved batches.
 	return admission.Allowed("namespace is not in an unresolved migration scope")
+}
+
+func onlyStagingSharesAdded(oldObject, newObject *unstructured.Unstructured) bool {
+	configPath := []string{"spec", "networking", "vpcNetworkConfig"}
+	if !hasNonNilField(oldObject, configPath...) {
+		configPath = []string{"spec", "vpcNetworkConfig"}
+	}
+	oldConfig, _, _ := unstructured.NestedFieldNoCopy(oldObject.Object, configPath...)
+	if _, ok := oldConfig.(map[string]any); !ok {
+		return false
+	}
+	sharesPath := append(configPath, "sharedSubnets")
+	oldShares, _, oldErr := unstructured.NestedSlice(oldObject.Object, sharesPath...)
+	newShares, _, newErr := unstructured.NestedSlice(newObject.Object, sharesPath...)
+	if oldErr != nil || newErr != nil || len(newShares) <= len(oldShares) ||
+		!slices.EqualFunc(oldShares, newShares[:len(oldShares)], reflect.DeepEqual) {
+		return false
+	}
+	for _, newShare := range newShares[len(oldShares):] {
+		entry, _ := newShare.(map[string]any)
+		path, _ := entry["path"].(string)
+		if len(entry) != 1 || path == "" {
+			return false
+		}
+	}
+	oldValue := comparableNamespace(oldObject)
+	newValue := comparableNamespace(newObject)
+	unstructured.RemoveNestedField(oldValue, sharesPath...)
+	unstructured.RemoveNestedField(newValue, sharesPath...)
+	return reflect.DeepEqual(oldValue, newValue)
 }
 
 func namespaceProviderConfigurationChanged(oldObject, newObject *unstructured.Unstructured) bool {
@@ -145,6 +217,9 @@ func (v NamespaceLifecycleValidator) protectingTransition(ctx context.Context, n
 }
 
 func namespaceTransitionProtects(transition *api.NamespaceNetworkTransition) bool {
+	if !namespaceTransitionPinsNamespace(transition) {
+		return false
+	}
 	if transition == nil || transition.DeletionTimestamp != nil {
 		return transition != nil
 	}
@@ -195,6 +270,16 @@ func namespaceTransitionProtects(transition *api.NamespaceNetworkTransition) boo
 	}
 }
 
+// Namespace existence stays protected even after Execute or Rollback completes:
+// both can be followed by more work on the same immutable namespace batch.
+// Historical committed records no longer pin namespaces, including during CR deletion.
+func namespaceTransitionPinsNamespace(batch *api.NamespaceNetworkTransition) bool {
+	return batch != nil && (batch.Spec.Action != api.ActionCommit || batch.Status == nil ||
+		!currentSuccessfulCheckpoint(&batch.Status.TransitionStatus, batch.Generation, api.ActionCommit) ||
+		batch.Status.ObservedGeneration != batch.Generation || batch.Status.Phase != api.PhaseCommitted ||
+		batch.Status.IrreversibleAction != string(api.ActionCommit))
+}
+
 func namespaceControllerMayChange(transition *api.NamespaceNetworkTransition) bool {
 	// Controller writes begin only after the matching action checkpoint is stored.
 	if transition == nil || transition.Status == nil || transition.Status.ActionGeneration != transition.Generation ||
@@ -223,12 +308,10 @@ func (v NamespaceLifecycleValidator) inCoexistenceMode(ctx context.Context) (boo
 	if status.Phase == api.PhaseInfraTransitionComplete || status.Phase == api.PhaseFinalizing || status.Phase == api.PhaseFinalized {
 		return true, nil
 	}
-	if status.Phase == api.PhaseFailed && status.LastAction == api.ActionFinalize {
-		for _, condition := range status.Conditions {
-			if condition.Type == api.ConditionInfraTransitionComplete && condition.Status == "True" {
-				return true, nil
-			}
-		}
+	// Finalize retries must preserve coexistence mode even if a transient
+	// prerequisite failure changes Phase to Blocked before or during dispatch.
+	if transition.Spec.Action == api.ActionFinalize && meta.IsStatusConditionTrue(status.Conditions, api.ConditionInfraTransitionComplete) {
+		return true, nil
 	}
 	return false, nil
 }
@@ -370,16 +453,9 @@ func onlyVPCNetworkConfigChanged(oldObject, newObject *unstructured.Unstructured
 	if !networkProviderConfigChanged(oldObject, newObject) {
 		return false
 	}
-	oldValue := oldObject.DeepCopy().Object
-	newValue := newObject.DeepCopy().Object
+	oldValue := comparableNamespace(oldObject)
+	newValue := comparableNamespace(newObject)
 	for _, object := range []map[string]interface{}{oldValue, newValue} {
-		metadata, found, _ := unstructured.NestedMap(object, "metadata")
-		if found {
-			for _, key := range []string{"resourceVersion", "generation", "managedFields", "creationTimestamp"} {
-				delete(metadata, key)
-			}
-			object["metadata"] = metadata
-		}
 		spec, found, _ := unstructured.NestedMap(object, "spec")
 		if found {
 			delete(spec, "vpcNetworkConfig")
@@ -392,6 +468,14 @@ func onlyVPCNetworkConfigChanged(oldObject, newObject *unstructured.Unstructured
 		}
 	}
 	return reflect.DeepEqual(oldValue, newValue)
+}
+
+func comparableNamespace(object *unstructured.Unstructured) map[string]any {
+	value := object.DeepCopy().Object
+	for _, key := range []string{"resourceVersion", "generation", "managedFields", "creationTimestamp"} {
+		unstructured.RemoveNestedField(value, "metadata", key)
+	}
+	return value
 }
 
 func networkProviderConfigChanged(oldObject, newObject *unstructured.Unstructured) bool {

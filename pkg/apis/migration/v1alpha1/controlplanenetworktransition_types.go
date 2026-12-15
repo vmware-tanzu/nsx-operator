@@ -14,7 +14,6 @@ const ControlPlaneNetworkTransitionName = "supervisor-vds-to-vpc"
 // +kubebuilder:validation:XValidation:rule="self.action != 'Rollback'",message="infrastructure Rollback is unsupported; use WCP backup and restore"
 // +kubebuilder:validation:XValidation:rule="self.action != 'Commit'",message="Commit is a Namespace operation"
 // +kubebuilder:validation:XValidation:rule="!has(self.networkConfiguration) || !has(self.networkConfiguration.lbSNATIPs) || size(self.networkConfiguration.lbSNATIPs) == 0 || !has(self.targetLBProvider) || self.targetLBProvider == 'NSX_LB'",message="LB SNAT IP inputs apply only to the NSX_LB target provider"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.nsxProjectID) || (has(self.nsxProjectID) && self.nsxProjectID == oldSelf.nsxProjectID)",message="nsxProjectID cannot change once supplied"
 type ControlPlaneNetworkTransitionSpec struct {
 	TransitionSpec `json:",inline"`
 	// TargetLBProvider selects the desired target load balancer provider.
@@ -25,7 +24,8 @@ type ControlPlaneNetworkTransitionSpec struct {
 	// +kubebuilder:validation:Enum=NSX_LB
 	TargetLBProvider LoadBalancerProvider `json:"targetLBProvider,omitempty"`
 	// NSXProjectID selects a pre-existing NSX project; omission selects the default project.
-	// Once supplied, the ID cannot be changed or removed. Omission is fixed when execution starts.
+	// It may be added, corrected, or removed during Evaluate. It is frozen after Execute
+	// starts and cannot change after an LB SNAT allocation has been accepted.
 	// +optional
 	// +kubebuilder:validation:MaxLength=256
 	// +kubebuilder:validation:MinLength=1
@@ -48,15 +48,16 @@ type ControlPlaneNetworkConfiguration struct {
 	// +optional
 	ResourceNaming *ControlPlaneResourceNaming `json:"resourceNaming,omitempty"`
 
-	// LBSNATIPs optionally supplies a backend IPv4 address for the shared NSX LB
-	// service when the backend network is separate from VIP and workload networks.
-	// Supervisor VDS source networks are IPv4-only in this release. Keep this as a
-	// slice so a later release can add IPv6 without changing the field shape.
-	// The migration service validates backend membership and checks for conflicts
-	// where possible. The administrator is responsible for address availability
-	// when exclusive ownership cannot be verified. After status.lbSNATIPAllocations
-	// records an accepted address,
-	// this list cannot be added, changed, or removed, including during Evaluate.
+	// LBSNATIPs optionally supplies the IPv4 LB SNAT address when the discovered
+	// backend is separate from the VIP and workload networks. Inspection validates
+	// syntax and selects an allocation source; the allocation handler must validate
+	// backend membership and check conflicts where authoritative data is available.
+	// The administrator is responsible when address ownership cannot be verified.
+	// If omitted, inspection selects the matching VIP/workload Network, or the VIP
+	// pool for a separate backend and warns that reachability must be checked.
+	// Keep this as a slice so a later release can add IPv6 without changing its shape.
+	// After status.lbSNATIPAllocations records an accepted address, this list cannot
+	// be added, changed, or removed, including during Evaluate.
 	// Requesting Execute prevents changes to the entire NetworkConfiguration.
 	// +optional
 	// +listType=set
@@ -112,6 +113,11 @@ type IPAllocationStatus struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.irreversibleAction) || self.irreversibleAction == 'Finalize'",message="infrastructure irreversibleAction must be Finalize"
 type ControlPlaneNetworkTransitionStatus struct {
 	TransitionStatus `json:",inline"`
+	// ResolvedSourceContext records the non-secret source identity confirmed by Evaluate.
+	// It is tied to the Evaluate generation and reused by Execute retries. SupervisorID
+	// remains in the external VCFA/WCP context and is never persisted here.
+	// +optional
+	ResolvedSourceContext *ResolvedSourceContext `json:"resolvedSourceContext,omitempty"`
 	// LBSNATIPAllocations records the accepted IPv4 LB SNAT address. Once recorded,
 	// spec.networkConfiguration.lbSNATIPs cannot be added, changed, or removed
 	// during Evaluate. spec.targetLBProvider and spec.nsxProjectID must also
@@ -150,6 +156,26 @@ type ControlPlaneNetworkTransitionStatus struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=1024
 	LoadBalancerVPCPath string `json:"loadBalancerVPCPath,omitempty"`
+}
+
+// ResolvedSourceContext records the source identity verified during Evaluate.
+// It contains identifiers only; credentials and tokens never belong in status.
+type ResolvedSourceContext struct {
+	// EvaluatedGeneration identifies the desired transition generation whose source
+	// context was successfully resolved.
+	// +required
+	// +kubebuilder:validation:Minimum=1
+	EvaluatedGeneration int64 `json:"evaluatedGeneration"`
+	// VCenterInstanceUUID identifies the vCenter authenticated by the manager.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	VCenterInstanceUUID string `json:"vCenterInstanceUUID"`
+	// NSXComputeManagerID is the NSX identity corresponding to that vCenter.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=255
+	NSXComputeManagerID string `json:"nsxComputeManagerID"`
 }
 
 // ControlPlaneNetworkTransition requests Stage 1 infrastructure transition and Stage 3 finalization.

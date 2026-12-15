@@ -55,9 +55,10 @@ var (
 
 type VPCService struct {
 	common.Service
-	VpcStore            *VPCStore
-	LbsStore            *LBSStore
-	defaultProjectCache sync.Map // cache for IsDefaultNSXProject results, key: "orgID/projectID", value: bool
+	VpcStore                        *VPCStore
+	LbsStore                        *LBSStore
+	defaultProjectCache             sync.Map // cache for IsDefaultNSXProject results, key: "orgID/projectID", value: bool
+	distributedConnectionReadyCache sync.Map // profilePath -> true, only when ServiceGateway is absent
 }
 
 func (s *VPCService) GetDefaultNetworkConfig() (*v1alpha1.VPCNetworkConfiguration, error) {
@@ -96,8 +97,25 @@ func (s *VPCService) GetNamespacesByNetworkconfigName(nc string) ([]string, erro
 		log.Error(err, "Failed to list Namespaces")
 		return result, err
 	}
+	// Resolve owners from the same list snapshot. Extra Get calls can fail or
+	// observe a different owner configuration and silently lose update targets.
+	var byName map[string]*v1.Namespace
+	if s.NSXConfig.NetworkMigrationEnabled() {
+		byName = make(map[string]*v1.Namespace, len(namespaces.Items))
+		for i := range namespaces.Items {
+			byName[namespaces.Items[i].Name] = &namespaces.Items[i]
+		}
+	}
 	for _, ns := range namespaces.Items {
-		name, err := s.GetNetworkconfigNameFromAnnotation(ns.Name, ns.Annotations)
+		source := &ns
+		if s.NSXConfig.NetworkMigrationEnabled() {
+			source = byName[networkconfigSourceNamespace(&ns)]
+		}
+		if source == nil {
+			// The owner's creation/update event will reconcile its inheritors.
+			continue
+		}
+		name, err := s.GetNetworkconfigNameFromAnnotation(source.Name, source.Annotations)
 		if err != nil {
 			continue
 		}
@@ -163,7 +181,6 @@ func (s *VPCService) ValidateNetworkConfig(nc *v1alpha1.VPCNetworkConfiguration)
 // InitializeVPC sync NSX resources
 func InitializeVPC(service common.Service) (*VPCService, error) {
 	wg := sync.WaitGroup{}
-	wgDone := make(chan bool)
 	fatalErrors := make(chan error, 2)
 
 	VPCService := &VPCService{Service: service}
@@ -186,15 +203,9 @@ func InitializeVPC(service common.Service) (*VPCService, error) {
 	go VPCService.InitializeResourceStore(&wg, fatalErrors, common.ResourceTypeVpc, nil, VPCService.VpcStore)
 	go VPCService.InitializeResourceStore(&wg, fatalErrors, common.ResourceTypeLBService, nil, VPCService.LbsStore)
 
-	go func() {
-		wg.Wait()
-		close(wgDone)
-	}()
-
-	select {
-	case <-wgDone:
-		break
-	case err := <-fatalErrors:
+	wg.Wait()
+	close(fatalErrors)
+	for err := range fatalErrors {
 		return VPCService, err
 	}
 
@@ -250,8 +261,10 @@ func (s *VPCService) DeleteVPC(path string) error {
 		log.Info("VPC not found in vpc store, skip cleaning VPC store", "VPC", pathInfo.VPCID)
 		return nil
 	}
-	vpc.MarkedForDelete = &MarkedForDelete
-	if err := s.VpcStore.Apply(vpc); err != nil {
+	// GC and NetworkInfo reconciliation can still be reading the cached object.
+	deleted := *vpc
+	deleted.MarkedForDelete = &MarkedForDelete
+	if err := s.VpcStore.Apply(&deleted); err != nil {
 		return err
 	}
 
@@ -318,7 +331,32 @@ func (s *VPCService) GetNetworkconfigNameFromNS(ctx context.Context, ns string) 
 	if err != nil {
 		return "", err
 	}
-	return s.GetNetworkconfigNameFromAnnotation(ns, obj.Annotations)
+	if s.NSXConfig.NetworkMigrationEnabled() {
+		return s.getEffectiveNetworkconfigName(ctx, obj)
+	}
+	return s.GetNetworkconfigNameFromAnnotation(obj.Name, obj.Annotations)
+}
+
+func (s *VPCService) getEffectiveNetworkconfigName(ctx context.Context, obj *v1.Namespace) (string, error) {
+	// A namespace sharing a VPC may omit its own network configuration. In that
+	// case use the owner's configuration, rather than the cluster default.
+	if source := networkconfigSourceNamespace(obj); source != obj.Name {
+		owner, err := s.getNamespace(ctx, source)
+		if err != nil {
+			return "", err
+		}
+		return s.GetNetworkconfigNameFromAnnotation(owner.Name, owner.Annotations)
+	}
+	return s.GetNetworkconfigNameFromAnnotation(obj.Name, obj.Annotations)
+}
+
+func networkconfigSourceNamespace(obj *v1.Namespace) string {
+	if _, explicit := obj.Annotations[common.AnnotationVPCNetworkConfig]; !explicit {
+		if shared := obj.Annotations[common.AnnotationSharedVPCNamespace]; shared != "" {
+			return shared
+		}
+	}
+	return obj.Name
 }
 
 func (s *VPCService) GetNetworkconfigNameFromAnnotation(ns string, annos map[string]string) (string, error) {
@@ -920,7 +958,7 @@ func (s *VPCService) GetNetworkStackFromTGW(profile *model.VpcConnectivityProfil
 	transitGatewayPath := *profile.TransitGatewayPath
 	parts := strings.Split(transitGatewayPath, "/")
 	transitGatewayId := parts[len(parts)-1]
-	state, err := s.NSXClient.TransitGatewayStateClient.Get(org, project, transitGatewayId, nil)
+	state, err := s.NSXClient.TransitGatewayStateClient.Get(org, project, transitGatewayId, nil, nil)
 	err = nsxutil.TransNSXApiError(err)
 	if err != nil {
 		return networkStack, err
@@ -953,19 +991,34 @@ func (s *VPCService) GetNetworkStackFromNC(nc *v1alpha1.VPCNetworkConfiguration)
 	return s.GetNetworkStackFromTGW(profile)
 }
 
-func (s *VPCService) ValidateConnectionStatus(nc *v1alpha1.VPCNetworkConfiguration, profilePath string) (*common.VPCConnectionStatus, error) {
+func (s *VPCService) ValidateConnectionStatus(nc *v1alpha1.VPCNetworkConfiguration, profilePath string, allowWithoutServiceGateway bool) (*common.VPCConnectionStatus, error) {
+	if !allowWithoutServiceGateway {
+		return s.validateConnectionStatus(nc, profilePath, false)
+	}
+	// Cache distributed connection readiness for AVI VLAN-backed VPCs to avoid repeated NSX queries.
+	if _, ok := s.distributedConnectionReadyCache.Load(profilePath); ok {
+		status := newVPCConnectionStatus()
+		status.DistributedConnectionReady = true
+		return status, nil
+	}
+	return s.validateConnectionStatus(nc, profilePath, true)
+}
+
+func newVPCConnectionStatus() *common.VPCConnectionStatus {
+	return &common.VPCConnectionStatus{
+		GatewayConnectionReason: common.ReasonGatewayConnectionNotSet,
+		ServiceClusterReason:    common.ReasonServiceClusterNotSet,
+	}
+}
+
+func (s *VPCService) validateConnectionStatus(nc *v1alpha1.VPCNetworkConfiguration, profilePath string, allowWithoutServiceGateway bool) (*common.VPCConnectionStatus, error) {
 	org, project, err := common.NSXProjectPathToId(nc.Spec.NSXProject)
 	if err != nil {
 		log.Error(err, "Failed to parse NSX project in NetworkConfig", "ProjectPath", nc.Spec.NSXProject)
 		return nil, err
 	}
 
-	status := &common.VPCConnectionStatus{
-		GatewayConnectionReady:  false,
-		GatewayConnectionReason: common.ReasonGatewayConnectionNotSet,
-		ServiceClusterReady:     false,
-		ServiceClusterReason:    common.ReasonServiceClusterNotSet,
-	}
+	status := newVPCConnectionStatus()
 
 	profile, err := s.GetVpcConnectivityProfile(nc, profilePath)
 	if err != nil {
@@ -973,13 +1026,18 @@ func (s *VPCService) ValidateConnectionStatus(nc *v1alpha1.VPCNetworkConfigurati
 		return nil, err
 	}
 
-	// If ServiceGateway is not enable, both gateway connection and service cluster are not ready
-	if profile.ServiceGateway == nil || profile.ServiceGateway.Enable == nil || !(*profile.ServiceGateway.Enable) || len(profile.ServiceGateway.EdgeClusterPaths) == 0 {
+	// Gateway and service-cluster readiness retain the ServiceGateway requirement.
+	// Distributed connection readiness is checked independently for VLAN-backed AVI VPCs.
+	serviceGatewayReady := profile.ServiceGateway != nil && profile.ServiceGateway.Enable != nil &&
+		*profile.ServiceGateway.Enable && len(profile.ServiceGateway.EdgeClusterPaths) > 0
+	if !serviceGatewayReady && !allowWithoutServiceGateway {
 		return status, nil
+	}
+	if profile.TransitGatewayPath == nil || *profile.TransitGatewayPath == "" {
+		return status, fmt.Errorf("VPC connectivity profile has no TransitGatewayPath")
 	}
 	// For DTGW, distributed-vlan-connection will be set in TGW connection.
 	// For CTGW, gateway-connection will be set in TGW connection.
-	var connectionPaths []string // i.e. TGW connection paths
 	markedForDelete := false
 	transitGatewayPath := *profile.TransitGatewayPath
 	parts := strings.Split(transitGatewayPath, "/")
@@ -990,21 +1048,29 @@ func (s *VPCService) ValidateConnectionStatus(nc *v1alpha1.VPCNetworkConfigurati
 		return status, err
 	}
 	for _, attachment := range res.Results {
-		connectionPaths = append(connectionPaths, *attachment.ConnectionPath)
-	}
-	for _, connectionPath := range connectionPaths {
-		connectionType, err := s.GetConnectionTypeFromConnectionPath(connectionPath)
+		if attachment.ConnectionPath == nil {
+			return status, fmt.Errorf("transit gateway attachment has no ConnectionPath")
+		}
+		connectionType, err := s.GetConnectionTypeFromConnectionPath(*attachment.ConnectionPath)
 		if err != nil {
 			return status, err
 		}
 		switch connectionType {
 		case TypeGatewayConnection:
-			status.GatewayConnectionReady = true
-			status.GatewayConnectionReason = ""
+			if serviceGatewayReady {
+				status.GatewayConnectionReady = true
+				status.GatewayConnectionReason = ""
+			}
 		case TypeDistributedVlanConnection, TypeDistributedVXlanConnection:
-			status.ServiceClusterReady = true
-			status.ServiceClusterReason = ""
+			status.DistributedConnectionReady = true
+			if serviceGatewayReady {
+				status.ServiceClusterReady = true
+				status.ServiceClusterReason = ""
+			}
 		}
+	}
+	if allowWithoutServiceGateway && !serviceGatewayReady && status.DistributedConnectionReady {
+		s.distributedConnectionReadyCache.Store(profilePath, true)
 	}
 	return status, nil
 }
@@ -1217,7 +1283,7 @@ func (s *VPCService) GetNetworkStackFromVPCPath(vpcPath string) (v1alpha1.Networ
 		log.Error(err, "Failed to parse VPCResourceInfo from the given VPC path", "VPC", vpcPath)
 		return networkStack, err
 	}
-	vpcState, err := s.NSXClient.VPCStateClient.Get(vpcResInfo.OrgID, vpcResInfo.ProjectID, vpcResInfo.VPCID, nil)
+	vpcState, err := s.NSXClient.VPCStateClient.Get(vpcResInfo.OrgID, vpcResInfo.ProjectID, vpcResInfo.VPCID, nil, nil)
 	err = nsxutil.TransNSXApiError(err)
 	if err != nil {
 		log.Error(err, "Failed to read VPC object from NSX", "VPC", vpcPath)
@@ -1259,49 +1325,76 @@ func (s *VPCService) GetVPCFromNSXByPath(vpcPath string) (*model.Vpc, error) {
 // explicit ra_mode of DISABLED. Not cached: an admin can change VPC RA config at any time, and a
 // stale positive would silently mislead every SubnetPort in the VPC until the operator restarts.
 func (s *VPCService) IsRADeactivatedByVPCPath(vpcPath string) (bool, error) {
+	raDeactivated, _, err := s.GetSubnetPortVPCConfigByVPCPath(vpcPath)
+	return raDeactivated, err
+}
+
+// GetSubnetPortVPCConfigByVPCPath reads the VPC service profile once and returns
+// the RA behavior and DNS resolver IPs used for a SubnetPort's network status.
+func (s *VPCService) GetSubnetPortVPCConfigByVPCPath(vpcPath string) (bool, []string, error) {
 	vpcResInfo, err := common.ParseVPCResourcePath(vpcPath)
 	if err != nil {
 		log.Error(err, "Failed to parse VPCResourceInfo from the given VPC path", "VPC", vpcPath)
-		return false, err
+		return false, nil, err
 	}
-	return s.resolveRADeactivated(vpcResInfo)
+	return s.resolveSubnetPortVPCConfig(vpcResInfo)
 }
 
-func (s *VPCService) resolveRADeactivated(vpcResInfo common.VPCResourceInfo) (bool, error) {
+// resolveSubnetPortVPCConfig fetches the current profile instead of caching it:
+// an administrator can update DNS resolver IPs and RA settings at any time.
+func (s *VPCService) resolveSubnetPortVPCConfig(vpcResInfo common.VPCResourceInfo) (bool, []string, error) {
 	vpc, err := s.NSXClient.VPCClient.Get(vpcResInfo.OrgID, vpcResInfo.ProjectID, vpcResInfo.VPCID)
 	err = nsxutil.TransNSXApiError(err)
 	if err != nil {
 		log.Error(err, "Failed to read VPC object from NSX", "VPC", vpcResInfo.GetVPCPath())
-		return false, err
+		return false, nil, err
 	}
 	if vpc.VpcServiceProfile == nil || *vpc.VpcServiceProfile == "" {
 		log.Info("No VpcServiceProfile configured on VPC, treating RA as deactivated", "VPC", vpcResInfo.GetVPCPath())
-		return true, nil
+		return true, nil, nil
 	}
 
 	profile, err := s.NSXClient.VpcServiceProfileClient.Get(vpcResInfo.OrgID, vpcResInfo.ProjectID, path.Base(*vpc.VpcServiceProfile))
 	err = nsxutil.TransNSXApiError(err)
 	if err != nil {
 		log.Error(err, "Failed to read VpcServiceProfile from NSX", "VpcServiceProfile", *vpc.VpcServiceProfile)
-		return false, err
+		return false, nil, err
 	}
+	dnsResolverIPs := getDNSResolverIPs(&profile)
 
 	ndraProfilePath := findIpv6NdraProfilePath(profile.Ipv6ProfilePaths)
 	if ndraProfilePath == "" {
 		log.Debug("No Ipv6NdraProfile referenced by VpcServiceProfile, treating RA as deactivated", "VpcServiceProfile", *vpc.VpcServiceProfile)
-		return true, nil
+		return true, dnsResolverIPs, nil
 	}
 
 	ndraProfile, err := s.getIpv6NdraProfile(vpcResInfo, ndraProfilePath)
 	err = nsxutil.TransNSXApiError(err)
 	if err != nil {
 		log.Error(err, "Failed to read Ipv6NdraProfile from NSX", "Ipv6NdraProfile", ndraProfilePath)
-		return false, err
+		return false, nil, err
 	}
 
 	raDeactivated := ndraProfile.RaMode == nil || *ndraProfile.RaMode == model.Ipv6NdraProfile_RA_MODE_DISABLED
 	log.Debug("Resolved RA mode for VPC", "VPC", vpcResInfo.GetVPCPath(), "Ipv6NdraProfile", ndraProfilePath, "RaMode", ndraProfile.RaMode, "RADeactivated", raDeactivated)
-	return raDeactivated, nil
+	return raDeactivated, dnsResolverIPs, nil
+}
+
+func getDNSResolverIPs(profile *model.VpcServiceProfile) []string {
+	if profile == nil || profile.DnsConfig == nil {
+		return nil
+	}
+	resolverIPs := make([]string, 0, 2)
+	if profile.DnsConfig.Ipv4ResolverIp != nil && *profile.DnsConfig.Ipv4ResolverIp != "" {
+		resolverIPs = append(resolverIPs, *profile.DnsConfig.Ipv4ResolverIp)
+	}
+	if profile.DnsConfig.Ipv6ResolverIp != nil && *profile.DnsConfig.Ipv6ResolverIp != "" {
+		resolverIPs = append(resolverIPs, *profile.DnsConfig.Ipv6ResolverIp)
+	}
+	if len(resolverIPs) == 0 {
+		return nil
+	}
+	return resolverIPs
 }
 
 // getIpv6NdraProfile reads the Ipv6NdraProfile at the given path, which may either be an infra-level
