@@ -496,15 +496,10 @@ func newFakeCommonService() common.Service {
 			NSXVerChecker:              nsx.NSXVersionChecker{},
 			StatusClient:               restore.NewStatusClient(nil),
 		},
-		NSXConfig: &config.NSXOperatorConfig{
-			CoeConfig: &config.CoeConfig{
-				Cluster: "k8scl-one-test",
-			},
-			NsxConfig: &config.NsxConfig{
-				NsxApiManagers: []string{"mgr1:443", "mgr2:443"},
-			},
-		},
+		NSXConfig: config.NewNSXOpertorConfig(),
 	}
+	service.NSXConfig.Cluster = "k8scl-one-test"
+	service.NSXConfig.NsxApiManagers = []string{"mgr1:443", "mgr2:443"}
 	return service
 }
 
@@ -1955,7 +1950,9 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount_Recovery(t *te
 			require.NoError(t, err)
 			assert.Equal(t, string(secret.Data[SecretCertName]), captured.pi)
 			assert.Equal(t, captured.pi, captured.ccp)
-			assert.Equal(t, s.NSXConfig.GetCACert(), secret.Data[CAName])
+			ca, err := s.NSXConfig.CachedCACert()
+			require.NoError(t, err)
+			assert.Equal(t, ca, secret.Data[CAName])
 			assert.Equal(t, secretOwnedByCurrentCR, evaluateSecretOwnership(secret, obj))
 			assert.Equal(t, v1alpha1.NSXServiceAccountPhaseRealized, actual.Status.Phase)
 			assert.Equal(t, "Success", actual.Status.Reason)
@@ -1985,7 +1982,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount_CacheMissAlrea
 	cert, key, err := util.GenerateCertificate(&subject, util.DefaultValidDays)
 	require.NoError(t, err)
 	secret := newOwnedTestSecret(obj, map[string][]byte{
-		SecretCertName: []byte(cert), SecretKeyName: []byte(key), CAName: s.NSXConfig.GetCACert(),
+		SecretCertName: []byte(cert), SecretKeyName: []byte(key), CAName: {},
 	})
 	require.NoError(t, s.Client.Create(ctx, secret))
 	base := s.Client
@@ -2713,13 +2710,9 @@ func TestNSXServiceAccountService_ValidateAndUpdateRealizedNSXServiceAccount(t *
 
 	type args struct {
 		obj              *v1alpha1.NSXServiceAccount
-		ca               []byte
 		nsxRestoreStatus *v1alpha1.NSXRestoreStatus
 	}
 	subject := util.DefaultSubject
-	subject.CommonName = "nsx1"
-	ca, _, _ := util.GenerateCertificate(&subject, util.DefaultValidDaysWithRotation)
-	subject = util.DefaultSubject
 	subject.CommonName = "k8scl-one-test_ns1_name1"
 	cert, _, _ := util.GenerateCertificate(&subject, 5)
 	uidScope := common.TagScopeNSXServiceAccountCRUID
@@ -2728,7 +2721,6 @@ func TestNSXServiceAccountService_ValidateAndUpdateRealizedNSXServiceAccount(t *
 		name                     string
 		prepareFunc              func(*testing.T, *NSXServiceAccountService, context.Context, *v1alpha1.NSXServiceAccount) *gomonkey.Patches
 		args                     args
-		wantNewCA                bool
 		wantNewCert              bool
 		wantErr                  bool
 		expectedNSXRestoreStatus *v1alpha1.NSXRestoreStatus
@@ -2763,9 +2755,7 @@ func TestNSXServiceAccountService_ValidateAndUpdateRealizedNSXServiceAccount(t *
 						}},
 					},
 				},
-				ca: nil,
 			},
-			wantNewCA:   false,
 			wantNewCert: false,
 			wantErr:     false,
 		},
@@ -2800,71 +2790,9 @@ func TestNSXServiceAccountService_ValidateAndUpdateRealizedNSXServiceAccount(t *
 						}},
 					},
 				},
-				ca: nil,
 			},
-			wantNewCA:   false,
 			wantNewCert: false,
 			wantErr:     true,
-		},
-		{
-			name: "UpdateCA",
-			prepareFunc: func(t *testing.T, s *NSXServiceAccountService, ctx context.Context, obj *v1alpha1.NSXServiceAccount) *gomonkey.Patches {
-				secretName := obj.Status.Secrets[0].Name
-				secretNamespace := obj.Status.Secrets[0].Namespace
-				cert := "fakeCert"
-				key := "fakeKey"
-				assert.NoError(t, s.Client.Create(ctx, &v1.Secret{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:        secretName,
-						Namespace:   secretNamespace,
-						Labels:      nil,
-						Annotations: nil,
-						OwnerReferences: []metav1.OwnerReference{{
-							APIVersion:         obj.APIVersion,
-							Kind:               obj.Kind,
-							Name:               obj.Name,
-							UID:                obj.UID,
-							Controller:         nil,
-							BlockOwnerDeletion: nil,
-						}},
-						Finalizers: nil,
-					},
-					Immutable: nil,
-					Data:      map[string][]byte{SecretCertName: []byte(cert), SecretKeyName: []byte(key)},
-					Type:      "",
-				}))
-				patches := gomonkey.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{false},
-					Times:  1,
-				}})
-				return patches
-			},
-			args: args{
-				obj: &v1alpha1.NSXServiceAccount{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "name1",
-						Namespace: "ns1",
-						UID:       "00000000-0000-0000-0000-000000000001",
-					},
-					Spec: v1alpha1.NSXServiceAccountSpec{
-						VPCName: "vpc1",
-					},
-					Status: v1alpha1.NSXServiceAccountStatus{
-						Phase:       v1alpha1.NSXServiceAccountPhaseRealized,
-						VPCPath:     "/orgs/default/projects/k8scl-one-test/vpcs/vpc1",
-						ClusterID:   "clusterId1",
-						ClusterName: "k8scl-one-test_ns1_name1",
-						Secrets: []v1alpha1.NSXSecret{{
-							Name:      "name1" + SecretSuffix,
-							Namespace: "ns1",
-						}},
-					},
-				},
-				ca: []byte(ca),
-			},
-			wantNewCA:   true,
-			wantNewCert: false,
-			wantErr:     false,
 		},
 		{
 			name: "UpdateCert",
@@ -2956,9 +2884,7 @@ func TestNSXServiceAccountService_ValidateAndUpdateRealizedNSXServiceAccount(t *
 						}},
 					},
 				},
-				ca: nil,
 			},
-			wantNewCA:   false,
 			wantNewCert: true,
 			wantErr:     false,
 		},
@@ -2992,7 +2918,6 @@ func TestNSXServiceAccountService_ValidateAndUpdateRealizedNSXServiceAccount(t *
 						}},
 					},
 				},
-				ca: nil,
 				nsxRestoreStatus: &v1alpha1.NSXRestoreStatus{
 					Id:             fakeId,
 					Status:         restoreStatusValueSuccess,
@@ -3004,7 +2929,6 @@ func TestNSXServiceAccountService_ValidateAndUpdateRealizedNSXServiceAccount(t *
 				Status:         restoreStatusValueSuccess,
 				RestoreEndTime: fakeRestoreEndTime,
 			},
-			wantNewCA:   false,
 			wantNewCert: false,
 			wantErr:     false,
 		},
@@ -3043,7 +2967,6 @@ func TestNSXServiceAccountService_ValidateAndUpdateRealizedNSXServiceAccount(t *
 						},
 					},
 				},
-				ca: nil,
 				nsxRestoreStatus: &v1alpha1.NSXRestoreStatus{
 					Id:             fakeId2,
 					Status:         restoreStatusValueSuccess,
@@ -3055,7 +2978,6 @@ func TestNSXServiceAccountService_ValidateAndUpdateRealizedNSXServiceAccount(t *
 				Status:         restoreStatusValueSuccess,
 				RestoreEndTime: fakeRestoreEndTime2,
 			},
-			wantNewCA:   false,
 			wantNewCert: false,
 			wantErr:     false,
 		},
@@ -3094,7 +3016,6 @@ func TestNSXServiceAccountService_ValidateAndUpdateRealizedNSXServiceAccount(t *
 						},
 					},
 				},
-				ca: nil,
 				nsxRestoreStatus: &v1alpha1.NSXRestoreStatus{
 					Id:     fakeId2,
 					Status: restoreStatusValueRunning,
@@ -3105,7 +3026,6 @@ func TestNSXServiceAccountService_ValidateAndUpdateRealizedNSXServiceAccount(t *
 				Status:         restoreStatusValueSuccess,
 				RestoreEndTime: fakeRestoreEndTime,
 			},
-			wantNewCA:   false,
 			wantNewCert: false,
 			wantErr:     false,
 		},
@@ -3122,16 +3042,8 @@ func TestNSXServiceAccountService_ValidateAndUpdateRealizedNSXServiceAccount(t *
 				defer patches.Reset()
 			}
 
-			if err := s.ValidateAndUpdateRealizedNSXServiceAccount(ctx, tt.args.obj, tt.args.ca, tt.args.nsxRestoreStatus); (err != nil) != tt.wantErr {
+			if err := s.ValidateAndUpdateRealizedNSXServiceAccount(ctx, tt.args.obj, tt.args.nsxRestoreStatus); (err != nil) != tt.wantErr {
 				t.Errorf("ValidateAndUpdateRealizedNSXServiceAccount() error = %v, wantErr %v", err, tt.wantErr)
-			}
-			if tt.wantNewCA {
-				secret := &v1.Secret{}
-				assert.NoError(t, s.Client.Get(ctx, types.NamespacedName{
-					Namespace: tt.args.obj.Namespace,
-					Name:      tt.args.obj.Name + SecretSuffix,
-				}, secret))
-				assert.Equal(t, tt.args.ca, secret.Data[CAName])
 			}
 			if tt.wantNewCert {
 				secret := &v1.Secret{}
@@ -3157,7 +3069,7 @@ func TestNSXServiceAccountService_ValidateAndUpdateRealizedNSXServiceAccount(t *
 	}
 }
 
-func TestNSXServiceAccountService_ValidateAndUpdateRealizedNSXServiceAccount_ConcurrencyAndOwnership(t *testing.T) {
+func TestRefreshServiceAccountCAConcurrencyAndOwnership(t *testing.T) {
 	subject := util.DefaultSubject
 	subject.CommonName = "ca1"
 	oldCA, _, err := util.GenerateCertificate(&subject, 100)
@@ -3169,25 +3081,19 @@ func TestNSXServiceAccountService_ValidateAndUpdateRealizedNSXServiceAccount_Con
 	for _, tt := range []struct {
 		name         string
 		mutateSecret func(*v1.Secret)
-		wantErr      string
+		wantCA       string
 	}{
 		{name: "CAOnlyUpdatePreservesLatestCertAndKey", mutateSecret: func(secret *v1.Secret) {
 			secret.Data[SecretCertName] = []byte("newerCert")
 			secret.Data[SecretKeyName] = []byte("newerKey")
-		}},
-		{name: "ReplacedSecretUIDAbortsUpdate", mutateSecret: func(secret *v1.Secret) {
-			secret.UID = "replaced-secret-uid-2"
-		}, wantErr: "was replaced concurrently"},
+		}, wantCA: newCA + "\n"},
 		{name: "SecretOwnershipLostAbortsUpdate", mutateSecret: func(secret *v1.Secret) {
 			secret.OwnerReferences = nil
-		}, wantErr: "no longer owned by current NSXServiceAccount"},
+		}, wantCA: oldCA},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
 			s := &NSXServiceAccountService{Service: newFakeCommonService()}
-			s.SetUpStore() // getClusterName now looks up PI/CCP stores by UID
-			patches := gomonkey.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, _ int) bool { return false })
-			defer patches.Reset()
 			obj := newTestServiceAccount()
 			obj.Status.Phase = v1alpha1.NSXServiceAccountPhaseRealized
 			require.NoError(t, s.Client.Create(ctx, obj))
@@ -3196,33 +3102,31 @@ func TestNSXServiceAccountService_ValidateAndUpdateRealizedNSXServiceAccount_Con
 			})
 			require.NoError(t, s.Client.Create(ctx, secret))
 			base := s.Client
-			reads := 0
+			key := client.ObjectKeyFromObject(secret)
+			conflictInjected := false
 			s.Client = interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
-				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, o client.Object, opts ...client.GetOption) error {
-					if err := c.Get(ctx, key, o, opts...); err != nil {
-						return err
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if conflictInjected {
+						return c.Update(ctx, obj, opts...)
 					}
-					if key == client.ObjectKeyFromObject(secret) {
-						reads++
-						if reads > 1 {
-							tt.mutateSecret(o.(*v1.Secret))
-						}
-					}
-					return nil
+					conflictInjected = true
+					latest := &v1.Secret{}
+					require.NoError(t, c.Get(ctx, key, latest))
+					tt.mutateSecret(latest)
+					require.NoError(t, c.Update(ctx, latest))
+					return k8serrors.NewConflict(schema.GroupResource{Resource: "secrets"}, key.Name, fmt.Errorf("injected Secret conflict"))
 				},
 			})
-			err := s.ValidateAndUpdateRealizedNSXServiceAccount(ctx, obj, []byte(newCA), nil)
+			s.NSXConfig.CaFile = []string{newCA}
+			require.NoError(t, s.RefreshServiceAccountCA(ctx, obj))
+			require.True(t, conflictInjected)
 			stored := &v1.Secret{}
-			require.NoError(t, base.Get(ctx, client.ObjectKeyFromObject(secret), stored))
-			if tt.wantErr != "" {
-				require.ErrorContains(t, err, tt.wantErr)
-				assert.Equal(t, secret.Data, stored.Data)
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, []byte(newCA), stored.Data[CAName])
-			assert.Equal(t, []byte("newerCert"), stored.Data[SecretCertName])
-			assert.Equal(t, []byte("newerKey"), stored.Data[SecretKeyName])
+			require.NoError(t, base.Get(ctx, key, stored))
+			expected := secret.DeepCopy()
+			tt.mutateSecret(expected)
+			expected.Data[CAName] = []byte(tt.wantCA)
+			assert.Equal(t, expected.Data, stored.Data)
+			assert.Equal(t, expected.OwnerReferences, stored.OwnerReferences)
 		})
 	}
 }
@@ -5058,6 +4962,56 @@ func newNotFoundError(t *testing.T) error {
 	t.Helper()
 	errType := vapierrors.ErrorType_NOT_FOUND
 	return vapierrors.NotFound{Data: newAPIErrorData(t, 202), ErrorType: &errType}
+}
+
+func TestServiceAccountCAUsesReloadedBundleOnConflict(t *testing.T) {
+	for _, path := range []string{"refresh", "ensure"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := context.Background()
+			s := &NSXServiceAccountService{Service: newFakeCommonService()}
+			obj := newTestServiceAccount()
+			secret := newOwnedTestSecret(obj, map[string][]byte{CAName: []byte("stale")})
+			first, key, err := util.GenerateCertificate(nil, util.DefaultValidDays)
+			require.NoError(t, err)
+			second, _, err := util.GenerateCertificate(nil, util.DefaultValidDays)
+			require.NoError(t, err)
+			secret.Data[SecretCertName] = []byte(first)
+			secret.Data[SecretKeyName] = []byte(key)
+			s.NSXConfig.CaFile = []string{first}
+			updates := 0
+			s.Client = fake.NewClientBuilder().WithObjects(secret).WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, target client.Object, opts ...client.UpdateOption) error {
+					updates++
+					if updates == 1 {
+						// GC publishes and writes a new CA while the first reconcile is in flight.
+						s.NSXConfig.CaFile = []string{second}
+						bundle, err := s.NSXConfig.ReloadCACert()
+						require.NoError(t, err)
+						current := &v1.Secret{}
+						require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(secret), current))
+						current.Data[CAName] = bundle
+						require.NoError(t, c.Update(ctx, current))
+					}
+					return c.Update(ctx, target, opts...)
+				},
+			}).Build()
+			if path == "refresh" {
+				require.NoError(t, s.RefreshServiceAccountCA(ctx, obj))
+			} else {
+				_, err := s.ensureServiceAccountSecret(ctx, obj, "cluster")
+				require.NoError(t, err)
+			}
+			require.Equal(t, 1, updates)
+			require.NoError(t, s.Client.Get(ctx, client.ObjectKeyFromObject(secret), secret))
+			require.Equal(t, second+"\n", string(secret.Data[CAName]))
+		})
+	}
+}
+
+func TestServiceAccountCAChangedWithInvalidConfiguredCA(t *testing.T) {
+	ca, _, err := util.GenerateCertificate(nil, util.DefaultValidDays)
+	require.NoError(t, err)
+	assert.False(t, serviceAccountCAChanged([]byte(ca), []byte("invalid CA bundle")))
 }
 
 func TestSamePEMCertificate(t *testing.T) {

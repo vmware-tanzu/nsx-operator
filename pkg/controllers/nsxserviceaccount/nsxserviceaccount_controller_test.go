@@ -6,6 +6,8 @@ package nsxserviceaccount
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -17,6 +19,7 @@ import (
 	mpmodel "github.com/vmware/vsphere-automation-sdk-go/services/nsxt-mp/nsx/model"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"go.uber.org/mock/gomock"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -40,6 +43,7 @@ import (
 	servicecommon "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 	nsxsasvc "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/nsxserviceaccount"
 	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
+	"github.com/vmware-tanzu/nsx-operator/pkg/util"
 )
 
 type fakeRecorder struct {
@@ -539,13 +543,10 @@ func TestNSXServiceAccountReconciler_Reconcile(t *testing.T) {
 			r.Service = &nsxsasvc.NSXServiceAccountService{
 				Service: servicecommon.Service{
 					NSXClient: &nsx.Client{},
-					NSXConfig: &config.NSXOperatorConfig{
-						NsxConfig: &config.NsxConfig{
-							EnforcementPoint: "vmc-enforcementpoint",
-						},
-					},
+					NSXConfig: config.NewNSXOpertorConfig(),
 				},
 			}
+			r.Service.NSXConfig.EnforcementPoint = "vmc-enforcementpoint"
 			r.StatusUpdater = common.NewStatusUpdater(r.Client, r.Service.NSXConfig, r.Recorder, MetricResType, "ServiceAccount", "NSXServiceAccount")
 			ctx := context.TODO()
 			if tt.prepareFunc != nil {
@@ -597,15 +598,137 @@ func newCapacityTestReconciler() *NSXServiceAccountReconciler {
 	r.Service = &nsxsasvc.NSXServiceAccountService{
 		Service: servicecommon.Service{
 			NSXClient: &nsx.Client{},
-			NSXConfig: &config.NSXOperatorConfig{
-				NsxConfig: &config.NsxConfig{
-					EnforcementPoint: "vmc-enforcementpoint",
-				},
-			},
+			NSXConfig: config.NewNSXOpertorConfig(),
 		},
 	}
+	r.Service.NSXConfig.EnforcementPoint = "vmc-enforcementpoint"
 	r.StatusUpdater = common.NewStatusUpdater(r.Client, r.Service.NSXConfig, r.Recorder, MetricResType, "ServiceAccount", "NSXServiceAccount")
 	return r
+}
+
+func TestCollectGarbageReloadsCAWithoutClientRotation(t *testing.T) {
+	ctx := context.Background()
+	r := newCapacityTestReconciler()
+	r.Service.Client = r.Client
+	r.Service.SetUpStore()
+	r.validationCount = 1
+	path := filepath.Join(t.TempDir(), "ca.crt")
+	r.Service.NSXConfig.CaFile = []string{path}
+	first, _, err := util.GenerateCertificate(nil, util.DefaultValidDays)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, []byte(first), 0600))
+	obj := &nsxvmwarecomv1alpha1.NSXServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "account", Namespace: "ns1", UID: "account-uid"},
+		Status:     nsxvmwarecomv1alpha1.NSXServiceAccountStatus{Phase: nsxvmwarecomv1alpha1.NSXServiceAccountPhaseRealized},
+	}
+	require.NoError(t, r.Client.Create(ctx, obj))
+	initialCA, err := r.Service.NSXConfig.CachedCACert()
+	require.NoError(t, err)
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: obj.Name + nsxsasvc.SecretSuffix, Namespace: obj.Namespace,
+			OwnerReferences: []metav1.OwnerReference{{UID: obj.UID}}},
+		Data: map[string][]byte{nsxsasvc.CAName: initialCA},
+	}
+	require.NoError(t, r.Client.Create(ctx, secret))
+	version := secret.ResourceVersion
+	key := client.ObjectKeyFromObject(secret)
+	require.NoError(t, os.WriteFile(path, []byte("incomplete"), 0600))
+	require.Error(t, r.CollectGarbage(ctx))
+	require.NoError(t, r.Client.Get(ctx, key, secret))
+	require.Equal(t, version, secret.ResourceVersion)
+
+	second, _, err := util.GenerateCertificate(nil, util.DefaultValidDays)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, []byte(second), 0600))
+	require.NoError(t, r.CollectGarbage(ctx))
+	require.NoError(t, r.Client.Get(ctx, key, secret))
+	require.Equal(t, second+"\n", string(secret.Data[nsxsasvc.CAName]))
+	version = secret.ResourceVersion
+	require.NoError(t, r.CollectGarbage(ctx))
+	require.NoError(t, r.Client.Get(ctx, key, secret))
+	require.Equal(t, version, secret.ResourceVersion)
+}
+
+func TestRestoreReconcileRefreshesCAForRealizedAccount(t *testing.T) {
+	ctx := context.Background()
+	r := newCapacityTestReconciler()
+	r.Service.Client = r.Client
+	ca, _, err := util.GenerateCertificate(nil, util.DefaultValidDays)
+	require.NoError(t, err)
+	caFile := filepath.Join(t.TempDir(), "ca.crt")
+	r.Service.NSXConfig.CaFile = []string{caFile}
+
+	obj := &nsxvmwarecomv1alpha1.NSXServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "account", Namespace: "ns1", UID: "account-uid"},
+		Status: nsxvmwarecomv1alpha1.NSXServiceAccountStatus{
+			Phase: nsxvmwarecomv1alpha1.NSXServiceAccountPhaseRealized,
+		},
+	}
+	require.NoError(t, r.Client.Create(ctx, obj))
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: obj.Name + nsxsasvc.SecretSuffix, Namespace: obj.Namespace,
+			OwnerReferences: []metav1.OwnerReference{{UID: obj.UID}},
+		},
+		Data: map[string][]byte{
+			nsxsasvc.CAName:         []byte("old CA"),
+			nsxsasvc.SecretCertName: []byte("existing certificate"),
+			nsxsasvc.SecretKeyName:  []byte("existing key"),
+		},
+	}
+	require.NoError(t, r.Client.Create(ctx, secret))
+	patches := gomonkey.ApplyMethodReturn(r.Service.NSXClient, "NSXCheckVersion", true)
+	defer patches.Reset()
+	patches.ApplyMethodReturn(r.Service, "RestoreRealizedNSXServiceAccount", fmt.Errorf("NSX restore temporarily unavailable"))
+
+	_, err = r.Reconcile(ctx, controllerruntime.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NoError(t, os.WriteFile(caFile, []byte(ca), 0600))
+	require.ErrorContains(t, r.RestoreReconcile(), "NSX restore temporarily unavailable")
+	actual := &corev1.Secret{}
+	require.NoError(t, r.Client.Get(ctx, client.ObjectKeyFromObject(secret), actual))
+	expected := secret.DeepCopy()
+	expected.Data[nsxsasvc.CAName], err = r.Service.NSXConfig.CachedCACert()
+	require.NoError(t, err)
+	assert.Equal(t, expected.Data, actual.Data)
+
+	// A retry with the same CA must not rewrite the Secret.
+	version := actual.ResourceVersion
+	require.ErrorContains(t, r.RestoreReconcile(), "NSX restore temporarily unavailable")
+	require.NoError(t, r.Client.Get(ctx, client.ObjectKeyFromObject(secret), actual))
+	assert.Equal(t, version, actual.ResourceVersion)
+
+	require.NoError(t, r.Client.Delete(ctx, actual))
+	t.Run("missing Secret still reaches restore", func(t *testing.T) {
+		require.ErrorContains(t, r.RestoreReconcile(), "NSX restore temporarily unavailable")
+		require.True(t, errors.IsNotFound(r.Client.Get(ctx, client.ObjectKeyFromObject(secret), &corev1.Secret{})))
+	})
+
+	t.Run("owned Secret with no data gets a CA", func(t *testing.T) {
+		empty := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Name: secret.Name, Namespace: secret.Namespace, OwnerReferences: secret.OwnerReferences,
+		}}
+		require.NoError(t, r.Client.Create(ctx, empty))
+		require.ErrorContains(t, r.RestoreReconcile(), "NSX restore temporarily unavailable")
+		require.NoError(t, r.Client.Get(ctx, client.ObjectKeyFromObject(empty), empty))
+		assert.Equal(t, map[string][]byte{nsxsasvc.CAName: expected.Data[nsxsasvc.CAName]}, empty.Data)
+	})
+
+	t.Run("Secret write failure is returned by reconcile", func(t *testing.T) {
+		readWriteClient := fake.NewClientBuilder().WithScheme(r.Scheme).WithObjects(obj, secret).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.UpdateOption) error {
+					return fmt.Errorf("Secret write unavailable")
+				},
+			}).Build()
+		originalClient := r.Service.Client
+		t.Cleanup(func() { r.Service.Client = originalClient })
+		r.Service.Client = readWriteClient
+
+		_, err := r.Reconcile(ctx, controllerruntime.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+		require.ErrorContains(t, err, "refresh CA for NSXServiceAccount")
+		require.ErrorContains(t, err, "Secret write unavailable")
+	})
 }
 
 func TestNSXServiceAccountReconciler_Reconcile_CapacityBackoff(t *testing.T) {
@@ -863,13 +986,10 @@ func TestNSXServiceAccountReconciler_GarbageCollector(t *testing.T) {
 			r.Service = &nsxsasvc.NSXServiceAccountService{
 				Service: servicecommon.Service{
 					NSXClient: &nsx.Client{},
-					NSXConfig: &config.NSXOperatorConfig{
-						NsxConfig: &config.NsxConfig{
-							EnforcementPoint: "vmc-enforcementpoint",
-						},
-					},
+					NSXConfig: config.NewNSXOpertorConfig(),
 				},
 			}
+			r.Service.NSXConfig.EnforcementPoint = "vmc-enforcementpoint"
 			r.StatusUpdater = common.NewStatusUpdater(r.Client, r.Service.NSXConfig, r.Recorder, MetricResType, "ServiceAccount", "NSXServiceAccount")
 			r.Service.SetUpStore()
 			ctx := context.TODO()
@@ -1107,13 +1227,10 @@ func TestNSXServiceAccountReconciler_garbageCollector(t *testing.T) {
 			r.Service = &nsxsasvc.NSXServiceAccountService{
 				Service: servicecommon.Service{
 					NSXClient: &nsx.Client{},
-					NSXConfig: &config.NSXOperatorConfig{
-						NsxConfig: &config.NsxConfig{
-							EnforcementPoint: "vmc-enforcementpoint",
-						},
-					},
+					NSXConfig: config.NewNSXOpertorConfig(),
 				},
 			}
+			r.Service.NSXConfig.EnforcementPoint = "vmc-enforcementpoint"
 			r.StatusUpdater = common.NewStatusUpdater(r.Client, r.Service.NSXConfig, r.Recorder, MetricResType, "ServiceAccount", "NSXServiceAccount")
 			r.Service.SetUpStore()
 			ctx := context.TODO()
@@ -1136,7 +1253,6 @@ func TestNSXServiceAccountReconciler_garbageCollector(t *testing.T) {
 func TestNSXServiceAccountReconciler_validateRealized(t *testing.T) {
 	type args struct {
 		count                 uint16
-		ca                    []byte
 		nsxServiceAccountList *nsxvmwarecomv1alpha1.NSXServiceAccountList
 	}
 	tests := []struct {
@@ -1144,29 +1260,24 @@ func TestNSXServiceAccountReconciler_validateRealized(t *testing.T) {
 		prepareFunc func(*testing.T, *NSXServiceAccountReconciler) *gomonkey.Patches
 		args        args
 		want        uint16
-		want1       []byte
 	}{
 		{
 			name:        "skip",
 			prepareFunc: nil,
 			args: args{
 				count:                 1,
-				ca:                    nil,
 				nsxServiceAccountList: nil,
 			},
-			want:  2,
-			want1: nil,
+			want: 2,
 		},
 		{
 			name:        "last",
 			prepareFunc: nil,
 			args: args{
 				count:                 719,
-				ca:                    nil,
 				nsxServiceAccountList: nil,
 			},
-			want:  0,
-			want1: nil,
+			want: 0,
 		},
 		{
 			name: "validate",
@@ -1183,7 +1294,6 @@ func TestNSXServiceAccountReconciler_validateRealized(t *testing.T) {
 			},
 			args: args{
 				count: 0,
-				ca:    []byte("fakeCA"),
 				nsxServiceAccountList: &nsxvmwarecomv1alpha1.NSXServiceAccountList{
 					Items: []nsxvmwarecomv1alpha1.NSXServiceAccount{{
 						ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "name1"},
@@ -1194,8 +1304,7 @@ func TestNSXServiceAccountReconciler_validateRealized(t *testing.T) {
 					}},
 				},
 			},
-			want:  0,
-			want1: nil,
+			want: 0,
 		},
 		{
 			name: "error getting nsxRestoreStatus",
@@ -1219,7 +1328,6 @@ func TestNSXServiceAccountReconciler_validateRealized(t *testing.T) {
 			},
 			args: args{
 				count: 0,
-				ca:    []byte("fakeCA"),
 				nsxServiceAccountList: &nsxvmwarecomv1alpha1.NSXServiceAccountList{
 					Items: []nsxvmwarecomv1alpha1.NSXServiceAccount{{
 						ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "name1"},
@@ -1230,8 +1338,7 @@ func TestNSXServiceAccountReconciler_validateRealized(t *testing.T) {
 					}},
 				},
 			},
-			want:  0,
-			want1: nil,
+			want: 0,
 		},
 	}
 	for _, tt := range tests {
@@ -1247,9 +1354,8 @@ func TestNSXServiceAccountReconciler_validateRealized(t *testing.T) {
 				patches := tt.prepareFunc(t, r)
 				defer patches.Reset()
 			}
-			got, got1 := r.validateRealized(tt.args.count, tt.args.ca, tt.args.nsxServiceAccountList)
-			assert.Equalf(t, tt.want, got, "validateRealized(%v, %v, %v)", tt.args.count, tt.args.ca, tt.args.nsxServiceAccountList)
-			assert.Equalf(t, tt.want1, got1, "validateRealized(%v, %v, %v)", tt.args.count, tt.args.ca, tt.args.nsxServiceAccountList)
+			got := r.validateRealized(tt.args.count, tt.args.nsxServiceAccountList)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }
@@ -1303,7 +1409,7 @@ func TestCapacityBackoffAfterRestartKeepsRealizedAccountUsable(t *testing.T) {
 	t.Cleanup(clearCCPConnectionCapacityFull)
 	r := newFakeNSXServiceAccountReconciler()
 	r.Service = &nsxsasvc.NSXServiceAccountService{Service: servicecommon.Service{
-		NSXClient: &nsx.Client{}, NSXConfig: &config.NSXOperatorConfig{NsxConfig: &config.NsxConfig{}},
+		NSXClient: &nsx.Client{}, NSXConfig: config.NewNSXOpertorConfig(),
 	}}
 	r.StatusUpdater = common.NewStatusUpdater(r.Client, r.Service.NSXConfig, r.Recorder, MetricResType, "ServiceAccount", "NSXServiceAccount")
 	ctx := context.Background()
