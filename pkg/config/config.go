@@ -4,6 +4,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"go.uber.org/zap"
@@ -52,7 +54,7 @@ type NSXOperatorConfig struct {
 	*K8sConfig
 	*VCConfig
 	*HAConfig
-	configCache      configCache
+	configCache      *configCache
 	LibMode          bool
 	CleanupStateFile string `ini:"-"`
 }
@@ -69,28 +71,71 @@ func (operatorConfig *NSXOperatorConfig) HAEnabled() bool {
 	return false
 }
 
-func (operatorConfig *NSXOperatorConfig) GetCACert() []byte {
-	ca := operatorConfig.configCache.nsxCA
-	if ca == nil {
-		ca = []byte{}
-		caFiles := operatorConfig.CertificateFiles()
-		for _, caFile := range caFiles {
-			caCert, err := os.ReadFile(caFile)
-			if err != nil || len(caCert) == 0 {
-				configLog.Errorf("Failed to read CA file %s, err=%v, skip", caFile, err)
-				continue
-			}
-			ca = append(ca, caCert...)
-			ca = append(ca, []byte("\n")...)
-		}
-		operatorConfig.configCache.nsxCA = ca
-	}
-	return ca
+// Keep the lock and bundle together when a caller copies the operator config.
+type configCache struct {
+	mu    sync.Mutex
+	nsxCA []byte
 }
 
-type configCache struct {
-	// nsxCA stores all file contents of NsxConfig.CaFile in a byte slice
-	nsxCA []byte
+// CachedCACert loads the trust bundle for this operator process.
+// An unsuccessful first read is retried on the next call.
+func (operatorConfig *NSXOperatorConfig) CachedCACert() ([]byte, error) {
+	cache := operatorConfig.configCache
+	if cache == nil {
+		return nil, fmt.Errorf("initialize the NSX CA cache with NewNSXOpertorConfig")
+	}
+
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.nsxCA != nil {
+		return cache.nsxCA, nil
+	}
+	sources, option := operatorConfig.certificateSources()
+	bundle := []byte{}
+	for i, source := range sources {
+		data := []byte(source)
+		inline := strings.HasPrefix(strings.TrimSpace(source), "-----BEGIN CERTIFICATE-----")
+		if !inline {
+			var err error
+			data, err = os.ReadFile(source)
+			if err != nil {
+				return nil, fmt.Errorf("read NSX certificate bundle from %s entry %d: %w", option, i+1, err)
+			}
+		}
+		if !validCertificateBundle(data) {
+			if inline {
+				return nil, fmt.Errorf("invalid NSX certificate bundle in %s entry %d (inline PEM)", option, i+1)
+			}
+			return nil, fmt.Errorf("invalid NSX certificate bundle in %s entry %d (%q)", option, i+1, source)
+		}
+		bundle = append(bundle, data...)
+		bundle = append(bundle, '\n')
+	}
+	cache.nsxCA = bundle
+	return bundle, nil
+}
+
+func validCertificateBundle(data []byte) bool {
+	for {
+		// pem.Decode searches ahead for a decodable block. Reject any skipped
+		// input, including a malformed certificate before a valid one.
+		const begin = "-----BEGIN CERTIFICATE-----"
+		if !bytes.HasPrefix(bytes.TrimSpace(data), []byte(begin)) {
+			return false
+		}
+		block, rest := pem.Decode(data)
+		if block == nil || block.Type != "CERTIFICATE" ||
+			bytes.Count(data[:len(data)-len(rest)], []byte("-----BEGIN ")) != 1 {
+			return false
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return false
+		}
+		if len(bytes.TrimSpace(rest)) == 0 {
+			return true
+		}
+		data = rest
+	}
 }
 
 type DefaultConfig struct {
@@ -304,9 +349,10 @@ func NewNSXOpertorConfig() *NSXOperatorConfig {
 			InventoryBatchSize:   50,
 			TnIdCheckInterval:    300,
 		},
-		K8sConfig: &K8sConfig{},
-		VCConfig:  &VCConfig{},
-		HAConfig:  &HAConfig{},
+		K8sConfig:   &K8sConfig{},
+		VCConfig:    &VCConfig{},
+		HAConfig:    &HAConfig{},
+		configCache: &configCache{},
 	}
 	return defaultNSXOperatorConfig
 }
@@ -426,10 +472,15 @@ func removeEmptyItem(source []string) []string {
 
 // CertificateFiles returns the preferred certificate inputs without changing the configuration.
 func (nsxConfig *NsxConfig) CertificateFiles() []string {
+	sources, _ := nsxConfig.certificateSources()
+	return sources
+}
+
+func (nsxConfig *NsxConfig) certificateSources() ([]string, string) {
 	if len(nsxConfig.LeafCertFile) > 0 {
-		return nsxConfig.LeafCertFile
+		return nsxConfig.LeafCertFile, "nsx_leaf_cert_file"
 	}
-	return nsxConfig.CaFile
+	return nsxConfig.CaFile, "ca_file"
 }
 
 func (nsxConfig *NsxConfig) validateCert() error {
