@@ -4,9 +4,15 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"io/fs"
+	"math/big"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -148,59 +154,52 @@ func TestConfig_GetHA(t *testing.T) {
 	assert.Equal(t, cf.HAEnabled(), true)
 }
 
-func TestNSXOperatorConfig_GetCACert(t *testing.T) {
-	caFile, _ := os.CreateTemp("", "config_test")
-	caFile.Write([]byte("dummy file"))
-	caFile.Close()
-	defer os.Remove(caFile.Name())
-	caFile2, _ := os.CreateTemp("", "config_test")
-	caFile2.Write([]byte("dummy file2"))
-	caFile2.Close()
-	defer os.Remove(caFile2.Name())
-	type fields struct {
-		nsxCA  []byte
-		caFile []string
+func TestNSXOperatorConfig_CACache(t *testing.T) {
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	cert := &x509.Certificate{SerialNumber: big.NewInt(1)}
+	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
+	require.NoError(t, err)
+	data := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	path := filepath.Join(t.TempDir(), "manager.pem")
+	cfg := NewNSXOpertorConfig()
+	cfg.CaFile = []string{string(data), path}
+	// A failed first read must not cache a partial bundle.
+	initial, err := cfg.CachedCACert()
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.Empty(t, initial)
+	require.NoError(t, os.WriteFile(path, data, 0600))
+	want := string(data) + "\n" + string(data) + "\n"
+	assertCached := func() {
+		t.Helper()
+		current, err := cfg.CachedCACert()
+		require.NoError(t, err)
+		require.Equal(t, want, string(current))
 	}
-	tests := []struct {
-		name   string
-		fields fields
-		want   []byte
-	}{
-		{
-			name: "no",
-			fields: fields{
-				nsxCA:  nil,
-				caFile: nil,
-			},
-			want: []byte{},
-		},
-		{
-			name: "cached",
-			fields: fields{
-				nsxCA:  []byte("dummy\n"),
-				caFile: nil,
-			},
-			want: []byte("dummy\n"),
-		},
-		{
-			name: "readFile",
-			fields: fields{
-				nsxCA:  nil,
-				caFile: []string{caFile.Name(), caFile2.Name()},
-			},
-			want: []byte("dummy file\ndummy file2\n"),
-		},
+	assertCached()
+	for _, invalid := range []string{
+		"", "invalid", string(data) + "-----BEGIN CERTIFICATE-----",
+		"-----BEGIN CERTIFICATE-----\ntruncated\n" + string(data),
+		string(data) + "-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----\n" + string(data),
+	} {
+		require.NoError(t, os.WriteFile(path, []byte(invalid), 0600))
+		assertCached()
+		cached, err := cfg.ReloadCACert()
+		require.Error(t, err)
+		require.Equal(t, want, string(cached))
+		assertCached()
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			operatorConfig := &NSXOperatorConfig{
-				NsxConfig:   &NsxConfig{CaFile: tt.fields.caFile},
-				configCache: configCache{nsxCA: tt.fields.nsxCA},
-			}
-			assert.Equalf(t, tt.want, operatorConfig.GetCACert(), "GetCACert()")
-			assert.Equalf(t, tt.want, operatorConfig.configCache.nsxCA, "GetCACert()")
-		})
-	}
+	require.NoError(t, os.Remove(path))
+	cached, err := cfg.ReloadCACert()
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.Equal(t, want, string(cached))
+	cfg.LeafCertFile = []string{string(data)}
+	bundle, err := cfg.ReloadCACert()
+	require.NoError(t, err)
+	require.Equal(t, string(data)+"\n", string(bundle))
+	empty, err := NewNSXOpertorConfig().CachedCACert()
+	require.NoError(t, err)
+	require.Empty(t, empty)
 }
 
 func TestNsxConfig_VpcWcpEnhanceEnabled(t *testing.T) {
