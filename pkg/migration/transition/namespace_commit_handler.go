@@ -25,6 +25,11 @@ type WorkflowDeleter interface {
 type NamespaceCommitHandler struct {
 	Reader    client.Reader
 	Workflows WorkflowDeleter
+	// VerifyWorkflowCommit checks live workflow ownership and all consumers of
+	// the workflow and its backing. On retry it must also account for workflows
+	// already deleted under this batch's persisted Commit checkpoint. The
+	// production integration must fence new consumers through workflow deletion.
+	VerifyWorkflowCommit func(context.Context, *api.NamespaceNetworkTransition, []string) error
 }
 
 func (h *NamespaceCommitHandler) Reconcile(ctx context.Context, req Request) (Result, error) {
@@ -56,6 +61,9 @@ func (h *NamespaceCommitHandler) Reconcile(ctx context.Context, req Request) (Re
 	}
 
 	for _, workflowID := range workflowIDs {
+		if err := h.verifyWorkflowCommit(ctx, batch, []string{workflowID}); err != nil {
+			return Result{}, err
+		}
 		if err := h.Workflows.DeleteWorkflow(ctx, workflowID); err != nil {
 			return Result{}, fmt.Errorf("committing workflow %q: %w", workflowID, err)
 		}
@@ -76,5 +84,21 @@ func (h *NamespaceCommitHandler) validateCommit(ctx context.Context, batch *api.
 			return fmt.Errorf("namespace %q has not completed verified network execution", namespace)
 		}
 	}
-	return checkOtherWorkflowConsumers(ctx, h.Reader, batch.Name, workflowIDs)
+	return h.verifyWorkflowCommit(ctx, batch, workflowIDs)
+}
+
+func (h *NamespaceCommitHandler) verifyWorkflowCommit(ctx context.Context, batch *api.NamespaceNetworkTransition, workflowIDs []string) error {
+	if len(workflowIDs) == 0 {
+		return nil
+	}
+	if err := checkOtherWorkflowConsumers(ctx, h.Reader, batch.Name, workflowIDs); err != nil {
+		return err
+	}
+	if h.VerifyWorkflowCommit == nil {
+		return fmt.Errorf("namespace Commit requires live workflow ownership and dependency verification")
+	}
+	if err := h.VerifyWorkflowCommit(ctx, batch, workflowIDs); err != nil {
+		return fmt.Errorf("verifying live workflow ownership and dependencies: %w", err)
+	}
+	return nil
 }
