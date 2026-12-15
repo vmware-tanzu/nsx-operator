@@ -35,6 +35,7 @@ import (
 	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/remotecommand"
+	remoteexec "k8s.io/client-go/util/exec"
 	"k8s.io/utils/ptr"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
@@ -952,15 +953,11 @@ func deleteYAML(filename string, ns string) error {
 	log.Info("Executing", "cmd", cmd)
 	command.Stdout = &stdout
 	command.Stderr = &stderr
-	err := command.Run()
-	if err != nil {
-		// Ignore error info
-		// very short watch: k8s.io/client-go/tools/watch/informerwatcher.
-		// go:146: Unexpected watch close - watch lasted less than a second and no items received
+	if err := command.Run(); err != nil {
+		err = fmt.Errorf("failed to delete YAML %q in namespace %q: %w (stdout: %s; stderr: %s)", filename, ns, err, stdout.String(), stderr.String())
 		log.Error(err, "Error when deleting YAML file")
-		return nil
+		return err
 	}
-	_, _ = stdout.String(), stderr.String()
 	return nil
 }
 
@@ -1422,17 +1419,23 @@ func checkTrafficByCurl(ns, podname, containername, ip string, port int32, shoul
 	// Use more retries with longer interval to account for LB propagation delay
 	const maxAttempts = 10
 	const retryInterval = 3 * time.Second
+	const curlConnectionFailed = 7
+	const curlTimedOut = 28
 
 	for i := 0; i < maxAttempts; i++ {
 		stdOut, _, err := testData.runCommandFromPod(ns, podname, containername, cmd)
 		statusCode := strings.Trim(stdOut, `"`)
-		isSuccess := err == nil && statusCode == "200"
-
-		if isSuccess == shouldPass {
+		if shouldPass && err == nil && statusCode == "200" {
+			return true
+		}
+		// Require a curl result from the container before treating traffic as blocked.
+		var exitErr remoteexec.CodeExitError
+		if !shouldPass && statusCode == "000" && stderror.As(err, &exitErr) &&
+			(exitErr.ExitStatus() == curlConnectionFailed || exitErr.ExitStatus() == curlTimedOut) {
 			return true
 		}
 		// Log with more context for debugging
-		log.Info("Traffic check attempt", "attempt", i+1, "maxAttempts", maxAttempts, "ip", ip, "statusCode", statusCode, "shouldPass", shouldPass, "isSuccess", isSuccess)
+		log.Info("Traffic check attempt did not match expectation", "attempt", i+1, "maxAttempts", maxAttempts, "ip", ip, "statusCode", statusCode, "shouldPass", shouldPass, "error", err)
 		if i < maxAttempts-1 {
 			time.Sleep(retryInterval)
 		}
