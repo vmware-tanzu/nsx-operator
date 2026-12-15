@@ -10,7 +10,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestConfig_VCConfig(t *testing.T) {
@@ -370,4 +373,44 @@ thumbprint = 81:49:DD:B7:E8:79:55:5D:9E:75:A9:FA:A6:7D:CB:EA:A4:CA:12:C6
 	assert.True(t, loadedCfg2.IsAntreaNSXOnly())
 	assert.True(t, loadedCfg2.EnableAntreaNSXInterworking)
 	assert.False(t, loadedCfg2.EnableVPCNetwork)
+}
+
+func TestVCConfigCredentialValidationDoesNotLogCredentials(t *testing.T) {
+	const secret = "synthetic-password-for-log-regression"
+	const username = "synthetic-user-for-log-regression"
+	tests := []struct {
+		name      string
+		user      string
+		password  string
+		wantError bool
+		wantLog   string
+	}{
+		{name: "missing user", password: secret, wantError: true, wantLog: "VCUser is missing"},
+		{name: "missing password", user: username, wantError: true, wantLog: "VCPassword is missing"},
+		{name: "complete credentials", user: username, password: secret},
+		{name: "no credentials"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			core, logs := observer.New(zap.InfoLevel)
+			original := configLog
+			configLog = zap.New(core).Sugar()
+			t.Cleanup(func() { configLog = original })
+
+			config := &VCConfig{VCEndPoint: "vc.example", SsoDomain: "example.local", HttpsPort: 443, VCUser: tt.user, VCPassword: tt.password}
+			err := config.validate()
+			if tt.wantError {
+				require.Error(t, err)
+				require.Contains(t, logs.All()[0].Message, tt.wantLog)
+			} else {
+				require.NoError(t, err)
+			}
+			for _, entry := range logs.All() {
+				assert.NotContains(t, entry.Message, secret)
+				assert.NotContains(t, entry.Message, username)
+				assert.NotContains(t, entry.ContextMap(), secret)
+				assert.NotContains(t, entry.ContextMap(), username)
+			}
+		})
+	}
 }
