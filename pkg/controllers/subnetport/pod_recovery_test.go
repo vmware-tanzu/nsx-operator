@@ -22,8 +22,7 @@ import (
 	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
 )
 
-// Older pod_v2 releases created a SubnetPort even for unmarked physical
-// Pods. The CR may be the only surviving copy of the guest's MAC address.
+// An unmarked Pod may have its MAC address saved only on its SubnetPort.
 func newUpgradedPod(t *testing.T) (*hostDiscoveryFixture, *podcontroller.PodReconciler) {
 	t.Helper()
 	ctx := context.Background()
@@ -88,6 +87,52 @@ func TestUpgradedPodKeepsSinglePortOwner(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, common.IsReconcileResultRequeue(result))
 	require.Equal(t, 1, f.ports.patches)
+}
+
+func TestUnmarkedPodChecksLiveOwnerBeforeAllocation(t *testing.T) {
+	ctx := context.Background()
+	lookupErr := errors.New("owner lookup failed")
+	legacy := errors.New("reached legacy subnet allocation")
+	for _, tc := range []struct {
+		name    string
+		wantErr error
+	}{
+		{name: "default name"},
+		{name: "fallback name"},
+		{name: "previous Pod UID", wantErr: legacy},
+		{name: "API unavailable", wantErr: lookupErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, p := newUpgradedPod(t)
+			p.Client = podRestoreCachedClient{f.api}
+			require.NoError(t, f.api.Delete(ctx, f.sp))
+			f.sp.ResourceVersion = ""
+			f.sp.Name = common.GenerateSubnetPortName(f.pod, 0)
+			switch tc.name {
+			case "fallback name":
+				f.sp.Name = common.GenerateSubnetPortName(f.pod, 1)
+			case "previous Pod UID":
+				f.sp.OwnerReferences[0].UID = "previous-uid"
+			case "API unavailable":
+				p.APIReader = interceptor.NewClient(f.api.(client.WithWatch), interceptor.Funcs{
+					List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+						return lookupErr
+					},
+				})
+			}
+			require.NoError(t, f.api.Create(ctx, f.sp))
+			f.patches.ApplyFunc(common.GetDefaultSubnetSetByNamespace, func(client.Client, string, string) (*v1alpha1.SubnetSet, error) {
+				return nil, legacy
+			})
+
+			result, err := p.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.pod)})
+			require.ErrorIs(t, err, tc.wantErr)
+			if tc.wantErr == nil {
+				require.True(t, common.IsReconcileResultRequeue(result))
+			}
+			require.Zero(t, f.ports.patches)
+		})
+	}
 }
 
 func TestPodRestoreKeepsExistingAttachment(t *testing.T) {

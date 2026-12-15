@@ -81,8 +81,7 @@ func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		return common.ResultRequeue, err
 	}
 	if nsx.PodV2FeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig) {
-		// Older releases also created CRs for physical Pods. Keep the current
-		// owner's CR in charge so the legacy path cannot rewrite its NSX port.
+		// A CR owned by this Pod UID takes precedence over the node-type marker.
 		subnetPort, err := common.GetSubnetPortForPod(ctx, r.Client, pod)
 		if err != nil {
 			r.StatusUpdater.UpdateFail(ctx, pod, err, "", nil)
@@ -99,6 +98,17 @@ func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 		if port != nil && hasSubnetPortCROwner(port) {
 			return common.ResultRequeueAfter10sec, nil
 		}
+		// Restore already checks live owners in getRestoreList.
+		if port == nil && !r.restoreMode && r.APIReader != nil && pod.Spec.NodeName != "" &&
+			pod.DeletionTimestamp.IsZero() && !common.PodIsDeleted(pod) {
+			owned, err := hasLiveSubnetPortForPod(ctx, r.APIReader, pod)
+			if err != nil {
+				return common.ResultRequeue, err
+			}
+			if owned {
+				return common.ResultRequeueAfter10sec, nil
+			}
+		}
 	}
 	if len(pod.Spec.NodeName) == 0 {
 		log.Info("Pod is not scheduled on Node yet, skipping", "Pod", req.NamespacedName)
@@ -106,6 +116,23 @@ func (r *PodReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 	}
 
 	return r.reconcileLegacy(ctx, req, pod)
+}
+
+// A name collision can leave a Pod with a randomly named SubnetPort.
+func hasLiveSubnetPortForPod(ctx context.Context, reader client.Reader, pod *v1.Pod) (bool, error) {
+	ports := &metav1.PartialObjectMetadataList{}
+	ports.SetGroupVersionKind(v1alpha1.GroupVersion.WithKind("SubnetPortList"))
+	if err := reader.List(ctx, ports, client.InNamespace(pod.Namespace)); err != nil {
+		return false, err
+	}
+	for i := range ports.Items {
+		for _, ref := range ports.Items[i].OwnerReferences {
+			if ref.Kind == "Pod" && ref.UID == pod.UID {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // reconcilePodV2 manages the Kubernetes CR. The SubnetPort controller manages its NSX port.
