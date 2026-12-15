@@ -212,7 +212,8 @@ func (r *DNSRecordReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 
 	batch := dns.NewOwnerScopedAggregatedRouteDNS(owner, rows)
-	if _, err := r.Service.CreateOrUpdateRecords(ctx, batch); err != nil {
+	changed, err := r.Service.CreateOrUpdateRecords(ctx, batch)
+	if err != nil {
 		log.Error(err, "Failed to sync DNSRecord to NSX", "DNSRecord", req.NamespacedName)
 		reason := ReasonDNSRecordFailed
 		message := "Failed to create or update DNS record on NSX"
@@ -222,9 +223,15 @@ func (r *DNSRecordReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			// Keep retrying; the service may already have cleaned up stale records.
 			reason = ReasonDNSRecordValidationFailed
 			message = "DNS record conflict or build validation failed"
-			// Stale-owner cleanup removed the previously published record from NSX;
-			// clear the stale FQDN so the status reflects what is actually published.
-			statusErr := r.updateFailureStatus(ctx, obj, reason, err, message, "")
+			if changed {
+				// Stale-owner cleanup removed the previously published record from the
+				// system; clear the stale FQDN so the status reflects what is published.
+				statusErr := r.updateFailureStatus(ctx, obj, reason, err, message, "")
+				return ResultRequeue, errors.Join(err, statusErr)
+			}
+			// Cleanup was not applied to the system; the old record may still be
+			// published, so keep the last observed FQDN in status.
+			statusErr := r.updateFailureStatus(ctx, obj, reason, err, message)
 			return ResultRequeue, errors.Join(err, statusErr)
 		}
 		statusErr := r.updateFailureStatus(ctx, obj, reason, err, message)
