@@ -970,36 +970,12 @@ func (service *SecurityPolicyService) buildRulePeerGroup(obj *v1alpha1.SecurityP
 	}
 
 	if IsVPCEnabled(service) && groupShared {
-		var projectGroupShare GroupShare
-		var infraGroupShare GroupShare
-
-		log.Debug("Building share in Namespace", "Namespace", obj.ObjectMeta.Namespace)
-		switch groupScope {
-		case InfraScopeGroup:
-			infraGroupShare.shareGroup = &rulePeerGroup
-			// Share group with the project in which SecurityPolicy rule is put
-			sharedWith := service.buildSharedWith(vpcInfo, groupScope)
-			// Build a NSX share resource in infra level
-			nsxInfraShare, err := service.buildGroupShare(obj, &rulePeerGroup, []string{rulePeerGroupPath}, *sharedWith, vpcInfo, groupScope, createdFor)
-			if err != nil {
-				log.Error(err, "Failed to build NSX infra share", "ruleGroupName", rulePeerGroupName)
-				return nil, "", nil, err
-			}
-			infraGroupShare.share = nsxInfraShare
-			return nil, rulePeerGroupPath, &infraGroupShare, err
-		case ProjectInfraScopeGroup:
-			projectGroupShare.shareGroup = &rulePeerGroup
-			// Share group with the VPC in which SecurityPolicy rule is put
-			sharedWith := service.buildSharedWith(vpcInfo, groupScope)
-			// Build a NSX share resource in project level
-			nsxProjectShare, err := service.buildGroupShare(obj, &rulePeerGroup, []string{rulePeerGroupPath}, *sharedWith, vpcInfo, groupScope, createdFor)
-			if err != nil {
-				log.Error(err, "Failed to build NSX project share", "ruleGroupName", rulePeerGroupName)
-				return nil, "", nil, err
-			}
-			projectGroupShare.share = nsxProjectShare
-			return nil, rulePeerGroupPath, &projectGroupShare, err
+		sharedWith := service.buildSharedWith(vpcInfo, groupScope)
+		share, err := service.buildGroupShare(obj, &rulePeerGroup, []string{rulePeerGroupPath}, *sharedWith, vpcInfo, groupScope, createdFor)
+		if err != nil {
+			return nil, "", nil, err
 		}
+		return nil, rulePeerGroupPath, &GroupShare{scope: groupScope, shareGroup: &rulePeerGroup, share: share}, nil
 	}
 
 	return &rulePeerGroup, rulePeerGroupPath, nil, err
