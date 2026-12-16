@@ -42,13 +42,21 @@ func TestSubnetIPPoolsSummary(t *testing.T) {
 		},
 		IPAddressType: "IPv4",
 		PoolUsage: &easv1alpha1.IPPoolUsage{
-			AvailableIPs: 7,
+			AvailableIPsCount: "7",
 		},
 	}
 	s := subnetIPPoolsSummary(pools)
 	assert.Contains(t, s, "id1")
 	assert.Contains(t, s, "IPv4")
 	assert.Contains(t, s, "availableIPs:7")
+
+	pools.IPAddressType = easv1alpha1.IPv6
+	pools.PoolUsage.AvailableIPsCount = "18446744073709551616"
+	assert.Equal(t, "id1(type:IPv6,availableIPs:18446744073709551616)", subnetIPPoolsSummary(pools))
+	pools.PoolUsage.AvailableIPsCount = "0"
+	assert.Equal(t, "id1(type:IPv6,availableIPs:0)", subnetIPPoolsSummary(pools))
+	pools.PoolUsage.AvailableIPsCount = ""
+	assert.Equal(t, "id1(type:IPv6,availableIPs:-)", subnetIPPoolsSummary(pools))
 }
 
 func TestSubnetDHCPStatsSummary(t *testing.T) {

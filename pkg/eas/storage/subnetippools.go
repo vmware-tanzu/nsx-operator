@@ -102,17 +102,24 @@ func (s *SubnetIPPoolsStorage) fetchIPPools(ctx context.Context, namespace, nsxS
 			return nil, fmt.Errorf("subnet IP pool has no ID")
 		}
 		item.SubnetName = name
-		if pool.IpAddressType != nil {
-			item.IPAddressType = easv1alpha1.IPAddressType(controllercommon.ConvertNSXIPAddressTypeToCR(*pool.IpAddressType))
+		if ipType := DerefString(pool.IpAddressType); ipType != "" {
+			item.IPAddressType = easv1alpha1.IPAddressType(controllercommon.ConvertNSXIPAddressTypeToCR(ipType))
+		} else {
+			switch *pool.Id {
+			case "static-ipv4-default":
+				item.IPAddressType = easv1alpha1.IPv4
+			case "static-ipv6-default":
+				item.IPAddressType = easv1alpha1.IPv6
+			}
 		}
 
 		if pool.PoolUsage != nil {
 			pu := pool.PoolUsage
-			// TODO: Migrate EAS pool usage to the exact string counts so IPv6 totals can exceed int64.
+			ipv4 := item.IPAddressType == easv1alpha1.IPv4
 			item.PoolUsage = &easv1alpha1.IPPoolUsage{
-				TotalIPs:               DerefInt64(pu.TotalIps),               //nolint:staticcheck // SA1019: preserve the existing EAS API field.
-				AvailableIPs:           DerefInt64(pu.AvailableIps),           //nolint:staticcheck // SA1019: preserve the existing EAS API field.
-				AllocatedIPAllocations: DerefInt64(pu.AllocatedIpAllocations), //nolint:staticcheck // SA1019: preserve the existing EAS API field.
+				TotalIPsCount:          nsxcommon.IPPoolCount(pu.TotalIpsCount, pu.TotalIps, ipv4),                   //nolint:staticcheck // Legacy IPv4 fallback.
+				AvailableIPsCount:      nsxcommon.IPPoolCount(pu.AvailableIpsCount, pu.AvailableIps, ipv4),           //nolint:staticcheck // Legacy IPv4 fallback.
+				AllocatedIPsCount:      nsxcommon.IPPoolCount(pu.AllocatedIpsCount, pu.AllocatedIpAllocations, ipv4), //nolint:staticcheck // Legacy IPv4 fallback.
 				RequestedIPAllocations: DerefInt64(pu.RequestedIpAllocations),
 				ReservedIPs:            DerefString(pu.ReservedIps),
 			}

@@ -1180,19 +1180,21 @@ func (service *SubnetPortService) checkIPv4Capacity(subnet *model.VpcSubnet, sha
 				log.Error(err, "Failed to get Subnet static IP Pool static-ipv4-default", "Subnet", *subnet.Path)
 				return false, err
 			}
-			if usage := staticIPPool.PoolUsage; usage != nil {
-				if usage.TotalIpsCount != nil {
-					total, err := strconv.Atoi(*usage.TotalIpsCount)
-					if err != nil || total < 0 {
-						return false, fmt.Errorf("invalid total_ips_count %q for Subnet %s", *usage.TotalIpsCount, *subnet.Path)
-					}
-					info.totalStaticIP = total
-				} else if legacyTotal := usage.TotalIps; legacyTotal != nil { //nolint:staticcheck // SA1019: fallback for backward compatibility
-					info.totalStaticIP = int(*legacyTotal)
-				}
-				if sharedSubnet && usage.RequestedIpAllocations != nil {
-					allocatedIPNumber = int(*usage.RequestedIpAllocations)
-				}
+			usage := staticIPPool.PoolUsage
+			var count string
+			if usage != nil {
+				count = servicecommon.IPPoolCount(usage.TotalIpsCount, usage.TotalIps, true) //nolint:staticcheck // Legacy IPv4 fallback.
+			}
+			if count == "" {
+				return false, fmt.Errorf("missing total_ips_count for Subnet %s", *subnet.Path)
+			}
+			total, err := strconv.Atoi(count)
+			if err != nil || total < 0 {
+				return false, fmt.Errorf("invalid total_ips_count %q for Subnet %s", count, *subnet.Path)
+			}
+			info.totalStaticIP = total
+			if sharedSubnet && usage.RequestedIpAllocations != nil {
+				allocatedIPNumber = int(*usage.RequestedIpAllocations)
 			}
 		}
 	} else if dhcpMode == model.SubnetDhcpConfig_MODE_SERVER {

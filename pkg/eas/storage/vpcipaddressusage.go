@@ -119,11 +119,19 @@ func ConvertVpcIpAddressBlocks(nsxBlocks *model.VpcIpAddressBlocks, vpcName, nam
 		if visibility == easv1alpha1.External {
 			ipBlockName = ":" + ipBlockName
 		}
+		cidrs := b.Cidrs
+		if len(cidrs) == 0 {
+			if cidr := DerefString(b.Cidr); cidr != "" { //nolint:staticcheck // Older NSX responses return only cidr.
+				cidrs = []string{cidr}
+			}
+		}
 		block := easv1alpha1.VPCIPAddressBlock{
 			IPBlockName:     ipBlockName,
-			CIDRs:           b.Cidrs,
+			CIDRs:           cidrs,
 			Available:       DerefInt64(b.Available),
 			Total:           DerefInt64(b.Total),
+			IPv6Available:   DerefString(b.Ipv6Available),
+			IPv6Total:       DerefString(b.Ipv6Total),
 			PercentageUsed:  DerefString(b.PercentageUsed),
 			Visibility:      visibility,
 			AllowedUseCases: b.AllowedUseCases,
@@ -134,6 +142,7 @@ func ConvertVpcIpAddressBlocks(nsxBlocks *model.VpcIpAddressBlocks, vpcName, nam
 			ab := easv1alpha1.AllocatedByVPC{
 				AccessMode:     toAccessMode(DerefString(b.AllocatedByVpc.AccessMode)),
 				Count:          DerefInt64(b.AllocatedByVpc.Count),
+				IPv6Count:      DerefString(b.AllocatedByVpc.Ipv6Count),
 				PercentageUsed: DerefString(b.AllocatedByVpc.PercentageUsed),
 			}
 			for _, ip := range b.AllocatedByVpc.IpAddresses {

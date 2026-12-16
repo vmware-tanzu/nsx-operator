@@ -2,11 +2,24 @@ package common
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
+
+// IPPoolCount returns the exact count when present. Legacy integer fields
+// provide an exact fallback for IPv4 pools only.
+func IPPoolCount(exact *string, legacy *int64, ipv4 bool) string {
+	if exact != nil && *exact != "" {
+		return *exact
+	}
+	if ipv4 && legacy != nil && *legacy >= 0 {
+		return strconv.FormatInt(*legacy, 10)
+	}
+	return ""
+}
 
 func (service *Service) GetNamespaceUID(ns string) (nsUid types.UID) {
 	namespace := &corev1.Namespace{}

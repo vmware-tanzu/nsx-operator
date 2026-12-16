@@ -28,10 +28,16 @@ type VPCIPAddressBlock struct {
 	// CIDR address for IPBlock.
 	// Deprecated: Use CIDRs instead.
 	CIDR string `json:"cidr,omitempty"`
-	// Total IP address space.
+	// Total IPv4 address space.
 	Total int64 `json:"total"`
-	// Available IP address space.
+	// Available IPv4 address space.
 	Available int64 `json:"available"`
+	// Total IPv6 address space, as a decimal string.
+	// +optional
+	IPv6Total string `json:"ipv6Total,omitempty"`
+	// Available IPv6 address space, as a decimal string.
+	// +optional
+	IPv6Available string `json:"ipv6Available,omitempty"`
 	// Percentage of used IP address space.
 	PercentageUsed string `json:"percentageUsed,omitempty"`
 	// Visibility of IP Block. Must be External or Private.
@@ -61,8 +67,11 @@ const (
 )
 
 type AllocatedByVPC struct {
-	// Count of used IPs by VPC from the IP Block.
+	// Count of IPv4 addresses used by the VPC from the IP block.
 	Count int64 `json:"count"`
+	// Count of IPv6 addresses used by the VPC from the IP block, as a decimal string.
+	// +optional
+	IPv6Count string `json:"ipv6Count,omitempty"`
 	// IPAddresses contains CIDR and subnet or IP address allocation.
 	// +listType=atomic
 	IPAddresses []VPCIPAddress `json:"ipAddresses,omitempty"`

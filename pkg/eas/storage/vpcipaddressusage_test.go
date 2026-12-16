@@ -5,6 +5,7 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -151,6 +152,57 @@ func TestConvertVpcIpAddressBlocks_ZeroIntegers(t *testing.T) {
 	assert.Equal(t, int64(0), out.IPBlocks[0].Total)
 	assert.Equal(t, int64(0), out.IPBlocks[0].Available)
 	assert.Equal(t, int64(0), out.IPBlocks[0].AllocatedByVPC.Count)
+}
+
+func TestConvertVpcIpAddressBlocks_IPv6Counts(t *testing.T) {
+	blocks := &model.VpcIpAddressBlocks{
+		IpBlocks: []model.VpcIpAddressBlock{
+			{
+				Ipv6Total:     strPtr("18446744073709551616"),
+				Ipv6Available: strPtr("0"),
+				AllocatedByVpc: &model.AllocatedByVpc{
+					Ipv6Count: strPtr("18446744073709551616"),
+				},
+			},
+		},
+	}
+	out := ConvertVpcIpAddressBlocks(blocks, "vpc1", "ns1")
+	require.Len(t, out.IPBlocks, 1)
+	encoded, err := json.Marshal(out.IPBlocks[0])
+	require.NoError(t, err)
+	assert.JSONEq(t, `{
+		"total": 0,
+		"available": 0,
+		"ipv6Total": "18446744073709551616",
+		"ipv6Available": "0",
+		"allocatedByVPC": {"count": 0, "ipv6Count": "18446744073709551616"}
+	}`, string(encoded))
+}
+
+func TestConvertVpcIpAddressBlocks_LegacyIPv4Response(t *testing.T) {
+	blocks := &model.VpcIpAddressBlocks{IpBlocks: []model.VpcIpAddressBlock{
+		{
+			Cidr:           strPtr("192.0.2.0/24"),
+			Total:          common.Int64(256),
+			Available:      common.Int64(0),
+			AllocatedByVpc: &model.AllocatedByVpc{Count: common.Int64(256)},
+		},
+		{
+			Cidr:  strPtr("192.0.2.0/24"),
+			Cidrs: []string{"2001:db8::/32"},
+		},
+	}}
+	out := ConvertVpcIpAddressBlocks(blocks, "vpc1", "ns1")
+	require.Len(t, out.IPBlocks, 2)
+	assert.Equal(t, []string{"2001:db8::/32"}, out.IPBlocks[1].CIDRs)
+	data, err := json.Marshal(out.IPBlocks[0])
+	require.NoError(t, err)
+	assert.JSONEq(t, `{
+		"cidrs":["192.0.2.0/24"],
+		"total":256,
+		"available":0,
+		"allocatedByVPC":{"count":256}
+	}`, string(data))
 }
 
 func TestToAccessMode(t *testing.T) {

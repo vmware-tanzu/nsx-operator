@@ -48,7 +48,7 @@ func TestSubnetIPPoolsStorage_ConvertToTable_Success(t *testing.T) {
 	obj := &easv1alpha1.SubnetIPPool{
 		ObjectMeta:    metav1.ObjectMeta{Name: "sub1", Namespace: "ns1"},
 		IPAddressType: "IPv4",
-		PoolUsage:     &easv1alpha1.IPPoolUsage{AvailableIPs: 200},
+		PoolUsage:     &easv1alpha1.IPPoolUsage{AvailableIPsCount: "200"},
 	}
 	table, err := r.ConvertToTable(context.Background(), obj, nil)
 	require.NoError(t, err)

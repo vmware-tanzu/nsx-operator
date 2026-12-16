@@ -52,7 +52,7 @@ func TestSharedSubnetRetryAfterCommittedTimeout(t *testing.T) {
 	backend := &commitThenTimeoutClient{}
 	s.NSXClient.PortClient = backend
 	s.NSXClient.IPPoolClient = &mockFuncIPPoolClient{getFunc: func(_, _, _, _, _ string) (model.IpAddressPool, error) {
-		return model.IpAddressPool{PoolUsage: &model.PolicyPoolUsage{TotalIps: common.Int64(1), RequestedIpAllocations: common.Int64(int64(len(backend.committed)))}}, nil
+		return model.IpAddressPool{PoolUsage: &model.PolicyPoolUsage{TotalIpsCount: common.String("1"), RequestedIpAllocations: common.Int64(int64(len(backend.committed)))}}, nil
 	}}
 	patches := gomonkey.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, _ int) bool { return false })
 	defer patches.Reset()

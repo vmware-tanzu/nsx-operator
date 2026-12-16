@@ -46,19 +46,18 @@ type SubnetIPPoolList struct {
 
 // IPPoolUsage represents the usage statistics of a static IP pool.
 type IPPoolUsage struct {
-	// TotalIPs is the total number of IP addresses in the pool.
+	// TotalIPsCount is the exact total number of IP addresses in the pool, as a decimal string.
 	// +optional
-	TotalIPs int64 `json:"totalIPs,omitempty"`
+	TotalIPsCount string `json:"totalIPsCount,omitempty"`
+	// AvailableIPsCount is the exact number of available IP addresses, as a decimal string.
+	// +optional
+	AvailableIPsCount string `json:"availableIPsCount,omitempty"`
+	// AllocatedIPsCount is the exact number of allocated IP addresses, including addresses pending release, as a decimal string.
+	// +optional
+	AllocatedIPsCount string `json:"allocatedIPsCount,omitempty"`
 	// RequestedIPAllocations is the number of IP allocations that have been requested from this pool.
 	// +optional
 	RequestedIPAllocations int64 `json:"requestedIPAllocations,omitempty"`
-	// AllocatedIPAllocations is the number of IP allocations that have been committed.
-	// This field may temporarily mismatch RequestedIPAllocations due to a delay when releasing a deallocated IP address.
-	// +optional
-	AllocatedIPAllocations int64 `json:"allocatedIPAllocations,omitempty"`
-	// AvailableIPs is the number of IP addresses still available for allocation.
-	// +optional
-	AvailableIPs int64 `json:"availableIPs,omitempty"`
 	// ReservedIPs is the number of IP addresses in the pool that are reserved and not available for workload allocation.
 	// They are reserved as part of dynamic or static IP reservations.
 	// +optional
