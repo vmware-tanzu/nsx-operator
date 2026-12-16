@@ -1,11 +1,14 @@
 package node
 
 import (
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/logger"
@@ -14,15 +17,32 @@ import (
 )
 
 var (
-	log              = logger.Log
-	ResourceTypeNode = servicecommon.ResourceTypeNode
-	MarkedForDelete  = true
+	log                = logger.Log
+	ResourceTypeNode   = servicecommon.ResourceTypeNode
+	MarkedForDelete    = true
+	errHostInvalidated = errors.New("host invalidated during inventory read")
 )
+
+// Allow a burst of first-time lookups to reuse a complete NSX read. Once a
+// workload references a host, NodeStore owns it until refresh or invalidation.
+const inventoryReuseWindow = 30 * time.Second
 
 type NodeService struct {
 	servicecommon.Service
 	NodeStore *NodeStore
 	stopChan  chan struct{}
+	// Serialize full inventory reads. Cache hits and deletions only need mu.
+	refreshMu sync.Mutex
+	// Protect publication and promotion from the last complete inventory.
+	mu           sync.RWMutex
+	unreferenced map[string]*model.HostTransportNode
+	reuseUntil   time.Time
+	// Hostnames deleted since the current inventory read began. Skip their
+	// records when publishing that read to either cache.
+	invalidatedDuringRead sets.Set[string]
+	// Keep the last entry for hosts whose identity could not be established,
+	// but require rediscovery before returning them to a caller.
+	invalidHosts map[string]error
 }
 
 func InitializeNode(service servicecommon.Service) (*NodeService, error) {
@@ -68,95 +88,223 @@ func (service *NodeService) startPeriodicSync() {
 	}()
 }
 
-func (service *NodeService) syncAllNodes() error {
-	log.Info("Periodically syncing nodes from NSX")
-	nodeResults, err := service.NSXClient.HostTransPortNodesClient.List("default", "default", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	err = nsxutil.TransNSXApiError(err)
-	if err != nil {
-		return fmt.Errorf("failed to list HostTransportNodes: %s", err)
-	}
-
-	keys := service.NodeStore.ListIndexFuncValues(servicecommon.IndexKeyNodeName)
-
-	nsxNodeMap := make(map[string]*model.HostTransportNode)
-	for i := range nodeResults.Results {
-		node := nodeResults.Results[i]
-		if node.NodeDeploymentInfo != nil && node.NodeDeploymentInfo.Fqdn != nil {
-			nsxNodeMap[strings.ToLower(*node.NodeDeploymentInfo.Fqdn)] = &node
+// listNodes reads the existing default site/enforcement-point inventory scope.
+// Cursors are opaque. No cache changes are allowed until every page succeeds.
+func (service *NodeService) listNodes() ([]model.HostTransportNode, error) {
+	var nodes []model.HostTransportNode
+	var cursor *string
+	var expectedCount *int64
+	seen := map[string]bool{}
+	// Bound even a broken backend that issues a different cursor forever.
+	const maxPages = 10000
+	for page := 0; page < maxPages; page++ {
+		result, err := service.NSXClient.HostTransPortNodesClient.List("default", "default", cursor, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		if err = nsxutil.TransNSXApiError(err); err != nil {
+			return nil, fmt.Errorf("failed to list HostTransportNodes on page %d: %w", page+1, err)
 		}
-	}
-
-	for key := range keys {
-		if nsxNode, ok := nsxNodeMap[key]; ok {
-			// Node exists in NSX, update local store
-			if err := service.NodeStore.Apply(nsxNode); err != nil {
-				log.Error(err, "failed to apply node to store", "nodeName", key)
-			}
-		} else {
-			// Node is in local store but no longer in NSX, mark for delete and remove
-			log.Info("Node found in local store but missing in NSX, deleting from store", "nodeName", key)
-			nodes := service.NodeStore.GetByIndex(servicecommon.IndexKeyNodeName, key)
-			for _, node := range nodes {
-				node.MarkedForDelete = servicecommon.Bool(true)
-				if err := service.NodeStore.Apply(node); err != nil {
-					log.Error(err, "failed to delete node from store", "nodeName", key)
-				}
-			}
+		if page == 0 {
+			expectedCount = result.ResultCount
 		}
+		nodes = append(nodes, result.Results...)
+		if result.Cursor == nil || *result.Cursor == "" {
+			if expectedCount != nil && *expectedCount != int64(len(nodes)) {
+				return nil, fmt.Errorf("incomplete HostTransportNodes inventory: expected %d results, received %d", *expectedCount, len(nodes))
+			}
+			return nodes, nil
+		}
+		if strings.TrimSpace(*result.Cursor) == "" || seen[*result.Cursor] {
+			return nil, fmt.Errorf("invalid or repeated HostTransportNodes cursor on page %d", page+1)
+		}
+		seen[*result.Cursor] = true
+		cursor = result.Cursor
+	}
+	return nil, fmt.Errorf("HostTransportNodes inventory exceeded %d pages", maxPages)
+}
+
+func validateNode(node *model.HostTransportNode) error {
+	if node == nil || node.UniqueId == nil || strings.TrimSpace(*node.UniqueId) == "" {
+		return fmt.Errorf("transport node has no unique ID")
+	}
+	if node.NodeDeploymentInfo == nil || node.NodeDeploymentInfo.Fqdn == nil || strings.TrimSpace(*node.NodeDeploymentInfo.Fqdn) == "" {
+		return fmt.Errorf("transport node %s has no hostname", *node.UniqueId)
 	}
 	return nil
 }
 
+// The caller holds refreshMu. Do not hold mu while fetching pages from NSX.
+func (service *NodeService) refreshLocked(requestedName string) (*model.HostTransportNode, error) {
+	service.mu.Lock()
+	invalidated := sets.New[string]()
+	service.invalidatedDuringRead = invalidated
+	service.mu.Unlock()
+
+	nodes, err := service.listNodes()
+	byName := make(map[string][]*model.HostTransportNode)
+	idCount := make(map[string]int)
+	var unnamed bool
+	for i := range nodes {
+		node := &nodes[i]
+		if node.MarkedForDelete != nil && *node.MarkedForDelete {
+			continue
+		}
+		if node.UniqueId != nil {
+			idCount[*node.UniqueId]++
+		}
+		if node.NodeDeploymentInfo == nil || node.NodeDeploymentInfo.Fqdn == nil || strings.TrimSpace(*node.NodeDeploymentInfo.Fqdn) == "" {
+			unnamed = true
+			continue
+		}
+		name := strings.ToLower(*node.NodeDeploymentInfo.Fqdn)
+		byName[name] = append(byName[name], node)
+	}
+
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	service.invalidatedDuringRead = nil
+	if err != nil {
+		return nil, err
+	}
+	tracked := service.NodeStore.ListIndexFuncValues(servicecommon.IndexKeyNodeName)
+	if requestedName != "" {
+		tracked.Insert(requestedName)
+	}
+	names := tracked.Clone()
+	for name := range byName {
+		names.Insert(name)
+	}
+	items := make([]interface{}, 0, len(tracked))
+	unreferenced := make(map[string]*model.HostTransportNode)
+	invalid := make(map[string]error)
+	var requested *model.HostTransportNode
+	var refreshErrors []error
+	for name := range names {
+		if invalidated.Has(name) {
+			continue
+		}
+		matches := byName[name]
+		var problem error
+		switch len(matches) {
+		case 0:
+			if unnamed {
+				problem = fmt.Errorf("cannot establish absence of host %s: inventory contains a transport node without a hostname", name)
+			}
+		case 1:
+			node := matches[0]
+			if err := validateNode(node); err != nil {
+				problem = fmt.Errorf("host %s: %w", name, err)
+			} else if idCount[*node.UniqueId] != 1 {
+				problem = fmt.Errorf("ambiguous unique ID %s for host %s", *node.UniqueId, name)
+			} else if tracked.Has(name) {
+				items = append(items, node)
+				if name == requestedName {
+					requested = node
+				}
+			} else {
+				unreferenced[name] = node
+			}
+		default:
+			problem = fmt.Errorf("ambiguous hostname %s: %d transport nodes match", name, len(matches))
+		}
+		if problem != nil && tracked.Has(name) {
+			invalid[name] = problem
+			refreshErrors = append(refreshErrors, problem)
+			for _, old := range service.NodeStore.GetByIndex(servicecommon.IndexKeyNodeName, name) {
+				// A valid host may now own this ID. Never overwrite it with an
+				// old entry retained only for diagnostics.
+				if old.UniqueId != nil && idCount[*old.UniqueId] == 0 {
+					items = append(items, old)
+				}
+			}
+		}
+	}
+	if err := service.NodeStore.Replace(items, ""); err != nil {
+		return nil, fmt.Errorf("failed to replace transport node cache: %w", err)
+	}
+	service.invalidHosts = invalid
+	service.unreferenced = unreferenced
+	service.reuseUntil = time.Now().Add(inventoryReuseWindow)
+	if requestedName != "" {
+		if invalidated.Has(requestedName) {
+			return nil, fmt.Errorf("%s: %w", requestedName, errHostInvalidated)
+		}
+		return requested, invalid[requestedName]
+	}
+	return nil, errors.Join(refreshErrors...)
+}
+
+func (service *NodeService) syncAllNodes() error {
+	service.refreshMu.Lock()
+	defer service.refreshMu.Unlock()
+	_, err := service.refreshLocked("")
+	return err
+}
+
+// Claim a verified host from the last complete read on its first reference.
+// Missing or ambiguous hosts always fall through to a fresh inventory read.
+func (service *NodeService) resolveCached(name string) (*model.HostTransportNode, error) {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	cached := service.NodeStore.GetByIndex(servicecommon.IndexKeyNodeName, name)
+	if service.invalidHosts[name] == nil && len(cached) == 1 && validateNode(cached[0]) == nil {
+		return cached[0], nil
+	}
+	node := service.unreferenced[name]
+	if node == nil || !time.Now().Before(service.reuseUntil) {
+		return nil, nil
+	}
+	if err := service.NodeStore.Add(node); err != nil {
+		return nil, err
+	}
+	delete(service.unreferenced, name)
+	return node, nil
+}
+
+// GetNodeByName is a cache-only view. Consumers that need discovery use
+// ResolveNodeByName, which also preserves backend errors.
 func (service *NodeService) GetNodeByName(nodeName string) []*model.HostTransportNode {
+	service.mu.RLock()
+	defer service.mu.RUnlock()
+	if service.invalidHosts[strings.ToLower(nodeName)] != nil {
+		return nil
+	}
 	return service.NodeStore.GetByIndex(servicecommon.IndexKeyNodeName, strings.ToLower(nodeName))
 }
 
-func (service *NodeService) SyncNodeStore(nodeName string, deleted bool) error {
-	nodeNameLower := strings.ToLower(nodeName)
-
-	if deleted {
-		log.Info("Deleting node from store", "nodeName", nodeName)
-		nodes := service.NodeStore.GetByIndex(servicecommon.IndexKeyNodeName, nodeNameLower)
-		for _, node := range nodes {
-			node.MarkedForDelete = servicecommon.Bool(true)
-			if err := service.NodeStore.Apply(node); err != nil {
-				return fmt.Errorf("failed to delete node %s from store: %s", nodeName, err)
-			}
-		}
-		return nil
+// ResolveNodeByName discovers an explicitly referenced host without a Kubernetes
+// Node event. A nil node with no error means a complete inventory had no match;
+// failures and invalid identities are never cached as a successful lookup.
+func (service *NodeService) ResolveNodeByName(nodeName string) (*model.HostTransportNode, error) {
+	if strings.TrimSpace(nodeName) == "" {
+		return nil, fmt.Errorf("transport node hostname is empty")
 	}
-
-	nodes := service.NodeStore.GetByIndex(servicecommon.IndexKeyNodeName, nodeNameLower)
-	if len(nodes) > 1 {
-		return fmt.Errorf("multiple nodes found for node name %s in store", nodeName)
+	name := strings.ToLower(nodeName)
+	if node, err := service.resolveCached(name); node != nil || err != nil {
+		return node, err
 	}
-	if len(nodes) == 1 {
-		log.Debug("Node already cached, skipping NSX query in event handler", "nodeName", nodeName)
-		return nil
+	service.refreshMu.Lock()
+	defer service.refreshMu.Unlock()
+	// Another lookup may have published all pages while we waited.
+	if node, err := service.resolveCached(name); node != nil || err != nil {
+		return node, err
 	}
+	return service.refreshLocked(name)
+}
 
-	log.Info("Node cache missed, querying from NSX", "nodeName", nodeName)
-	nodeResults, err := service.NSXClient.HostTransPortNodesClient.List("default", "default", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	err = nsxutil.TransNSXApiError(err)
-	if err != nil {
-		return fmt.Errorf("failed to list HostTransportNodes: %s", err)
+// InvalidateHost drops the cached identity when its Kubernetes Node is deleted.
+// A later Pod or SubnetPort reference can rediscover the host from NSX.
+func (service *NodeService) InvalidateHost(nodeName string) error {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	name := strings.ToLower(nodeName)
+	if service.invalidatedDuringRead != nil {
+		service.invalidatedDuringRead.Insert(name)
 	}
-
-	synced := false
-	for i := range nodeResults.Results {
-		node := nodeResults.Results[i]
-		if node.NodeDeploymentInfo != nil && node.NodeDeploymentInfo.Fqdn != nil && strings.EqualFold(*node.NodeDeploymentInfo.Fqdn, nodeName) {
-			if err := service.NodeStore.Apply(&node); err != nil {
-				return fmt.Errorf("failed to apply node %s to store: %s", nodeName, err)
-			}
-			synced = true
-			log.Info("Successfully synced node from NSX", "nodeName", nodeName)
-			break
+	delete(service.unreferenced, name)
+	for _, node := range service.NodeStore.GetByIndex(servicecommon.IndexKeyNodeName, name) {
+		if err := service.NodeStore.Delete(node); err != nil {
+			return fmt.Errorf("failed to invalidate transport node %s: %w", nodeName, err)
 		}
 	}
-
-	if !synced {
-		return fmt.Errorf("node %s not found in NSX", nodeName)
-	}
+	delete(service.invalidHosts, name)
 	return nil
 }

@@ -663,6 +663,23 @@ func isPodConditionSemanticEqual(matchedCondition, newCondition *v1.PodCondition
 	return matchedCondition != nil && matchedCondition.Status == newCondition.Status && matchedCondition.Reason == newCondition.Reason && matchedCondition.Message == newCondition.Message
 }
 
+// SubnetPortRestoreIP keeps subnet selection and garbage collection in sync.
+// A CR recreated from Pod status has an IP but may not yet have a gateway.
+func SubnetPortRestoreIP(addresses []v1alpha1.NetworkInterfaceIPAddress) net.IP {
+	for _, address := range addresses {
+		if ip := net.ParseIP(address.Gateway); ip != nil {
+			return ip
+		}
+		if ip := net.ParseIP(strings.SplitN(address.IPAddress, "/", 2)[0]); ip != nil {
+			return ip
+		}
+	}
+	return nil
+}
+
+// ErrNoMatchingSubnet distinguishes an unrelated IP from an invalid subnet CIDR.
+var ErrNoMatchingSubnet = errors.New("failed to find Subnet matching IP")
+
 func GetSubnetByIP(subnets []*model.VpcSubnet, ip net.IP) (string, error) {
 	for _, subnet := range subnets {
 		for _, cidr := range subnet.IpAddresses {
@@ -675,7 +692,7 @@ func GetSubnetByIP(subnets []*model.VpcSubnet, ip net.IP) (string, error) {
 			}
 		}
 	}
-	return "", fmt.Errorf("failed to find Subnet matching IP %s", ip)
+	return "", fmt.Errorf("%w %s", ErrNoMatchingSubnet, ip)
 }
 
 func listSubnetSet(ctx context.Context, client k8sclient.Client, ns string, label k8sclient.MatchingLabels) (*v1alpha1.SubnetSet, error) {
@@ -826,6 +843,11 @@ func IsTepLessMode(k8sClient k8sclient.Client, ctx context.Context, ns string) (
 		}
 	}
 	return false, nil
+}
+
+// IsVirtualNodePod checks the node type published on the Pod before its first reconcile.
+func IsVirtualNodePod(pod *v1.Pod) bool {
+	return pod.Annotations[servicecommon.AnnotationPodNodeType] == servicecommon.PodNodeTypeVirtualNode
 }
 
 // PodIsDeleted reports whether the Pod has reached a terminal phase (Succeeded / Failed).
@@ -1062,6 +1084,9 @@ func GetPodNameForSubnetPort(subnetPort *v1alpha1.SubnetPort) string {
 	return ""
 }
 
+// ErrPodOwnerChanged means a different Pod now occupies the owner's name.
+var ErrPodOwnerChanged = errors.New("UID changed")
+
 // GetPodForSubnetPort resolves the owner by UID as well as name. A replacement Pod
 // with the same name must not inherit an orphaned SubnetPort's reconciliation.
 func GetPodForSubnetPort(ctx context.Context, reader k8sclient.Reader, subnetPort *v1alpha1.SubnetPort) (*v1.Pod, error) {
@@ -1077,7 +1102,7 @@ func GetPodForSubnetPort(ctx context.Context, reader k8sclient.Reader, subnetPor
 			return nil, err
 		}
 		if pod.UID != ref.UID {
-			return nil, fmt.Errorf("SubnetPort %s/%s owner Pod %s UID changed from %s to %s", subnetPort.Namespace, subnetPort.Name, ref.Name, ref.UID, pod.UID)
+			return nil, fmt.Errorf("SubnetPort %s/%s owner Pod %s %w from %s to %s", subnetPort.Namespace, subnetPort.Name, ref.Name, ErrPodOwnerChanged, ref.UID, pod.UID)
 		}
 		return pod, nil
 	}
@@ -1143,7 +1168,18 @@ func GetNodeByName(nodeServiceReader servicecommon.NodeServiceReader, nodeName s
 	if nodeServiceReader == nil {
 		return nil, fmt.Errorf("nodeServiceReader is nil")
 	}
-	nodes := nodeServiceReader.GetNodeByName(nodeName)
+	var nodes []*model.HostTransportNode
+	if resolver, ok := nodeServiceReader.(servicecommon.NodeServiceResolver); ok {
+		node, err := resolver.ResolveNodeByName(nodeName)
+		if err != nil {
+			return nil, err
+		}
+		if node != nil {
+			nodes = []*model.HostTransportNode{node}
+		}
+	} else {
+		nodes = nodeServiceReader.GetNodeByName(nodeName)
+	}
 	if len(nodes) == 0 {
 		return nil, &NodeNotFoundError{NodeName: nodeName}
 	}
@@ -1157,6 +1193,9 @@ func GetNodeByName(nodeServiceReader servicecommon.NodeServiceReader, nodeName s
 			nodeIDs = append(nodeIDs, *node.UniqueId)
 		}
 		return nil, fmt.Errorf("multiple node IDs found for node %s: %v", nodeName, nodeIDs)
+	}
+	if nodes[0] == nil || nodes[0].UniqueId == nil || strings.TrimSpace(*nodes[0].UniqueId) == "" {
+		return nil, fmt.Errorf("transport node %s has no unique ID", nodeName)
 	}
 	return nodes[0], nil
 }

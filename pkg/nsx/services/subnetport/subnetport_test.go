@@ -2494,6 +2494,11 @@ func TestSubnetPortService_portAlreadyRealized(t *testing.T) {
 		},
 	}
 	assert.True(t, service.portAlreadyRealized(subnetPortReady, nsxSubnetPortWithBOTH))
+	ownedByPod := subnetPortReady.DeepCopy()
+	ownedByPod.OwnerReferences = []metav1.OwnerReference{{Kind: "Pod", Name: "workload", UID: "pod-uid"}}
+	assert.False(t, service.portAlreadyRealized(ownedByPod, nsxSubnetPortWithBOTH))
+	ownedByPod.Status.Attachment.ID = *nsxSubnetPortWithBOTH.Attachment.Id
+	assert.True(t, service.portAlreadyRealized(ownedByPod, nsxSubnetPortWithBOTH))
 
 	// SubnetPort: not realized
 	subnetPortNotReady := &v1alpha1.SubnetPort{

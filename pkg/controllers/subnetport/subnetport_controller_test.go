@@ -3417,6 +3417,7 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 					func(s *subnetport.SubnetPortStore, uid types.UID) (*model.VpcSubnetPort, error) {
 						return nil, nil
 					})
+				k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 				patches.ApplyFunc((*SubnetPortReconciler).getSubnetBySubnetPort, func(r *SubnetPortReconciler, subnetPort *v1alpha1.SubnetPort) (string, error) {
 					return "subnet-path-1", nil
 				})
@@ -3450,6 +3451,7 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 					func(s *subnetport.SubnetPortStore, uid types.UID) (*model.VpcSubnetPort, error) {
 						return nil, nil
 					})
+				k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 				patches.ApplyFunc((*SubnetPortReconciler).getSubnetBySubnetPort, func(r *SubnetPortReconciler, subnetPort *v1alpha1.SubnetPort) (string, error) {
 					return "", errors.New("mocked getSubnetBySubnetPort error")
 				})
@@ -3482,8 +3484,10 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 			patches := tt.prepareFunc(t, r)
 			defer patches.Reset()
 			r.restoreMode = tt.restoreMode
-			// Expanded to consume 8 return values properly
-			isExisting, isStale, subnetPath, _, _, interfaceType, _, err := r.CheckAndGetSubnetPathForSubnetPort(ctx, tt.subnetport)
+			isExisting, isStale, subnetPath, uid, lock, interfaceType, _, err := r.CheckAndGetSubnetPathForSubnetPort(ctx, tt.subnetport)
+			if lock != nil {
+				defer common.RUnlockSubnetSet(*uid, lock)
+			}
 			assert.Equal(t, tt.expectedIsStale, isStale)
 			assert.Equal(t, tt.expectedIsExisting, isExisting)
 			if tt.expectedErr != "" {
@@ -3984,12 +3988,6 @@ func TestSubnetPortReconciler_getSubnetBySubnetPort(t *testing.T) {
 		}, nil
 	})
 
-	// SubnetPort with default SubnetSet
-	patches.ApplyFunc(common.GetDefaultSubnetSetByNamespace, func(client client.Client, namespace string, resourceType string) (*v1alpha1.SubnetSet, error) {
-		return &v1alpha1.SubnetSet{
-			ObjectMeta: metav1.ObjectMeta{Name: "vm-default", Namespace: "ns-1"},
-		}, nil
-	})
 	patches.ApplyFunc((*subnet.SubnetService).GetSubnetByCR, func(s *subnet.SubnetService, subnet *v1alpha1.Subnet) (*model.VpcSubnet, error) {
 		return &model.VpcSubnet{
 			Path:        servicecommon.String("/subnet-1"),
@@ -4021,7 +4019,7 @@ func TestSubnetPortReconciler_getSubnetBySubnetPort(t *testing.T) {
 				},
 			},
 		},
-	}, subnetCR)
+	}, subnetCR, nil)
 	assert.Nil(t, err)
 	assert.Equal(t, "/subnet-1", subnetPath)
 
@@ -4041,7 +4039,7 @@ func TestSubnetPortReconciler_getSubnetBySubnetPort(t *testing.T) {
 				},
 			},
 		},
-	}, subnetCR)
+	}, subnetCR, nil)
 	assert.Contains(t, err.Error(), "failed to find Subnet matching")
 
 	// SubnetPort with Subnet - not pass subnet
@@ -4060,11 +4058,10 @@ func TestSubnetPortReconciler_getSubnetBySubnetPort(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, nil, nil)
 	assert.Contains(t, err.Error(), "Subnet CR ns-1/subnet-1 not provided")
 
 	// SubnetPort with SubnetSet
-	k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 	subnetPath, err = r.getSubnetBySubnetPort(&v1alpha1.SubnetPort{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "SubnetPort-1",
@@ -4080,7 +4077,7 @@ func TestSubnetPortReconciler_getSubnetBySubnetPort(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, nil, &v1alpha1.SubnetSet{})
 	assert.Nil(t, err)
 	assert.Equal(t, "/subnet-3", subnetPath)
 
@@ -4097,7 +4094,7 @@ func TestSubnetPortReconciler_getSubnetBySubnetPort(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, nil, &v1alpha1.SubnetSet{})
 	assert.Nil(t, err)
 	assert.Equal(t, "/subnet-4", subnetPath)
 }
