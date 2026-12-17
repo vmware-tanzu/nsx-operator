@@ -264,11 +264,6 @@ spec:
               rule: '!(has(self.advancedConfig) && has(self.advancedConfig.staticIPAllocation)
                 && has(self.advancedConfig.staticIPAllocation.poolRanges) && size(self.advancedConfig.staticIPAllocation.poolRanges)>0
                 && (!has(self.advancedConfig.staticIPAllocation.enabled) || self.advancedConfig.staticIPAllocation.enabled!=true))'
-            - message: ipAddresses is required when staticIPAllocation.poolRanges
-                is specified
-              rule: '!(has(self.advancedConfig) && has(self.advancedConfig.staticIPAllocation)
-                && has(self.advancedConfig.staticIPAllocation.poolRanges) && size(self.advancedConfig.staticIPAllocation.poolRanges)>0)
-                || (has(self.ipAddresses) && size(self.ipAddresses)>0)'
             - message: staticIPAllocation.poolRanges is not supported when Subnet
                 DHCP mode is DHCPRelay
               rule: '!(has(self.advancedConfig) && has(self.advancedConfig.staticIPAllocation)
@@ -394,6 +389,14 @@ spec:
         x-kubernetes-validations:
         - message: spec is required once set
           rule: '!has(oldSelf.spec) || has(self.spec)'
+        - fieldPath: .spec.ipAddresses
+          message: ipAddresses is required when staticIPAllocation.poolRanges is specified
+            before allocation
+          rule: size(self.?spec.?advancedConfig.?staticIPAllocation.?poolRanges.orValue([]))
+            == 0 || (has(self.spec.ipAddresses) && self.spec.ipAddresses.exists(address,
+            size(address) > 0)) || (self.spec.?ipAddressType.orValue('IPv4') == 'IPv6'
+            && size(self.spec.?ipAddresses.orValue([])) == 0 && (size(self.?status.?networkAddresses.orValue([]))
+            > 0 || self.?status.?shared.orValue(false)))
     served: true
     storage: true
     subresources:

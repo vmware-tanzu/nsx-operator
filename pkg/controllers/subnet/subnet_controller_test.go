@@ -1993,9 +1993,11 @@ func TestSubnetReconciler_updateSubnetStatus(t *testing.T) {
 				})
 			defer patches2.Reset()
 
+			originalStatus := obj.Status.DeepCopy()
 			changed, err := r.updateSubnetStatus(obj)
 			if tt.expectErr {
 				assert.NotNil(t, err)
+				assert.Equal(t, *originalStatus, obj.Status)
 			} else {
 				assert.Nil(t, err)
 				assert.Equal(t, tt.hasChanged, changed)
