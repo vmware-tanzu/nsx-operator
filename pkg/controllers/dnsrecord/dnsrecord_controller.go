@@ -229,6 +229,14 @@ func (r *DNSRecordReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 				statusErr := r.updateFailureStatus(ctx, obj, reason, err, message, "")
 				return ResultRequeue, errors.Join(err, statusErr)
 			}
+			// changed only reports what this call applied; a failed status update on a
+			// previous retry loses the cleanup signal. Consult the store so a record
+			// already removed from the system does not leave a stale FQDN behind.
+			published := r.Service.DNSRecordStore.GetByOwnerResourceNamespacedName(dns.ResourceKindDNSRecord, obj.Namespace, obj.Name)
+			if len(published) == 0 && obj.Status.FQDN != "" {
+				statusErr := r.updateFailureStatus(ctx, obj, reason, err, message, "")
+				return ResultRequeue, errors.Join(err, statusErr)
+			}
 			// Cleanup was not applied to the system; the old record may still be
 			// published, so keep the last observed FQDN in status.
 			statusErr := r.updateFailureStatus(ctx, obj, reason, err, message)
