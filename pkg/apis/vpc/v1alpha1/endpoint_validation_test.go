@@ -133,6 +133,36 @@ func TestVPCCRDAdmission(t *testing.T) {
 		{"remove spec from existing binding", nil, branch, false},
 	}})
 
+	ipv6Pool := map[string]any{
+		"staticIPAllocation": map[string]any{
+			"enabled":    true,
+			"poolRanges": []any{"2001:db8::10-2001:db8::20"},
+		},
+	}
+	tests = append(tests, struct {
+		resource string
+		cases    []admissionCase
+	}{"subnets", []admissionCase{
+		{"IPv6 auto-allocation without pool ranges", map[string]any{
+			"ipAddressType": "IPv6", "ipv6PrefixLength": int64(64),
+		}, nil, true},
+		{"IPv6 auto-allocation with pool ranges", map[string]any{
+			"ipAddressType": "IPv6", "ipv6PrefixLength": int64(64), "advancedConfig": ipv6Pool,
+		}, nil, false},
+		{"IPv6 empty CIDR list with pool ranges", map[string]any{
+			"ipAddressType": "IPv6", "ipAddresses": []any{}, "advancedConfig": ipv6Pool,
+		}, nil, false},
+		{"IPv6 explicit CIDR with pool ranges", map[string]any{
+			"ipAddressType": "IPv6", "ipAddresses": []any{"2001:db8::/64"}, "advancedConfig": ipv6Pool,
+		}, nil, true},
+		{"dual-stack auto-allocation with pool ranges", map[string]any{
+			"ipAddressType": "IPv4IPv6", "ipv6PrefixLength": int64(64), "advancedConfig": ipv6Pool,
+		}, nil, false},
+		{"dual-stack explicit CIDRs with pool ranges", map[string]any{
+			"ipAddressType": "IPv4IPv6", "ipAddresses": []any{"192.0.2.0/24", "2001:db8::/64"}, "advancedConfig": ipv6Pool,
+		}, nil, true},
+	}})
+
 	for _, tt := range tests {
 		t.Run(tt.resource, func(t *testing.T) {
 			data, err := os.ReadFile("../../../../build/yaml/crd/vpc/crd.nsx.vmware.com_" + tt.resource + ".yaml")
