@@ -219,6 +219,10 @@ func (s *NSXServiceAccountService) ensureServiceAccountSecret(ctx context.Contex
 	}
 
 	// 3. Persist Secret to Kubernetes first so credentials exist and can be recovered across retries
+	ca, err := s.NSXConfig.CachedCACert()
+	if err != nil {
+		return nil, err
+	}
 	desiredSecret := &v1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      secretName,
@@ -230,7 +234,7 @@ func (s *NSXServiceAccountService) ensureServiceAccountSecret(ctx context.Contex
 				UID:        obj.UID,
 			}},
 		},
-		Data: map[string][]byte{SecretCertName: []byte(cert), SecretKeyName: []byte(key), CAName: s.NSXConfig.GetCACert()},
+		Data: map[string][]byte{SecretCertName: []byte(cert), SecretKeyName: []byte(key), CAName: ca},
 	}
 	if foundExistingSecret {
 		// Preserve an existing CA when no replacement CA is configured.
@@ -247,6 +251,18 @@ func (s *NSXServiceAccountService) ensureServiceAccountSecret(ctx context.Contex
 				}
 				if err := validateServiceAccountSecretIdentity(latestSecret, obj, existingSecret.UID); err != nil {
 					return err
+				}
+				currentCA, err := s.NSXConfig.CachedCACert()
+				if err != nil {
+					return err
+				}
+				if previous, exists := latestSecret.Data[CAName]; len(currentCA) == 0 && exists {
+					currentCA = previous
+				}
+				desiredSecret.Data[CAName] = currentCA
+				if reflect.DeepEqual(latestSecret.Data, desiredSecret.Data) && reflect.DeepEqual(latestSecret.OwnerReferences, desiredSecret.OwnerReferences) {
+					desiredSecret = latestSecret
+					return nil
 				}
 				latestSecret.OwnerReferences = desiredSecret.OwnerReferences
 				latestSecret.Data = desiredSecret.Data
@@ -856,11 +872,51 @@ func (s *NSXServiceAccountService) DeleteNSXServiceAccount(ctx context.Context, 
 	return nil
 }
 
-// ValidateAndUpdateRealizedNSXServiceAccount checks CA is up-to-date and client cert needs rotation
-// ca is nil means no need to update CA
+// RefreshServiceAccountCA synchronizes the trust bundle in an existing, owned Secret.
+func (s *NSXServiceAccountService) RefreshServiceAccountCA(ctx context.Context, obj *v1alpha1.NSXServiceAccount) error {
+	if len(s.NSXConfig.CaFile) == 0 && len(s.NSXConfig.LeafCertFile) == 0 {
+		return nil
+	}
+	key := types.NamespacedName{Namespace: obj.Namespace, Name: obj.Name + SecretSuffix}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		secret := &v1.Secret{}
+		if err := s.Client.Get(ctx, key, secret); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		// Leave missing, terminating, or unowned Secrets to credential reconciliation.
+		if !secret.DeletionTimestamp.IsZero() || evaluateSecretOwnership(secret, obj) != secretOwnedByCurrentCR {
+			return nil
+		}
+		// GC may have reloaded the bundle since the previous write attempt.
+		ca, err := s.NSXConfig.CachedCACert()
+		if err != nil || !serviceAccountCAChanged(secret.Data[CAName], ca) {
+			return err
+		}
+		if secret.Data == nil {
+			secret.Data = make(map[string][]byte)
+		}
+		secret.Data[CAName] = ca
+		return s.Client.Update(ctx, secret)
+	})
+}
+
+func serviceAccountCAChanged(oldCA, ca []byte) bool {
+	if bytes.Equal(oldCA, ca) {
+		return false
+	}
+	caPool := x509.NewCertPool()
+	if !caPool.AppendCertsFromPEM(ca) {
+		return false
+	}
+	oldCAPool := x509.NewCertPool()
+	oldCAPool.AppendCertsFromPEM(oldCA)
+	return !caPool.Equal(oldCAPool)
+}
+
+// ValidateAndUpdateRealizedNSXServiceAccount checks whether the client certificate needs rotation.
 // Client cert rotation requires NSXT 4.1.3
 // It also updates NSXServiceAccount.Status.NSXRestoreStatus
-func (s *NSXServiceAccountService) ValidateAndUpdateRealizedNSXServiceAccount(ctx context.Context, obj *v1alpha1.NSXServiceAccount, ca []byte,
+func (s *NSXServiceAccountService) ValidateAndUpdateRealizedNSXServiceAccount(ctx context.Context, obj *v1alpha1.NSXServiceAccount,
 	nsxRestoreStatus *v1alpha1.NSXRestoreStatus) error {
 
 	clusterName := s.getClusterName(string(obj.UID), obj.Namespace, obj.Name)
@@ -869,7 +925,7 @@ func (s *NSXServiceAccountService) ValidateAndUpdateRealizedNSXServiceAccount(ct
 	secretNamespace := obj.Namespace
 	secret := &v1.Secret{}
 	isCheckCert := s.NSXClient.NSXCheckVersion(nsx.ServiceAccountCertRotation) && obj.Spec.EnableCertRotation
-	if len(ca) > 0 || isCheckCert {
+	if isCheckCert {
 		if err := s.Client.Get(ctx, types.NamespacedName{Name: secretName, Namespace: secretNamespace}, secret); err != nil {
 			return err
 		}
@@ -878,20 +934,8 @@ func (s *NSXServiceAccountService) ValidateAndUpdateRealizedNSXServiceAccount(ct
 		}
 	}
 
-	var caUpdated, certRotated bool
+	var certRotated bool
 	var newCert, newKey []byte
-
-	// check CA is up-to-date
-	if len(ca) > 0 {
-		oldCA := secret.Data[CAName]
-		oldCAPool := x509.NewCertPool()
-		oldCAPool.AppendCertsFromPEM(oldCA)
-		caPool := x509.NewCertPool()
-		caPool.AppendCertsFromPEM(ca)
-		if !caPool.Equal(oldCAPool) {
-			caUpdated = true
-		}
-	}
 
 	// check client cert need rotation
 	if isCheckCert {
@@ -920,7 +964,7 @@ func (s *NSXServiceAccountService) ValidateAndUpdateRealizedNSXServiceAccount(ct
 		}
 	}
 
-	if caUpdated || certRotated {
+	if certRotated {
 		log.Info("Update realized NSXServiceAccount", "namespace", obj.Namespace, "name", obj.Name)
 		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			latestSecret := &v1.Secret{}
@@ -933,13 +977,8 @@ func (s *NSXServiceAccountService) ValidateAndUpdateRealizedNSXServiceAccount(ct
 			if latestSecret.Data == nil {
 				latestSecret.Data = make(map[string][]byte)
 			}
-			if caUpdated {
-				latestSecret.Data[CAName] = ca
-			}
-			if certRotated {
-				latestSecret.Data[SecretCertName] = newCert
-				latestSecret.Data[SecretKeyName] = newKey
-			}
+			latestSecret.Data[SecretCertName] = newCert
+			latestSecret.Data[SecretKeyName] = newKey
 			return s.Client.Update(ctx, latestSecret)
 		})
 		if err != nil {
