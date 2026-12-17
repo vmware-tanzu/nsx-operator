@@ -142,14 +142,25 @@ func TestRegisteredCommitResumesWithoutNamespaceAfterCheckpoint(t *testing.T) {
 		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
 			LastAction: api.ActionCommit, ActionState: api.ActionStateRunning, ActionGeneration: 2, ObservedGeneration: 2,
 			Phase: api.PhaseCommitting, IrreversibleAction: string(api.ActionCommit),
-			NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "network", WorkflowID: "workflow"}},
+			NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "network", WorkflowIDs: []string{"workflow"}}},
 		}},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(batch).WithObjects(batch).Build()
 	var deleted []string
 	engine := newEngine(c, workflowDeleterForTest(func(_ context.Context, id string) error { deleted = append(deleted, id); return nil }))
 	r := controllers.Reconciler{Client: c, APIReader: c, Engine: engine, Stage: transition.Namespaces}
-	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "batch"}})
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: batch.Name}}
+	result, err := r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Zero(t, result.RequeueAfter)
+	require.Empty(t, deleted)
+	require.NoError(t, c.Get(ctx, request.NamespacedName, batch))
+	require.Equal(t, api.ActionStateFailed, batch.Status.ActionState)
+	require.Equal(t, string(api.ActionCommit), batch.Status.IrreversibleAction)
+	require.Equal(t, "WorkflowVerificationUnavailable", meta.FindStatusCondition(batch.Status.Conditions, "NamespaceMigrationCommitted").Reason)
+	commit := engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionCommit}].(*transition.NamespaceCommitHandler)
+	commit.VerifyWorkflowCommit = func(context.Context, *api.NamespaceNetworkTransition, []string) error { return nil }
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "batch"}})
 	require.NoError(t, err)
 	require.Equal(t, []string{"workflow"}, deleted)
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "batch"}, batch))
@@ -157,7 +168,7 @@ func TestRegisteredCommitResumesWithoutNamespaceAfterCheckpoint(t *testing.T) {
 
 	// Before the irreversible checkpoint, a missing member must still block Commit.
 	infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 1}, Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, Phase: api.PhaseInfraTransitionComplete, Conditions: []metav1.Condition{{Type: api.ConditionInfraTransitionComplete, Status: metav1.ConditionTrue, ObservedGeneration: 1}}}}}
-	before := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "before", Generation: 2}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionCommit}, Namespaces: []string{"missing"}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionCommit, ActionState: api.ActionStateRunning, ActionGeneration: 2, ObservedGeneration: 2, Phase: api.PhaseCommitting, NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "network", WorkflowID: "workflow"}}}}}
+	before := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "before", Generation: 2}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionCommit}, Namespaces: []string{"missing"}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionCommit, ActionState: api.ActionStateRunning, ActionGeneration: 2, ObservedGeneration: 2, Phase: api.PhaseCommitting, NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "network", WorkflowIDs: []string{"workflow"}}}}}}
 	require.NoError(t, c.Create(ctx, infra))
 	require.NoError(t, c.Create(ctx, before))
 	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "before"}})

@@ -81,7 +81,7 @@ status:
   lastAction: Execute
   loadBalancerVPCPath: /orgs/default/projects/proj-vcfa-org-01/vpcs/vpc-lb
   nsxWorkflows:
-  - workflowID: wf-infra-dvs10
+  - workflowIDs: [wf-infra-dvs10]
     vdnName: vdn-source-1
   observedGeneration: 5
   phase: InfraTransitionComplete

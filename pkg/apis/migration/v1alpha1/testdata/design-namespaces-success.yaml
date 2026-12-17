@@ -61,7 +61,7 @@ status:
     phase: Completed
     reason: CutoverVerified
   nsxWorkflows:
-  - workflowID: wf-batch-dvs10
+  - workflowIDs: [wf-batch-dvs10]
     vdnName: vdn-source-1
   observedGeneration: 5
   phase: Completed

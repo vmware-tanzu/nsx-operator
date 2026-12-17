@@ -62,6 +62,10 @@ type Result struct {
 
 type terminalFailure struct{ error }
 
+func (err terminalFailure) Unwrap() error {
+	return err.error
+}
+
 // TerminalFailure records a failed action without automatically retrying it.
 // A subsequent resource update can trigger a new attempt.
 func TerminalFailure(err error) error {
@@ -175,6 +179,14 @@ func (e *Engine) Reconcile(ctx context.Context, req Request) (Result, error) {
 		// Return before invoking the handler so the controller persists the
 		// checkpoint even if the process crashes during external provisioning.
 		updateRollbackCheckpoint(req)
+		if req.Stage == Namespaces && req.Action == api.ActionExecute {
+			// The empty workflow list is authoritative for this Execute even
+			// when Rollback is requested before the first conversion.
+			if batch, ok := req.Object.(*api.NamespaceNetworkTransition); ok && batch.Status != nil {
+				req.Status.NSXWorkflows = nil
+				setWorkflowPlanCheckpoint(req.Status, req.Generation, false)
+			}
+		}
 		req.Status.LastAction = req.Action
 		req.Status.ActionState = api.ActionStateRunning
 		req.Status.ActionGeneration = req.Generation
@@ -218,7 +230,11 @@ func (e *Engine) Reconcile(ctx context.Context, req Request) (Result, error) {
 		infraCondition(req, metav1.ConditionFalse, "CutoverFailed", "Control plane infrastructure transition failed")
 		if req.Action == api.ActionCommit {
 			req.Status.Phase = "Committing"
-			commitCondition(req, metav1.ConditionFalse, "CommitFailed", "Namespace commit failed; resume Commit from its recorded workflow identities")
+			if errors.Is(err, errWorkflowCommitVerificationUnavailable) {
+				commitCondition(req, metav1.ConditionFalse, "WorkflowVerificationUnavailable", errWorkflowCommitVerificationUnavailable.Error())
+			} else {
+				commitCondition(req, metav1.ConditionFalse, "CommitFailed", "Namespace commit failed; resume Commit from its recorded workflow identities")
+			}
 		}
 		condition(req.Status, req.Generation, metav1.ConditionFalse, "ActionFailed", failureMessage(req.Action, err))
 		if _, terminal := err.(terminalFailure); terminal {

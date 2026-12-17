@@ -32,6 +32,7 @@ func TestNamespaceBatchUnresolved(t *testing.T) {
 		{name: "verified Rollback", action: api.ActionRollback, lastAction: api.ActionRollback, state: api.ActionStateSucceeded, phase: api.PhaseRolledBack, actionGeneration: 2, rollbackComplete: true},
 		{name: "stale Rollback", action: api.ActionRollback, lastAction: api.ActionRollback, state: api.ActionStateSucceeded, phase: api.PhaseRolledBack, actionGeneration: 1, rollbackComplete: true, unresolved: true},
 		{name: "Evaluate after verified Rollback", action: api.ActionEvaluate, lastAction: api.ActionRollback, state: api.ActionStateSucceeded, phase: api.PhaseRolledBack, actionGeneration: 1, rollbackComplete: true},
+		{name: "blocked Evaluate after verified Rollback", action: api.ActionEvaluate, lastAction: api.ActionRollback, state: api.ActionStateSucceeded, phase: api.PhaseBlocked, actionGeneration: 1, rollbackComplete: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			batch := &api.NamespaceNetworkTransition{

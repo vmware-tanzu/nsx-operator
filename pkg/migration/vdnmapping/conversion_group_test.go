@@ -96,7 +96,14 @@ func TestBatchPreparerDeduplicatesAndAttributesUnorderedResults(t *testing.T) {
 	workflows := &groupWorkflows{current: map[string]model.DvpgToSubnetWorkflow{}}
 	preparer := Preparer{Publisher: publisher, Converter: &Converter{Workflows: workflows, PortSettings: settings}}
 
-	first, err := preparer.ReconcileBatch(ctx, "transition", plans)
+	checkpointed, err := preparer.ReconcileBatchWithCheckpoint(ctx, "transition", plans, func(string) (bool, error) {
+		return false, nil
+	})
+	require.NoError(t, err)
+	require.Empty(t, workflows.puts, "the workflow identity must be persisted before PLAN")
+	first, err := preparer.ReconcileBatchWithCheckpoint(ctx, "transition", plans, func(id string) (bool, error) {
+		return id == checkpointed["vdn-a"].WorkflowIDs[a.PortGroupID], nil
+	})
 	require.NoError(t, err)
 	id := first["vdn-a"].WorkflowIDs[a.PortGroupID]
 	require.NotEmpty(t, id)

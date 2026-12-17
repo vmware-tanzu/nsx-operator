@@ -133,22 +133,29 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 		}
 	}
 	sourcePermissions := map[string]map[string]bool{}
+	corePermissions := map[string][]string{}
+	stagingPermissions := map[string][]string{}
 	statusPatches := false
 	providerIntent := false
-	stagingVPCConfig := false
 	for _, rule := range role.Rules {
 		if slices.Contains(rule.Resources, "supervisornamespaces") && slices.Contains(rule.Verbs, "patch") {
 			providerIntent = true
 			require.Equal(t, []string{"iaas.vmware.com"}, rule.APIGroups)
 			require.Empty(t, rule.ResourceNames, "batch member names are selected at runtime")
 			require.ElementsMatch(t, []string{"get", "patch"}, rule.Verbs)
-		}
-		if slices.Contains(rule.Resources, "vpcnetworkconfigurations") {
-			stagingVPCConfig = true
-			require.Equal(t, []string{"crd.nsx.vmware.com"}, rule.APIGroups)
-			require.ElementsMatch(t, []string{"get"}, rule.Verbs)
+
 		}
 		for _, group := range rule.APIGroups {
+			if group == "crd.nsx.vmware.com" {
+				for _, resource := range rule.Resources {
+					stagingPermissions[resource] = append(stagingPermissions[resource], rule.Verbs...)
+				}
+			}
+			if group == "" {
+				for _, resource := range rule.Resources {
+					corePermissions[resource] = append(corePermissions[resource], rule.Verbs...)
+				}
+			}
 			if group == "netoperator.vmware.com" {
 				if slices.Contains(rule.Resources, "networksettings") {
 					require.Equal(t, []string{"default"}, rule.ResourceNames)
@@ -204,5 +211,13 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 	}
 	require.True(t, statusPatches)
 	require.True(t, providerIntent)
-	require.True(t, stagingVPCConfig)
+	require.ElementsMatch(t, []string{"get", "list"}, corePermissions["namespaces"])
+	require.Equal(t, []string{"list"}, corePermissions["services"])
+	require.Equal(t, []string{"list"}, corePermissions["pods"])
+	require.Equal(t, map[string][]string{
+		"ipaddressallocations":     {"get"},
+		"subnetipreservations":     {"get"},
+		"subnets":                  {"get"},
+		"vpcnetworkconfigurations": {"get"},
+	}, stagingPermissions)
 }
