@@ -26,6 +26,8 @@ type VPCEndpointSpec struct {
 type VPCEndpointStatus struct {
 	// Conditions describes the current state of the VPCEndpoint.
 	// +optional
+	// +listType=map
+	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
