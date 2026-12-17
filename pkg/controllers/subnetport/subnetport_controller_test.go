@@ -2298,7 +2298,7 @@ func TestSubnetPortReconciler_GarbageCollector(t *testing.T) {
 		a.Items[0].Name = "addressBinding1"
 		return nil
 	})
-	patches := gomonkey.ApplyPrivateMethod(r, "collectAddressBindingGarbage", func(_ *SubnetPortReconciler, _ context.Context, _, _ *string) {})
+	patches := gomonkey.ApplyPrivateMethod(r, "updateAddressBindingStatuses", func(_ *SubnetPortReconciler, _ context.Context, _ []v1alpha1.AddressBinding, _ *string) {})
 	defer patches.Reset()
 	r.CollectGarbage(context.Background())
 }
@@ -6914,7 +6914,7 @@ func TestSubnetPortReconciler_CollectGarbage_PreservesReusedPort(t *testing.T) {
 			return nil
 		})
 
-	patchesCollectAB := gomonkey.ApplyPrivateMethod(r, "collectAddressBindingGarbage", func(_ *SubnetPortReconciler, _ context.Context, _, _ *string) {})
+	patchesCollectAB := gomonkey.ApplyPrivateMethod(r, "updateAddressBindingStatuses", func(_ *SubnetPortReconciler, _ context.Context, _ []v1alpha1.AddressBinding, _ *string) {})
 	defer patchesCollectAB.Reset()
 
 	err := r.CollectGarbage(context.Background())
@@ -7285,7 +7285,7 @@ func TestSubnetPortReconciler_CollectGarbage_PreservesPortWithOriginUID(t *testi
 			return nil
 		})
 
-	patchesCollectAB := gomonkey.ApplyPrivateMethod(r, "collectAddressBindingGarbage", func(_ *SubnetPortReconciler, _ context.Context, _, _ *string) {})
+	patchesCollectAB := gomonkey.ApplyPrivateMethod(r, "updateAddressBindingStatuses", func(_ *SubnetPortReconciler, _ context.Context, _ []v1alpha1.AddressBinding, _ *string) {})
 	defer patchesCollectAB.Reset()
 
 	err := r.CollectGarbage(context.Background())

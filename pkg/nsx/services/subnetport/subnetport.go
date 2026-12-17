@@ -489,6 +489,31 @@ func (service *SubnetPortService) GetSubnetPortState(nsxSubnetPortID string, nsx
 	return &nsxSubnetPortState, nil
 }
 
+func (service *SubnetPortService) ClearExternalAddressBinding(port *model.VpcSubnetPort) error {
+	if port.Path == nil || port.Id == nil {
+		return errors.New("NSX subnet port path or ID is missing")
+	}
+	info, err := servicecommon.ParseVPCResourcePath(*port.Path)
+	if err != nil {
+		return err
+	}
+	client := service.NSXClient.PortClient
+	desired := *port
+	desired.ExternalAddressBinding = nil
+	if err := client.Patch(info.OrgID, info.ProjectID, info.VPCID, info.ParentID, *port.Id, desired); err != nil {
+		return nsxutil.TransNSXApiError(err)
+	}
+	// Confirm NSX cleared the binding before GC tries to delete the allocation.
+	updated, err := client.Get(info.OrgID, info.ProjectID, info.VPCID, info.ParentID, *port.Id)
+	if err != nil {
+		return nsxutil.TransNSXApiError(err)
+	}
+	if updated.ExternalAddressBinding != nil {
+		return fmt.Errorf("NSX subnet port %s still has an external address binding", *port.Path)
+	}
+	return service.SubnetPortStore.Apply(&updated)
+}
+
 func (service *SubnetPortService) DeleteSubnetPort(nsxSubnetPort *model.VpcSubnetPort) error {
 	if nsxSubnetPort.Path == nil {
 		return errors.New("subnet port path is nil")
