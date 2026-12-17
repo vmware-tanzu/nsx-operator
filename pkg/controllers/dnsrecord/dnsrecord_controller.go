@@ -212,7 +212,8 @@ func (r *DNSRecordReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 
 	batch := dns.NewOwnerScopedAggregatedRouteDNS(owner, rows)
-	if _, err := r.Service.CreateOrUpdateRecords(ctx, batch); err != nil {
+	changed, err := r.Service.CreateOrUpdateRecords(ctx, batch)
+	if err != nil {
 		log.Error(err, "Failed to sync DNSRecord to NSX", "DNSRecord", req.NamespacedName)
 		reason := ReasonDNSRecordFailed
 		message := "Failed to create or update DNS record on NSX"
@@ -222,6 +223,24 @@ func (r *DNSRecordReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			// Keep retrying; the service may already have cleaned up stale records.
 			reason = ReasonDNSRecordValidationFailed
 			message = "DNS record conflict or build validation failed"
+			if changed {
+				// Stale-owner cleanup removed the previously published record from the
+				// system; clear the stale FQDN so the status reflects what is published.
+				statusErr := r.updateFailureStatus(ctx, obj, reason, err, message, "")
+				return ResultRequeue, errors.Join(err, statusErr)
+			}
+			// changed only reports what this call applied; a failed status update on a
+			// previous retry loses the cleanup signal. Consult the store so a record
+			// already removed from the system does not leave a stale FQDN behind.
+			published := r.Service.DNSRecordStore.GetByOwnerResourceNamespacedName(dns.ResourceKindDNSRecord, obj.Namespace, obj.Name)
+			if len(published) == 0 && obj.Status.FQDN != "" {
+				statusErr := r.updateFailureStatus(ctx, obj, reason, err, message, "")
+				return ResultRequeue, errors.Join(err, statusErr)
+			}
+			// Cleanup was not applied to the system; the old record may still be
+			// published, so keep the last observed FQDN in status.
+			statusErr := r.updateFailureStatus(ctx, obj, reason, err, message)
+			return ResultRequeue, errors.Join(err, statusErr)
 		}
 		statusErr := r.updateFailureStatus(ctx, obj, reason, err, message)
 		return ResultRequeue, errors.Join(err, statusErr)
@@ -372,8 +391,27 @@ func updateDNSRecordStatusConditions(k8sClient client.Client, ctx context.Contex
 func (r *DNSRecordReconciler) setupWithManager(mgr ctrl.Manager) error {
 	vpcPredicate := common.VPCNamespacePredicate(r.Client)
 	r.usePriorityQueue = mgr.GetControllerOptions().UsePriorityQueue
+	// Namespace is cluster-scoped, so fan out on its name rather than its namespace.
+	nsWatch, err := common.NewRetryingNamespaceHandlerWithExtractor(mgr, r.requestsForNamespace, client.Object.GetName)
+	if err != nil {
+		return err
+	}
+	niWatch, err := common.NewRetryingNamespaceHandler(mgr, r.requestsForNamespace)
+	if err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.DNSRecord{}, builder.WithPredicates(predicateDNSRecordDesiredStateChanged(), vpcPredicate)).
+		Watches(
+			&corev1.Namespace{},
+			nsWatch,
+			builder.WithPredicates(predicateNamespaceBecameVPC()),
+		).
+		Watches(
+			&v1alpha1.NetworkInfo{},
+			niWatch,
+			builder.WithPredicates(predicateNetworkInfoDNSStateChanged(), vpcPredicate),
+		).
 		Watches(
 			&v1alpha1.VPCNetworkConfiguration{},
 			handler.EnqueueRequestsFromMapFunc(r.networkConfigToDNSRecordRequests),

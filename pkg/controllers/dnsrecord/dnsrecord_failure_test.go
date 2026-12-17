@@ -599,6 +599,7 @@ func TestDNSRecordNameConflictRetriesAfterOwnerDeletion(t *testing.T) {
 	require.Equal(t, "taken", *store.ListDNSRecords()[0].RecordName)
 	require.Empty(t, store.GetByOwnerResourceNamespacedName(dns.ResourceKindDNSRecord, "default", contender.Name))
 	require.NoError(t, c.Get(ctx, contenderReq.NamespacedName, contender))
+	require.Empty(t, contender.Status.FQDN, "conflict cleanup removed the record; status must not keep the stale FQDN")
 	condition := meta.FindStatusCondition(contender.Status.Conditions, string(v1alpha1.Ready))
 	require.NotNil(t, condition)
 	require.Equal(t, metav1.ConditionFalse, condition.Status)
@@ -614,9 +615,139 @@ func TestDNSRecordNameConflictRetriesAfterOwnerDeletion(t *testing.T) {
 	require.Len(t, records, 1)
 	require.Equal(t, "taken", *records[0].RecordName)
 	require.NoError(t, c.Get(ctx, contenderReq.NamespacedName, contender))
+	require.Equal(t, "taken.example.com", contender.Status.FQDN, "recovery must republish and report the contended FQDN")
 	condition = meta.FindStatusCondition(contender.Status.Conditions, string(v1alpha1.Ready))
 	require.NotNil(t, condition)
 	require.Equal(t, metav1.ConditionTrue, condition.Status)
+}
+
+func TestDNSRecordConflictCleanupFailureKeepsFQDN(t *testing.T) {
+	ctx := context.Background()
+	newRecord := func(name, recordName string) *v1alpha1.DNSRecord {
+		return &v1alpha1.DNSRecord{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", Generation: 1},
+			Spec: v1alpha1.DNSRecordSpec{
+				DomainName: "example.com", RecordName: recordName,
+				RecordType: v1alpha1.DNSRecordTypeA, RecordValues: []string{"192.0.2.1"},
+			},
+		}
+	}
+	holder := newRecord("holder", "taken")
+	contender := newRecord("contender", "old")
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithStatusSubresource(&v1alpha1.DNSRecord{}).WithObjects(holder, contender, defaultNamespaceForTest()).Build()
+	dnsSvc, store := setupTestDNSRecordService(t, c)
+	r := &DNSRecordReconciler{
+		Client:        c,
+		Service:       dnsSvc,
+		StatusUpdater: ctlcommon.NewStatusUpdater(c, &config.NSXOperatorConfig{NsxConfig: &config.NsxConfig{}}, record.NewFakeRecorder(100), ctlcommon.MetricResTypeDNSRecord, "DNSRecord", "DNSRecord"),
+	}
+	contenderReq := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(contender)}
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(holder)})
+	require.NoError(t, err)
+	_, err = r.Reconcile(ctx, contenderReq)
+	require.NoError(t, err)
+	require.Len(t, store.ListDNSRecords(), 2)
+
+	require.NoError(t, c.Get(ctx, contenderReq.NamespacedName, contender))
+	contender.Spec.RecordName = "taken"
+	contender.Generation++
+	require.NoError(t, c.Update(ctx, contender))
+
+	// First the stale-owner cleanup fails on the system: the old record stays
+	// published, so status must keep reporting its FQDN.
+	patchClient := orgrootmocks.NewMockOrgRootClient(gomock.NewController(t))
+	gomock.InOrder(
+		patchClient.EXPECT().Patch(gomock.Any(), gomock.Any()).Return(errors.New("system unavailable")),
+		patchClient.EXPECT().Patch(gomock.Any(), gomock.Any()).Return(nil),
+	)
+	dnsSvc.NSXClient.OrgRootClient = patchClient
+	result, err := r.Reconcile(ctx, contenderReq)
+	require.ErrorContains(t, err, "system unavailable")
+	require.Equal(t, ResultRequeue, result)
+	require.Len(t, store.ListDNSRecords(), 2, "failed cleanup must leave the old record in the store")
+	require.NoError(t, c.Get(ctx, contenderReq.NamespacedName, contender))
+	require.Equal(t, "old.example.com", contender.Status.FQDN, "cleanup failed on the system; status must keep the published FQDN")
+	condition := meta.FindStatusCondition(contender.Status.Conditions, string(v1alpha1.Ready))
+	require.NotNil(t, condition)
+	require.Equal(t, metav1.ConditionFalse, condition.Status)
+	require.Equal(t, ReasonDNSRecordValidationFailed, condition.Reason)
+
+	// Retry succeeds: cleanup removes the old record from the system and the FQDN is cleared.
+	result, err = r.Reconcile(ctx, contenderReq)
+	require.ErrorContains(t, err, "already owned")
+	require.Equal(t, ResultRequeue, result)
+	require.Len(t, store.ListDNSRecords(), 1)
+	require.Equal(t, "taken", *store.ListDNSRecords()[0].RecordName)
+	require.NoError(t, c.Get(ctx, contenderReq.NamespacedName, contender))
+	require.Empty(t, contender.Status.FQDN, "cleanup removed the record from the system; status must not keep the stale FQDN")
+}
+
+func TestDNSRecordConflictCleanupWithFailedStatusUpdateClearsFQDNOnRetry(t *testing.T) {
+	ctx := context.Background()
+	newRecord := func(name, recordName string) *v1alpha1.DNSRecord {
+		return &v1alpha1.DNSRecord{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", Generation: 1},
+			Spec: v1alpha1.DNSRecordSpec{
+				DomainName: "example.com", RecordName: recordName,
+				RecordType: v1alpha1.DNSRecordTypeA, RecordValues: []string{"192.0.2.1"},
+			},
+		}
+	}
+	holder := newRecord("holder", "taken")
+	contender := newRecord("contender", "old")
+	statusErr := errors.New("status update unavailable")
+	failNextStatusUpdate := false
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithStatusSubresource(&v1alpha1.DNSRecord{}).
+		WithObjects(holder, contender, defaultNamespaceForTest()).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, subresource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if failNextStatusUpdate && subresource == "status" {
+					failNextStatusUpdate = false
+					return statusErr
+				}
+				return c.SubResource(subresource).Update(ctx, obj, opts...)
+			},
+		}).Build()
+	dnsSvc, store := setupTestDNSRecordService(t, c)
+	r := &DNSRecordReconciler{
+		Client:        c,
+		Service:       dnsSvc,
+		StatusUpdater: ctlcommon.NewStatusUpdater(c, &config.NSXOperatorConfig{NsxConfig: &config.NsxConfig{}}, record.NewFakeRecorder(100), ctlcommon.MetricResTypeDNSRecord, "DNSRecord", "DNSRecord"),
+	}
+	contenderReq := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(contender)}
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(holder)})
+	require.NoError(t, err)
+	_, err = r.Reconcile(ctx, contenderReq)
+	require.NoError(t, err)
+	require.Len(t, store.ListDNSRecords(), 2)
+
+	require.NoError(t, c.Get(ctx, contenderReq.NamespacedName, contender))
+	contender.Spec.RecordName = "taken"
+	contender.Generation++
+	require.NoError(t, c.Update(ctx, contender))
+
+	// Cleanup succeeds on the system, but the status update clearing the FQDN fails.
+	failNextStatusUpdate = true
+	result, err := r.Reconcile(ctx, contenderReq)
+	require.ErrorIs(t, err, statusErr)
+	require.Equal(t, ResultRequeue, result)
+	require.Len(t, store.ListDNSRecords(), 1, "cleanup must remove the stale record from the system")
+	require.Equal(t, "taken", *store.ListDNSRecords()[0].RecordName)
+	require.NoError(t, c.Get(ctx, contenderReq.NamespacedName, contender))
+	require.Equal(t, "old.example.com", contender.Status.FQDN, "failed status update must leave the old FQDN in place")
+
+	// On retry changed=false because the cleanup signal was lost with the failed
+	// status update; the store lookup must still clear the stale FQDN.
+	result, err = r.Reconcile(ctx, contenderReq)
+	require.ErrorContains(t, err, "already owned")
+	require.Equal(t, ResultRequeue, result)
+	require.Len(t, store.ListDNSRecords(), 1)
+	require.NoError(t, c.Get(ctx, contenderReq.NamespacedName, contender))
+	require.Empty(t, contender.Status.FQDN, "the record is no longer published; status must not keep the stale FQDN")
+	condition := meta.FindStatusCondition(contender.Status.Conditions, string(v1alpha1.Ready))
+	require.NotNil(t, condition)
+	require.Equal(t, metav1.ConditionFalse, condition.Status)
+	require.Equal(t, ReasonDNSRecordValidationFailed, condition.Reason)
 }
 
 func TestDNSRecordInvalidTTLIsRejected(t *testing.T) {
