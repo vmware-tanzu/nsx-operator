@@ -77,6 +77,38 @@ func TestVPCCRDAdmission(t *testing.T) {
 		{"remove usedFor", withoutIntent, withIntent, false},
 	}})
 
+	bindingSpec := func(targetField, targetName string, association SubnetAssociation) map[string]any {
+		spec := map[string]any{"subnetName": "source", targetField: targetName}
+		if association != "" {
+			spec["subnetAssociation"] = string(association)
+		}
+		return spec
+	}
+	implicitTrunk := bindingSpec("targetSubnetName", "target", "")
+	explicitTrunk := bindingSpec("targetSubnetName", "target", SubnetAssociationTrunk)
+	branch := bindingSpec("targetSubnetName", "target", SubnetAssociationBranch)
+	trunkSet := bindingSpec("targetSubnetSetName", "target-set", "")
+	tests = append(tests, struct {
+		resource string
+		cases    []admissionCase
+	}{"subnetconnectionbindingmaps", []admissionCase{
+		{"create with association omitted", implicitTrunk, nil, true},
+		{"create with Branch", branch, nil, true},
+		{"set explicit Trunk", explicitTrunk, implicitTrunk, true},
+		{"omit explicit Trunk", implicitTrunk, explicitTrunk, true},
+		{"change implicit Trunk to Branch", branch, implicitTrunk, false},
+		{"change explicit Trunk to Branch", branch, explicitTrunk, false},
+		{"remove Branch association", implicitTrunk, branch, false},
+		{"change Branch to explicit Trunk", explicitTrunk, branch, false},
+		{"change trunk subnet target", bindingSpec("targetSubnetName", "other-target", ""), implicitTrunk, true},
+		{"change branch subnet target", bindingSpec("targetSubnetName", "other-target", SubnetAssociationBranch), branch, true},
+		{"change trunk subnet set target", bindingSpec("targetSubnetSetName", "other-set", ""), trunkSet, true},
+		{"switch trunk target from subnet to subnet set", trunkSet, implicitTrunk, true},
+		{"switch trunk target from subnet set to subnet", implicitTrunk, trunkSet, true},
+		{"use subnet set as branch target", bindingSpec("targetSubnetSetName", "target-set", SubnetAssociationBranch), branch, false},
+		{"change source subnet", map[string]any{"subnetName": "other-source", "targetSubnetName": "target"}, implicitTrunk, false},
+	}})
+
 	for _, tt := range tests {
 		t.Run(tt.resource, func(t *testing.T) {
 			data, err := os.ReadFile("../../../../build/yaml/crd/vpc/crd.nsx.vmware.com_" + tt.resource + ".yaml")

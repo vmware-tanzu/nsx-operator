@@ -19,6 +19,7 @@ const (
 // +kubebuilder:validation:XValidation:rule="has(self.targetSubnetSetName) && !has(self.targetSubnetName) || !has(self.targetSubnetSetName) && has(self.targetSubnetName)",message="Only one of targetSubnetSetName or targetSubnetName can be specified"
 // +kubebuilder:validation:XValidation:rule="!has(self.targetSubnetName) || (self.subnetName != self.targetSubnetName)",message="subnetName and targetSubnetName must be different"
 // +kubebuilder:validation:XValidation:rule="!(has(self.subnetAssociation) && self.subnetAssociation == 'Branch' && has(self.targetSubnetSetName))",message="targetSubnetSetName is not supported when subnetAssociation is Branch"
+// +kubebuilder:validation:XValidation:rule="(has(self.subnetAssociation) ? self.subnetAssociation : 'Trunk') == (has(oldSelf.subnetAssociation) ? oldSelf.subnetAssociation : 'Trunk')",message="subnetAssociation is immutable",fieldPath=".subnetAssociation"
 type SubnetConnectionBindingMapSpec struct {
 	// SubnetName is the Subnet name which this SubnetConnectionBindingMap is associated.
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="subnetName is immutable"
@@ -32,10 +33,10 @@ type SubnetConnectionBindingMapSpec struct {
 	// SubnetAssociation indicates the role of TargetSubnetName in the binding.
 	// Trunk: TargetSubnetName is the trunk Subnet (default behavior).
 	// Branch: TargetSubnetName is the branch Subnet; SubnetName is the trunk Subnet that hosts the binding map.
+	// The role is immutable after creation. Omitting this field is equivalent to Trunk.
 	// Supported starting with VCF 9.2.0.
 	// +kubebuilder:validation:Enum=Trunk;Branch
 	// +kubebuilder:validation:Optional
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="subnetAssociation is immutable"
 	SubnetAssociation SubnetAssociation `json:"subnetAssociation,omitempty"`
 	// VLANTrafficTag is the VLAN tag configured in the binding. Note, the value of VLANTrafficTag should be
 	// unique on the target Subnet or SubnetSet. When omitted, the system automatically allocates a VLAN ID.
