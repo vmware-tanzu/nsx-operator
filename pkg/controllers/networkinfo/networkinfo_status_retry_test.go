@@ -71,7 +71,7 @@ func TestSetVPCNetworkConfigurationStatusWithLBSErrors(t *testing.T) {
 					return c.SubResource(name).Update(ctx, obj, opts...)
 				},
 			}).Build()
-			err := setVPCNetworkConfigurationStatusWithLBS(ctx, c, "system", "system-vpc", "/new-avi-path", "", "/vpc")
+			err := setVPCNetworkConfigurationStatusWithLBS(ctx, c, c, "system", "system-vpc", "/new-avi-path", "", "/vpc")
 			if tc.getErr != nil || tc.updateErr != nil {
 				require.ErrorIs(t, err, wantErr)
 			} else {
@@ -123,7 +123,7 @@ func TestSystemAVIStatusWriteRetriesUntilRecovery(t *testing.T) {
 		},
 	}).Build()
 	r := createNetworkInfoReconciler(nil)
-	r.Client, r.Service.Client = c, c
+	r.Client, r.APIReader, r.Service.Client = c, c, c
 	r.StatusUpdater = common.NewStatusUpdater(c, r.Service.NSXConfig, r.Recorder, MetricResType, "VPC", "NetworkInfo")
 	created := &model.Vpc{Id: servicecommon.String("system-vpc"), DisplayName: servicecommon.String("system-vpc"), Path: servicecommon.String("/orgs/default/projects/p/vpcs/system-vpc"), LoadBalancerVpcEndpoint: &model.LoadBalancerVPCEndpoint{Enabled: servicecommon.Bool(true)}}
 	profile := &model.VpcConnectivityProfile{ExternalIpBlocks: []string{"external"}, ServiceGateway: &model.VpcServiceGatewayConfig{Enable: servicecommon.Bool(true), EdgeClusterPaths: []string{"/infra/sites/default/enforcement-points/default/edge-clusters/ec"}, NatConfig: &model.VpcNatConfig{EnableDefaultSnat: servicecommon.Bool(true)}}}
@@ -140,7 +140,7 @@ func TestSystemAVIStatusWriteRetriesUntilRecovery(t *testing.T) {
 		return v1alpha1.FullStackVPC, nil
 	})
 	const subnetPath = "/orgs/default/projects/p/vpcs/system-vpc/subnets/_services"
-	patches.ApplyMethod(reflect.TypeOf(r.Service), "GetAVISubnetInfo", func(_ *vpc.VPCService, _ model.Vpc) (string, []string, error) {
+	patches.ApplyMethod(reflect.TypeOf(r.Service), "GetAVISubnetInfo", func(_ *vpc.VPCService, _ context.Context, _ model.Vpc, _ bool) (string, []string, error) {
 		return subnetPath, []string{"100.64.0.0/28"}, nil
 	})
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "kube-system", Name: "system-ni"}}
@@ -148,8 +148,8 @@ func TestSystemAVIStatusWriteRetriesUntilRecovery(t *testing.T) {
 	for attempt := 1; attempt <= 3; attempt++ {
 		result, err := r.Reconcile(ctx, req)
 		require.ErrorIs(t, err, writeErr)
-		require.Equal(t, common.ResultRequeue, result)
-		require.Equal(t, attempt, pathWrites)
+		require.Equal(t, common.ResultRequeueAfter10sec, result)
+		require.Equal(t, attempt*5, pathWrites)
 		require.Zero(t, networkInfoUpdates)
 		actual := &v1alpha1.VPCNetworkConfiguration{}
 		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "system"}, actual))
@@ -159,7 +159,7 @@ func TestSystemAVIStatusWriteRetriesUntilRecovery(t *testing.T) {
 	result, err := r.Reconcile(ctx, req)
 	require.NoError(t, err)
 	require.Equal(t, common.ResultNormal, result)
-	require.Equal(t, 4, pathWrites)
+	require.Equal(t, 16, pathWrites)
 	require.Equal(t, 1, networkInfoUpdates)
 	actual := &v1alpha1.VPCNetworkConfiguration{}
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "system"}, actual))

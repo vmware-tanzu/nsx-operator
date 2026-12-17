@@ -16,6 +16,8 @@ import (
 	"github.com/vmware/vsphere-automation-sdk-go/runtime/data"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	project_infra "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/infra"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/vpcs"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/vpcs/subnets"
 	"go.uber.org/mock/gomock"
 	v1 "k8s.io/api/core/v1"
 	k8sapierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1140,6 +1142,37 @@ func resetGlobalLBProvider(t *testing.T) {
 	previousProvider := globalLbProvider
 	globalLbProvider = NoneLB
 	t.Cleanup(func() { globalLbProvider = previousProvider })
+}
+
+func TestGetAVISubnetInfoRetriesEmptyStatusDuringRestore(t *testing.T) {
+	subnetsClient := vpcs.NewSubnetsClient(nil)
+	statusClient := subnets.NewStatusClient(nil)
+	service := &VPCService{Service: common.Service{NSXClient: &nsx.Client{
+		SubnetsClient: subnetsClient, SubnetStatusClient: statusClient,
+	}}}
+	vpcPath := "/orgs/default/projects/default/vpcs/system-vpc"
+	subnetPath := vpcPath + "/subnets/" + common.AVISubnetLBID
+	statusCalls := 0
+	patches := gomonkey.ApplyMethodFunc(reflect.TypeOf(subnetsClient), "Get", func(_, _, _, _ string) (model.VpcSubnet, error) {
+		return model.VpcSubnet{Path: common.String(subnetPath)}, nil
+	})
+	defer patches.Reset()
+	patches.ApplyMethodFunc(reflect.TypeOf(statusClient), "List", func(_, _, _, _ string) (model.VpcSubnetStatusListResult, error) {
+		statusCalls++
+		if statusCalls == 1 {
+			return model.VpcSubnetStatusListResult{}, nil
+		}
+		return model.VpcSubnetStatusListResult{Results: []model.VpcSubnetStatus{
+			{NetworkAddress: common.String("10.0.0.0/28")},
+			{NetworkAddress: common.String("2001:db8::/64")},
+		}}, nil
+	})
+	vpc := model.Vpc{Id: common.String("system-vpc"), Path: common.String(vpcPath)}
+	path, cidrs, err := service.GetAVISubnetInfo(context.Background(), vpc, true)
+	require.NoError(t, err)
+	assert.Equal(t, subnetPath, path)
+	assert.Equal(t, []string{"10.0.0.0/28", "2001:db8::/64"}, cidrs)
+	assert.Equal(t, 2, statusCalls)
 }
 
 func TestGetLBProviderRestoresAndCachesAVIFromStatus(t *testing.T) {

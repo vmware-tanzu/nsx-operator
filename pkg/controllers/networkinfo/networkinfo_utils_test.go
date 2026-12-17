@@ -6,6 +6,8 @@ package networkinfo
 import (
 	"context"
 	"fmt"
+	"io"
+	"syscall"
 	"testing"
 
 	gomonkey "github.com/agiledragon/gomonkey/v2"
@@ -13,12 +15,15 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	apitypes "k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 
@@ -27,6 +32,137 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
 )
+
+func TestSetVPCNetworkConfigurationStatusWithLBSRetriesTransientErrors(t *testing.T) {
+	resource := schema.GroupResource{Group: v1alpha1.GroupVersion.Group, Resource: "vpcnetworkconfigurations"}
+	conflict := apierrors.NewConflict(resource, "system", fmt.Errorf("stale resource version"))
+	forbidden := apierrors.NewForbidden(resource, "system", fmt.Errorf("RBAC denied"))
+	for _, tc := range []struct {
+		name       string
+		readErr    error
+		writeErr   error
+		failAlways bool
+		committed  bool
+		wantErr    error
+		wantReads  int
+		wantWrites int
+	}{
+		{name: "API server unavailable on read", readErr: apierrors.NewServiceUnavailable("not ready"), wantReads: 2, wantWrites: 1},
+		{name: "connection reset on read", readErr: syscall.ECONNRESET, wantReads: 2, wantWrites: 1},
+		{name: "timed out read", readErr: context.DeadlineExceeded, wantReads: 2, wantWrites: 1},
+		{name: "rate limited on write", writeErr: apierrors.NewTooManyRequests("rate limited", 1), wantReads: 2, wantWrites: 2},
+		{name: "committed write with lost response", writeErr: io.EOF, committed: true, wantReads: 2, wantWrites: 1},
+		{name: "conflict retries exhausted", writeErr: conflict, failAlways: true, wantErr: conflict, wantReads: 5, wantWrites: 5},
+		{name: "forbidden write", writeErr: forbidden, wantErr: forbidden, wantReads: 1, wantWrites: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := runtime.NewScheme()
+			require.NoError(t, v1alpha1.AddToScheme(scheme))
+			nc := &v1alpha1.VPCNetworkConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "system"}}
+			reads, writes := 0, 0
+			kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(nc).
+				WithStatusSubresource(nc).WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					reads++
+					if reads == 1 && tc.readErr != nil {
+						return tc.readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				SubResourceUpdate: func(ctx context.Context, c client.Client, subresource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					writes++
+					if tc.writeErr != nil && (writes == 1 || tc.failAlways) {
+						if tc.committed {
+							require.NoError(t, c.SubResource(subresource).Update(ctx, obj, opts...))
+						}
+						return tc.writeErr
+					}
+					return c.SubResource(subresource).Update(ctx, obj, opts...)
+				},
+			}).Build()
+
+			err := setVPCNetworkConfigurationStatusWithLBS(ctx, kubeClient, kubeClient, nc.Name, "system-vpc", "/subnets/avi", "", "/vpcs/system")
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantReads, reads)
+			require.Equal(t, tc.wantWrites, writes)
+		})
+	}
+}
+
+func TestSetVPCNetworkConfigurationStatusWithLBSRereadsAfterConflict(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+	const vpcPath = "/vpcs/system"
+	const aviPath = vpcPath + "/subnets/avi"
+	nc := &v1alpha1.VPCNetworkConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "system"}}
+	key := client.ObjectKeyFromObject(nc)
+	condition := v1alpha1.Condition{Type: v1alpha1.GatewayConnectionReady, Status: corev1.ConditionTrue}
+	writes := 0
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(nc).
+		WithStatusSubresource(nc).WithInterceptorFuncs(interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, subresource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			writes++
+			if writes == 1 {
+				latest := &v1alpha1.VPCNetworkConfiguration{}
+				require.NoError(t, c.Get(ctx, key, latest))
+				latest.Status.Conditions = []v1alpha1.Condition{condition}
+				latest.Status.VPCs = []v1alpha1.VPCInfo{{VPCPath: vpcPath, AVISESubnetPath: aviPath}}
+				require.NoError(t, c.Status().Update(ctx, latest))
+			}
+			return c.SubResource(subresource).Update(ctx, obj, opts...)
+		},
+	}).Build()
+
+	require.NoError(t, setVPCNetworkConfigurationStatusWithLBS(ctx, kubeClient, kubeClient, nc.Name, "system-vpc", "", "", vpcPath))
+	require.Equal(t, 2, writes)
+	require.NoError(t, kubeClient.Get(ctx, key, nc))
+	require.Equal(t, []v1alpha1.Condition{condition}, nc.Status.Conditions)
+	require.Equal(t, []v1alpha1.VPCInfo{{Name: "system-vpc", VPCPath: vpcPath, AVISESubnetPath: aviPath}}, nc.Status.VPCs)
+}
+
+func TestSetVPCNetworkConfigurationStatusWithLBSPreservesAVIHistory(t *testing.T) {
+	const vpcPath = "/orgs/default/projects/default/vpcs/system-vpc"
+	const oldSubnetPath = vpcPath + "/subnets/avi-se-subnet"
+	for _, tc := range []struct {
+		name           string
+		vpcPath        string
+		subnetPath     string
+		wantSubnetPath string
+	}{
+		{name: "preserve history on empty path", vpcPath: vpcPath, wantSubnetPath: oldSubnetPath},
+		{name: "update with new path", vpcPath: vpcPath, subnetPath: vpcPath + "/subnets/new-avi-se-subnet", wantSubnetPath: vpcPath + "/subnets/new-avi-se-subnet"},
+		{name: "do not inherit history from another VPC", vpcPath: vpcPath + "-replacement"},
+		{name: "do not inherit history without VPC identity"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := runtime.NewScheme()
+			require.NoError(t, v1alpha1.AddToScheme(scheme))
+			nc := &v1alpha1.VPCNetworkConfiguration{
+				ObjectMeta: metav1.ObjectMeta{Name: common.SystemVPCNetworkConfigurationName},
+				Status: v1alpha1.VPCNetworkConfigurationStatus{VPCs: []v1alpha1.VPCInfo{{
+					Name: "system-vpc", VPCPath: vpcPath, AVISESubnetPath: oldSubnetPath,
+				}}},
+			}
+			kubeClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&v1alpha1.VPCNetworkConfiguration{}).WithObjects(nc).Build()
+
+			require.NoError(t, setVPCNetworkConfigurationStatusWithLBS(ctx, kubeClient, kubeClient, nc.Name, "system-vpc", tc.subnetPath, "", tc.vpcPath))
+
+			updated := &v1alpha1.VPCNetworkConfiguration{}
+			require.NoError(t, kubeClient.Get(ctx, apitypes.NamespacedName{Name: nc.Name}, updated))
+			require.Len(t, updated.Status.VPCs, 1)
+			assert.Equal(t, tc.wantSubnetPath, updated.Status.VPCs[0].AVISESubnetPath)
+			assert.Equal(t, tc.vpcPath, updated.Status.VPCs[0].VPCPath)
+		})
+	}
+}
 
 func TestSetVPCNetworkConfigurationStatusWithGatewayConnection(t *testing.T) {
 	tests := []struct {
