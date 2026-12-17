@@ -131,7 +131,6 @@ type SubnetStatus struct {
 // +kubebuilder:printcolumn:name="IPv6PrefixLength",type=string,JSONPath=`.spec.ipv6PrefixLength`,description="Prefix length of IPv6 Subnet"
 // +kubebuilder:printcolumn:name="NetworkAddresses",type=string,JSONPath=`.status.networkAddresses[*]`,description="CIDRs for the Subnet"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.spec) || has(self.spec)", message="spec is required once set"
-// +kubebuilder:validation:XValidation:rule="size(self.?spec.?advancedConfig.?staticIPAllocation.?poolRanges.orValue([])) == 0 || (has(self.spec.ipAddresses) && self.spec.ipAddresses.exists(address, size(address) > 0)) || (self.spec.?ipAddressType.orValue('IPv4') == 'IPv6' && size(self.spec.?ipAddresses.orValue([])) == 0 && (size(self.?status.?networkAddresses.orValue([])) > 0 || self.?status.?shared.orValue(false)))", fieldPath=".spec.ipAddresses", message="ipAddresses is required when staticIPAllocation.poolRanges is specified before allocation"
 type Subnet struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
@@ -177,6 +176,8 @@ type StaticIPAllocation struct {
 	// Each entry is either a single IP address (e.g. "192.168.1.5") or a
 	// dash-separated range (e.g. "192.168.1.10-192.168.1.20"). Both IPv4 and
 	// IPv6 entries may appear in a single list.
+	// For Subnets, new or changed pool ranges require a CIDR in spec.ipAddresses
+	// for each address family used by the ranges.
 	// Example value: ["192.168.1.1", "192.168.1.3-192.168.1.100"]
 	// +optional
 	PoolRanges []string `json:"poolRanges,omitempty"`

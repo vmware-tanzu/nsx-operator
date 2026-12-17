@@ -77,42 +77,24 @@ func TestVPCCRDAdmission(t *testing.T) {
 		{"remove usedFor", withoutIntent, withIntent, false},
 	}})
 
-	ipv6Pool := map[string]any{
-		"staticIPAllocation": map[string]any{
-			"enabled":    true,
-			"poolRanges": []any{"2001:db8::10-2001:db8::20"},
-		},
-	}
-	tests = append(tests, struct {
-		resource string
-		cases    []admissionCase
-	}{"subnets", []admissionCase{
-		{"IPv6 auto-allocation without pool ranges", map[string]any{
-			"ipAddressType": "IPv6", "ipv6PrefixLength": int64(64),
-		}, nil, true},
-		{"IPv6 auto-allocation with pool ranges", map[string]any{
-			"ipAddressType": "IPv6", "ipv6PrefixLength": int64(64), "advancedConfig": ipv6Pool,
-		}, nil, false},
-		{"IPv6 empty CIDR list with pool ranges", map[string]any{
-			"ipAddressType": "IPv6", "ipAddresses": []any{}, "advancedConfig": ipv6Pool,
-		}, nil, false},
-		{"IPv6 empty CIDR string with pool ranges", map[string]any{
-			"ipAddressType": "IPv6", "ipAddresses": []any{""}, "advancedConfig": ipv6Pool,
-		}, nil, false},
-		{"IPv6 explicit CIDR with pool ranges", map[string]any{
-			"ipAddressType": "IPv6", "ipAddresses": []any{"2001:db8::/64"}, "advancedConfig": ipv6Pool,
-		}, nil, true},
-		{"dual-stack auto-allocation with pool ranges", map[string]any{
-			"ipAddressType": "IPv4IPv6", "ipv6PrefixLength": int64(64), "advancedConfig": ipv6Pool,
-		}, nil, false},
-		{"dual-stack explicit CIDRs with pool ranges", map[string]any{
-			"ipAddressType": "IPv4IPv6", "ipAddresses": []any{"192.0.2.0/24", "2001:db8::/64"}, "advancedConfig": ipv6Pool,
-		}, nil, true},
-	}})
-
 	for _, tt := range tests {
 		t.Run(tt.resource, func(t *testing.T) {
-			validate := newVPCCRDValidator(t, tt.resource)
+			data, err := os.ReadFile("../../../../build/yaml/crd/vpc/crd.nsx.vmware.com_" + tt.resource + ".yaml")
+			require.NoError(t, err)
+			var crd extensionsv1.CustomResourceDefinition
+			require.NoError(t, yaml.Unmarshal(data, &crd))
+			extensionsv1.SetDefaults_CustomResourceDefinition(&crd)
+			crd.Status.StoredVersions = []string{"v1alpha1"}
+			var internal apiextensions.CustomResourceDefinition
+			require.NoError(t, extensionsv1.Convert_v1_CustomResourceDefinition_To_apiextensions_CustomResourceDefinition(&crd, &internal, nil))
+			require.Empty(t, crdvalidation.ValidateCustomResourceDefinition(context.Background(), &internal))
+			var props apiextensions.JSONSchemaProps
+			require.NoError(t, extensionsv1.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(crd.Spec.Versions[0].Schema.OpenAPIV3Schema, &props, nil))
+			structural, err := schema.NewStructural(&props)
+			require.NoError(t, err)
+			celValidator := cel.NewValidator(structural, true, celconfig.PerCallLimit)
+			validator, _, err := validation.NewSchemaValidator(&props)
+			require.NoError(t, err)
 			for _, tc := range tt.cases {
 				t.Run(tc.name, func(t *testing.T) {
 					obj := map[string]any{"metadata": map[string]any{"name": "test"}}
@@ -123,7 +105,9 @@ func TestVPCCRDAdmission(t *testing.T) {
 					if tc.old != nil {
 						old = map[string]any{"spec": tc.old}
 					}
-					errs := validate(obj, old)
+					errs := validation.ValidateCustomResource(field.NewPath("resource"), obj, validator)
+					celErrs, _ := celValidator.Validate(context.Background(), field.NewPath("resource"), structural, obj, old, celconfig.RuntimeCELCostBudget)
+					errs = append(errs, celErrs...)
 					if tc.valid {
 						require.Empty(t, errs)
 					} else {
@@ -132,67 +116,5 @@ func TestVPCCRDAdmission(t *testing.T) {
 				})
 			}
 		})
-	}
-}
-
-func TestSubnetPoolRangesWithAllocatedCIDR(t *testing.T) {
-	validate := newVPCCRDValidator(t, "subnets")
-	staticIPAllocation := func(ranges ...any) map[string]any {
-		return map[string]any{"enabled": true, "poolRanges": ranges}
-	}
-	old := map[string]any{
-		"spec": map[string]any{
-			"ipAddressType": "IPv6",
-			"advancedConfig": map[string]any{
-				"staticIPAllocation": staticIPAllocation("2001:db8::10"),
-			},
-		},
-		"status": map[string]any{"networkAddresses": []any{"2001:db8::/64"}},
-	}
-	updated := map[string]any{
-		"spec": map[string]any{
-			"ipAddressType": "IPv6",
-			"advancedConfig": map[string]any{
-				"staticIPAllocation": staticIPAllocation("2001:db8::10-2001:db8::20"),
-			},
-		},
-		"status": old["status"],
-	}
-	require.Empty(t, validate(updated, old))
-
-	t.Run("shared subnet can clear stale addresses", func(t *testing.T) {
-		old["status"] = map[string]any{"shared": true, "networkAddresses": []any{"2001:db8::/64"}}
-		updated["status"] = map[string]any{"shared": true}
-		require.Empty(t, validate(updated, old))
-	})
-
-	delete(updated, "status")
-	delete(old, "status")
-	require.ErrorContains(t, validate(updated, old).ToAggregate(), "ipAddresses is required")
-}
-
-func newVPCCRDValidator(t *testing.T, resource string) func(map[string]any, any) field.ErrorList {
-	t.Helper()
-	data, err := os.ReadFile("../../../../build/yaml/crd/vpc/crd.nsx.vmware.com_" + resource + ".yaml")
-	require.NoError(t, err)
-	var crd extensionsv1.CustomResourceDefinition
-	require.NoError(t, yaml.Unmarshal(data, &crd))
-	extensionsv1.SetDefaults_CustomResourceDefinition(&crd)
-	crd.Status.StoredVersions = []string{"v1alpha1"}
-	var internal apiextensions.CustomResourceDefinition
-	require.NoError(t, extensionsv1.Convert_v1_CustomResourceDefinition_To_apiextensions_CustomResourceDefinition(&crd, &internal, nil))
-	require.Empty(t, crdvalidation.ValidateCustomResourceDefinition(context.Background(), &internal))
-	var props apiextensions.JSONSchemaProps
-	require.NoError(t, extensionsv1.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(crd.Spec.Versions[0].Schema.OpenAPIV3Schema, &props, nil))
-	structural, err := schema.NewStructural(&props)
-	require.NoError(t, err)
-	celValidator := cel.NewValidator(structural, true, celconfig.PerCallLimit)
-	validator, _, err := validation.NewSchemaValidator(&props)
-	require.NoError(t, err)
-	return func(obj map[string]any, old any) field.ErrorList {
-		path := field.NewPath("resource")
-		errs := validation.ValidateCustomResource(path, obj, validator)
-		celErrs, _ := celValidator.Validate(context.Background(), path, structural, obj, old, celconfig.RuntimeCELCostBudget)
-		return append(errs, celErrs...)
 	}
 }

@@ -329,14 +329,14 @@ func (r *SubnetReconciler) updateSubnetStatus(obj *v1alpha1.Subnet) (bool, error
 		return false, fmt.Errorf("failed to get NSX Subnet from store")
 	}
 	nsxSubnet := nsxSubnets[0]
+	originalStatus := obj.Status.DeepCopy()
+	obj.Status.NetworkAddresses = obj.Status.NetworkAddresses[:0]
+	obj.Status.GatewayAddresses = obj.Status.GatewayAddresses[:0]
+	obj.Status.DHCPServerAddresses = obj.Status.DHCPServerAddresses[:0]
 	statusList, err := r.SubnetService.GetSubnetStatus(nsxSubnet)
 	if err != nil {
 		return false, err
 	}
-	updatedStatus := obj.Status.DeepCopy()
-	updatedStatus.NetworkAddresses = updatedStatus.NetworkAddresses[:0]
-	updatedStatus.GatewayAddresses = updatedStatus.GatewayAddresses[:0]
-	updatedStatus.DHCPServerAddresses = updatedStatus.DHCPServerAddresses[:0]
 	for _, status := range statusList {
 		if status.NetworkAddress == nil {
 			return false, fmt.Errorf("status NetworkAddress is nil for NSX Subnet %s", *nsxSubnet.Id)
@@ -344,16 +344,14 @@ func (r *SubnetReconciler) updateSubnetStatus(obj *v1alpha1.Subnet) (bool, error
 		if status.GatewayAddress == nil {
 			return false, fmt.Errorf("status GatewayAddress is nil for NSX Subnet %s", *nsxSubnet.Id)
 		}
-		updatedStatus.NetworkAddresses = append(updatedStatus.NetworkAddresses, *status.NetworkAddress)
-		updatedStatus.GatewayAddresses = append(updatedStatus.GatewayAddresses, *status.GatewayAddress)
+		obj.Status.NetworkAddresses = append(obj.Status.NetworkAddresses, *status.NetworkAddress)
+		obj.Status.GatewayAddresses = append(obj.Status.GatewayAddresses, *status.GatewayAddress)
 		// DHCPServerAddress is only for the Subnet with DHCP enabled
 		if status.DhcpServerAddress != nil {
-			updatedStatus.DHCPServerAddresses = append(updatedStatus.DHCPServerAddresses, *status.DhcpServerAddress)
+			obj.Status.DHCPServerAddresses = append(obj.Status.DHCPServerAddresses, *status.DhcpServerAddress)
 		}
 	}
-	changed := r.hasStatusChanged(&obj.Status, updatedStatus)
-	obj.Status = *updatedStatus
-	return changed, nil
+	return r.hasStatusChanged(originalStatus, &obj.Status), nil
 }
 
 // handleSharedSubnet manages a shared subnet annotated with an associated resource.
