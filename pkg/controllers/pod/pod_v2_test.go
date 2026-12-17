@@ -142,7 +142,7 @@ func TestPodV2RequestsStaticIPAllocation(t *testing.T) {
 				require.Equal(t, tt.staticIPAllocationType, sp.Spec.StaticIPAllocationType)
 
 				// Explicit Pod allocation must override the mixed-mode Subnet's DHCP default.
-				actual := common.ResolveEffectiveStaticIPAllocationType(sp.Spec.StaticIPAllocationType, mixedSubnet, sp.Spec.InterfaceIPType)
+				actual := common.ResolveEffectiveStaticIPAllocationType(sp.Spec.StaticIPAllocationType, mixedSubnet, sp.Spec.InterfaceIPType, sp.Spec.AddressBindings)
 				require.Equal(t, tt.staticIPAllocationType, actual)
 			})
 		}

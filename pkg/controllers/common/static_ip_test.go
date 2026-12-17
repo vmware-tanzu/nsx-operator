@@ -34,8 +34,10 @@ func TestSubnetSetRequestedAddresses(t *testing.T) {
 				conflict   bool
 				ineligible bool
 				badCIDR    bool
+				staticPool bool
 			}{
 				{name: "requested IPv4 selects second member", ips: []string{"192.0.2.10"}, want: 1},
+				{name: "requested IPv4 selects static pool", ips: []string{"198.51.100.10"}, want: 0, staticPool: true},
 				{name: "multiple IPv4 addresses", ips: []string{"192.0.2.10", "192.0.2.11"}, want: 1},
 				{name: "no explicit IP", want: 0},
 				{name: "MAC only", ips: []string{""}, want: 0},
@@ -71,6 +73,7 @@ func TestSubnetSetRequestedAddresses(t *testing.T) {
 					}
 					objects := []client.Object{set}
 					var subnets []*model.VpcSubnet
+					wantStaticType := v1alpha1.StaticIPAllocationTypeNone
 					svc := &pkgmock.MockSubnetServiceProvider{}
 					for index, name := range names {
 						cr := &v1alpha1.Subnet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: set.Namespace}}
@@ -81,6 +84,16 @@ func TestSubnetSetRequestedAddresses(t *testing.T) {
 							if tc.badCIDR {
 								subnet.IpAddresses = []string{"invalid"}
 							}
+						}
+						if index == 0 && tc.staticPool {
+							subnet.SubnetDhcpConfig = &model.SubnetDhcpConfig{Mode: servicecommon.String(model.SubnetDhcpConfig_MODE_SERVER)}
+							subnet.AdvancedConfig = &model.SubnetAdvancedConfig{
+								StaticIpAllocation: &model.StaticIpAllocation{
+									Enabled:    servicecommon.Bool(true),
+									PoolRanges: []string{"198.51.100.8-198.51.100.20"},
+								},
+							}
+							wantStaticType = v1alpha1.StaticIPAllocationTypeIPv4
 						}
 						subnets = append(subnets, subnet)
 						if precreated {
@@ -110,7 +123,7 @@ func TestSubnetSetRequestedAddresses(t *testing.T) {
 						if tc.conflict {
 							allocErr = errors.New("requested IP is already allocated")
 						}
-						ports.On("AllocatePortFromSubnet", subnets[candidate], false, v1alpha1.IPAddressTypeIPv4, v1alpha1.StaticIPAllocationTypeNone, bindings).Return(!tc.full && !tc.conflict, allocErr).Once()
+						ports.On("AllocatePortFromSubnet", subnets[candidate], false, v1alpha1.IPAddressTypeIPv4, wantStaticType, bindings).Return(!tc.full && !tc.conflict, allocErr).Once()
 					}
 					api := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 					path, mode, uid, lock, err := AllocateSubnetFromSubnetSet(api, api, set, vpc, svc, ports, v1alpha1.IPAddressTypeIPv4, "", bindings, enabled)
@@ -123,7 +136,7 @@ func TestSubnetSetRequestedAddresses(t *testing.T) {
 					} else {
 						require.NoError(t, err)
 						require.Equal(t, *subnets[tc.want].Path, path)
-						require.Equal(t, v1alpha1.StaticIPAllocationTypeNone, mode)
+						require.Equal(t, wantStaticType, mode)
 					}
 					require.Equal(t, original, bindings)
 					ports.AssertExpectations(t)

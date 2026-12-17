@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -279,6 +280,34 @@ func StaticIPAllocationTypeIncludesIPv4(allocationType v1alpha1.StaticIPAllocati
 // static allocation of IPv6 addresses (i.e. IPv6-only or dual-stack).
 func StaticIPAllocationTypeIncludesIPv6(allocationType v1alpha1.StaticIPAllocationType) bool {
 	return allocationType == v1alpha1.StaticIPAllocationTypeIPv6 || allocationType == v1alpha1.StaticIPAllocationTypeIPv4IPv6
+}
+
+// ipInRanges checks inclusive IP ranges and single-address entries.
+func ipInRanges(ip netip.Addr, ranges []string) bool {
+	for _, entry := range ranges {
+		first, last, isRange := strings.Cut(entry, "-")
+		start, err := netip.ParseAddr(strings.TrimSpace(first))
+		if err != nil {
+			continue
+		}
+		start = start.Unmap()
+		if !isRange {
+			if ip == start {
+				return true
+			}
+			continue
+		}
+		end, err := netip.ParseAddr(strings.TrimSpace(last))
+		if err != nil {
+			continue
+		}
+		end = end.Unmap()
+		if ip.BitLen() == start.BitLen() && ip.BitLen() == end.BitLen() &&
+			ip.Compare(start) >= 0 && ip.Compare(end) <= 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // CountAddressBindingsByFamily returns the number of IPv4 and IPv6 addresses requested by the

@@ -207,6 +207,7 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		var staticIPAllocationType v1alpha1.StaticIPAllocationType
 		var isReusedPort bool
 		var reusedPort *model.VpcSubnetPort
+		allocationBindings := subnetPort.Spec.AddressBindings
 
 		existingSubnetPort, _ := r.SubnetPortService.SubnetPortStore.GetVpcSubnetPortByUID(subnetPort.GetUID())
 		// Supervisor 2.0 cpVM port reuse:
@@ -282,6 +283,7 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 				if bindings := subnetport.SavedPortAddressBindings(subnetPort.Status.NetworkInterfaceConfig); len(bindings) > 0 {
 					allocationPort = subnetPort.DeepCopy()
 					allocationPort.Spec.AddressBindings = bindings
+					allocationBindings = bindings
 				}
 			}
 			isExisting, isParentResourceTerminating, nsxSubnetPath, subnetSetUID, subnetSetLock, interfaceIPType, staticIPAllocationType, err = r.CheckAndGetSubnetPathForSubnetPort(ctx, allocationPort)
@@ -297,17 +299,12 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 				r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to get NSX resource path from Subnet", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, false)
 				return common.ResultRequeue, err
 			}
-			if !isExisting {
-				// staticIPAllocationType is the value actually resolved and used by Allocate above,
-				// not re-derived later from subnetPort.Spec (which may still be blank at this point).
-				// Later API updates may replace spec; release the original reservation.
-				if r.SubnetPortService.NSXConfig.NetworkMigrationEnabled() {
-					defer r.SubnetPortService.ReleasePortInSubnet(nsxSubnetPath, interfaceIPType, staticIPAllocationType, slices.Clone(allocationPort.Spec.AddressBindings))
-				} else {
-					defer func() {
-						r.SubnetPortService.ReleasePortInSubnet(nsxSubnetPath, interfaceIPType, staticIPAllocationType, subnetPort.Spec.AddressBindings)
-					}()
-				}
+			if isExisting {
+				staticIPAllocationType = ""
+				allocationBindings = subnetPort.Spec.AddressBindings
+			} else {
+				// Later API updates may replace spec. Release the pool and bindings used for the reservation.
+				defer r.SubnetPortService.ReleasePortInSubnet(nsxSubnetPath, interfaceIPType, staticIPAllocationType, slices.Clone(allocationBindings))
 			}
 		}
 
@@ -396,7 +393,7 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 				return common.ResultNormal, err
 			}
 		}
-		err = r.updateSubnetPortIPType(ctx, subnetPort, interfaceIPType, nsxSubnet)
+		err = r.updateSubnetPortIPType(ctx, subnetPort, interfaceIPType, nsxSubnet, staticIPAllocationType, allocationBindings)
 		if err != nil {
 			return common.ResultNormal, err
 		}
@@ -911,24 +908,29 @@ func restoreSubnetPortStatusFromPod(sp *v1alpha1.SubnetPort, pod *v1.Pod) (bool,
 	return true, nil
 }
 
-func (r *SubnetPortReconciler) updateSubnetPortIPType(ctx context.Context, subnetPort *v1alpha1.SubnetPort, interfaceIPType v1alpha1.IPAddressType, nsxSubnet *model.VpcSubnet) error {
-	specChanged := false
+func (r *SubnetPortReconciler) updateSubnetPortIPType(ctx context.Context, subnetPort *v1alpha1.SubnetPort, interfaceIPType v1alpha1.IPAddressType, nsxSubnet *model.VpcSubnet, reservedStaticType v1alpha1.StaticIPAllocationType, allocationBindings []v1alpha1.PortAddressBinding) error {
 	isPublicSubnet := nsxSubnet != nil && nsxSubnet.AccessMode != nil && strings.EqualFold(*nsxSubnet.AccessMode, model.VpcSubnet_ACCESS_MODE_PUBLIC)
-	if subnetPort.Spec.InterfaceIPType == "" {
-		subnetPort.Spec.InterfaceIPType = interfaceIPType
-		specChanged = true
+	if subnetPort.Spec.InterfaceIPType != "" {
+		interfaceIPType = subnetPort.Spec.InterfaceIPType
 	}
-	if subnetPort.Spec.StaticIPAllocationType == "" {
-		subnetPort.Spec.StaticIPAllocationType = util.ComputeDefaultStaticIPAllocationType(nsxSubnet, subnetPort.Spec.InterfaceIPType)
-		specChanged = true
-	} else if subnetPort.Spec.StaticIPAllocationType != v1alpha1.StaticIPAllocationTypeNone {
+	staticType := subnetPort.Spec.StaticIPAllocationType
+	if staticType == "" {
+		staticType = util.ComputeDefaultStaticIPAllocationType(nsxSubnet, interfaceIPType, allocationBindings)
+		// The latest Subnet can have different pool ranges than the one used for
+		// the capacity check. Retry before writing an immutable allocation type.
+		if reservedStaticType != "" && len(allocationBindings) > 0 && reservedStaticType != staticType {
+			return fmt.Errorf("Subnet static IP allocation type changed from %s to %s during allocation", reservedStaticType, staticType)
+		}
+	} else if staticType != v1alpha1.StaticIPAllocationTypeNone {
 		// User-set StaticIPAllocationType must be a subset of InterfaceIPType.
-		if err := validateStaticIPSubsetOfInterface(subnetPort.Spec.StaticIPAllocationType, subnetPort.Spec.InterfaceIPType); err != nil {
+		if err := validateStaticIPSubsetOfInterface(staticType, interfaceIPType); err != nil {
 			r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "SubnetPort spec is invalid", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
 			return err
 		}
 	}
-	if specChanged {
+	if subnetPort.Spec.InterfaceIPType != interfaceIPType || subnetPort.Spec.StaticIPAllocationType != staticType {
+		subnetPort.Spec.InterfaceIPType = interfaceIPType
+		subnetPort.Spec.StaticIPAllocationType = staticType
 		err := r.Client.Update(ctx, subnetPort)
 		if err != nil {
 			r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to update SubnetPort InterfaceIPType or StaticIPAllocationType", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
@@ -2375,7 +2377,7 @@ func (r *SubnetPortReconciler) CheckAndGetSubnetPathForSubnetPort(ctx context.Co
 		if err != nil {
 			return
 		}
-		staticIPAllocationType = common.ResolveEffectiveStaticIPAllocationType(subnetPort.Spec.StaticIPAllocationType, nsxSubnet, interfaceType)
+		staticIPAllocationType = common.ResolveEffectiveStaticIPAllocationType(subnetPort.Spec.StaticIPAllocationType, nsxSubnet, interfaceType, subnetPort.Spec.AddressBindings)
 		canAllocate, err = r.SubnetPortService.AllocatePortFromSubnet(nsxSubnet, servicecommon.IsSharedSubnet(subnetCR), interfaceType, staticIPAllocationType, subnetPort.Spec.AddressBindings, subnetPort.UID)
 		if err != nil {
 			return

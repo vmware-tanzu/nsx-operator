@@ -35,10 +35,10 @@ type SubnetPortSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="Value is immutable"
 	InterfaceIPType IPAddressType `json:"interfaceIPType,omitempty"`
 	// StaticIPAllocationType explicitly requests static IP allocation of the
-	// specified the address families. In a mixed-mode Subnet (where both DHCP
-	// and static allocation are enabled), use this to define which families
-	// should be allocated from the static IP pools. If not specified, this field
-	// will be back-filled based on InterfaceIPType and Subnet configuration.
+	// specified address families. If omitted, the controller backfills this field
+	// using InterfaceIPType and the parent Subnet configuration. In a mixed-mode
+	// Subnet, an explicit address binding inside a configured static pool range
+	// also selects static allocation for that address family.
 	// Supported starting with VCF 9.2.0.
 	// +kubebuilder:validation:Enum=IPv4;IPv6;IPv4IPv6;None
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="Value is immutable"

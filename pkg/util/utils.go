@@ -8,6 +8,7 @@ import (
 	"crypto/sha1" // #nosec G505: not used for security purposes
 	"fmt"
 	"math/big"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -536,36 +537,42 @@ func NSXSubnetStaticIPAllocationEnabled(nsxSubnet *model.VpcSubnet) bool {
 	return true
 }
 
-// ComputeDefaultStaticIPAllocationType returns the StaticIPAllocationType a SubnetPort should
-// default to when the user has not explicitly set it. Mixed mode (DHCP server + static enabled
-// simultaneously) defaults to None — the DHCP path takes precedence.
-func ComputeDefaultStaticIPAllocationType(nsxSubnet *model.VpcSubnet, interfaceIPType v1alpha1.IPAddressType) v1alpha1.StaticIPAllocationType {
+// ComputeDefaultStaticIPAllocationType selects static allocation for interface families
+// without DHCP and for families with an explicit binding in the static pool.
+func ComputeDefaultStaticIPAllocationType(nsxSubnet *model.VpcSubnet, interfaceIPType v1alpha1.IPAddressType, addressBindings []v1alpha1.PortAddressBinding) v1alpha1.StaticIPAllocationType {
 	if !NSXSubnetStaticIPAllocationEnabled(nsxSubnet) {
 		return v1alpha1.StaticIPAllocationTypeNone
 	}
-	dhcpEnabled := NSXSubnetDHCPEnabled(nsxSubnet)
-	dhcpv6Enabled := NSXSubnetDHCPv6Enabled(nsxSubnet)
-	switch interfaceIPType {
-	case v1alpha1.IPAddressTypeIPv4:
-		if !dhcpEnabled {
-			return v1alpha1.StaticIPAllocationTypeIPv4
-		}
-	case v1alpha1.IPAddressTypeIPv6:
-		if !dhcpv6Enabled {
-			return v1alpha1.StaticIPAllocationTypeIPv6
-		}
-	case v1alpha1.IPAddressTypeIPv4IPv6:
-		if !dhcpEnabled && !dhcpv6Enabled {
-			return v1alpha1.StaticIPAllocationTypeIPv4IPv6
-		}
-		if !dhcpEnabled && dhcpv6Enabled {
-			return v1alpha1.StaticIPAllocationTypeIPv4
-		}
-		if dhcpEnabled && !dhcpv6Enabled {
-			return v1alpha1.StaticIPAllocationTypeIPv6
+	hasIPv4 := interfaceIPType == v1alpha1.IPAddressTypeIPv4 || interfaceIPType == v1alpha1.IPAddressTypeIPv4IPv6
+	hasIPv6 := IPAddressTypeIncludesIPv6(interfaceIPType)
+	staticIPv4 := hasIPv4 && !NSXSubnetDHCPEnabled(nsxSubnet)
+	staticIPv6 := hasIPv6 && !NSXSubnetDHCPv6Enabled(nsxSubnet)
+	poolRanges := nsxSubnet.AdvancedConfig.StaticIpAllocation.PoolRanges
+	if len(poolRanges) > 0 {
+		for _, binding := range addressBindings {
+			ip, err := netip.ParseAddr(binding.IPAddress)
+			if err != nil || ip.Zone() != "" {
+				continue
+			}
+			ip = ip.Unmap()
+			switch {
+			case ip.Is4() && hasIPv4 && !staticIPv4:
+				staticIPv4 = ipInRanges(ip, poolRanges)
+			case ip.Is6() && hasIPv6 && !staticIPv6:
+				staticIPv6 = ipInRanges(ip, poolRanges)
+			}
 		}
 	}
-	return v1alpha1.StaticIPAllocationTypeNone
+	switch {
+	case staticIPv4 && staticIPv6:
+		return v1alpha1.StaticIPAllocationTypeIPv4IPv6
+	case staticIPv4:
+		return v1alpha1.StaticIPAllocationTypeIPv4
+	case staticIPv6:
+		return v1alpha1.StaticIPAllocationTypeIPv6
+	default:
+		return v1alpha1.StaticIPAllocationTypeNone
+	}
 }
 
 func CRSubnetDHCPEnabled(obj client.Object) bool {

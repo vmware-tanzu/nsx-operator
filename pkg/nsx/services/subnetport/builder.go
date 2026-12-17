@@ -132,7 +132,7 @@ func (service *SubnetPortService) buildSubnetPort(obj interface{}, nsxSubnet *mo
 			}
 		}
 		staticIpAllocationType = controllercommon.ConvertCRStaticIPAddressTypeToNSX(
-			util.ComputeDefaultStaticIPAllocationType(nsxSubnet, interfaceIPType),
+			util.ComputeDefaultStaticIPAllocationType(nsxSubnet, interfaceIPType, nil),
 		)
 	}
 
