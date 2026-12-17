@@ -155,7 +155,7 @@ func TestSubnetPortReconciler_Reconcile(t *testing.T) {
 	defer patchesDeleteIPAllocation.Reset()
 
 	patchesUpdateSubnetPortIPType := gomonkey.ApplyFunc((*SubnetPortReconciler).updateSubnetPortIPType,
-		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet) error {
+		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet, _ v1alpha1.StaticIPAllocationType, _ []v1alpha1.PortAddressBinding) error {
 			return nil
 		})
 	defer patchesUpdateSubnetPortIPType.Reset()
@@ -882,7 +882,7 @@ func TestSubnetPortReconciler_Reconcile(t *testing.T) {
 
 		var capturedIPTypeInUpdate v1alpha1.IPAddressType
 		pUpdateSubnetPortIPType := gomonkey.ApplyFunc((*SubnetPortReconciler).updateSubnetPortIPType,
-			func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, interfaceIPType v1alpha1.IPAddressType, _ *model.VpcSubnet) error {
+			func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, interfaceIPType v1alpha1.IPAddressType, _ *model.VpcSubnet, _ v1alpha1.StaticIPAllocationType, _ []v1alpha1.PortAddressBinding) error {
 				capturedIPTypeInUpdate = interfaceIPType
 				return nil
 			})
@@ -2172,7 +2172,7 @@ func TestSubnetPortReconciler_Reconcile_RADeactivated(t *testing.T) {
 			defer patchesIsSharedSubnetPath.Reset()
 
 			patchesUpdateSubnetPortIPType := gomonkey.ApplyFunc((*SubnetPortReconciler).updateSubnetPortIPType,
-				func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet) error {
+				func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet, _ v1alpha1.StaticIPAllocationType, _ []v1alpha1.PortAddressBinding) error {
 					return nil
 				})
 			defer patchesUpdateSubnetPortIPType.Reset()
@@ -3170,6 +3170,7 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 		expectedSubnetPath string
 		expectedIsExisting bool
 		expectedIPType     v1alpha1.IPAddressType
+		expectedStaticType v1alpha1.StaticIPAllocationType
 		restoreMode        bool
 		subnetport         *v1alpha1.SubnetPort
 		subnet             *v1alpha1.Subnet
@@ -3201,7 +3202,7 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 			expectedIPType:     "",
 		},
 		{
-			name: "SpecificSubnetSuccess",
+			name: "SpecificMixedModeSubnetWithStaticBinding",
 			prepareFunc: func(t *testing.T, spr *SubnetPortReconciler) *gomonkey.Patches {
 				patches := gomonkey.ApplyFunc((*subnetport.SubnetPortStore).GetVpcSubnetPortByUID,
 					func(s *subnetport.SubnetPortStore, uid types.UID) (*model.VpcSubnetPort, error) {
@@ -3221,10 +3222,20 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 							Path:           servicecommon.String("subnet-path-1"),
 							Ipv4SubnetSize: servicecommon.Int64(16),
 							Id:             servicecommon.String("subnet-1"),
+							SubnetDhcpConfig: &model.SubnetDhcpConfig{
+								Mode: ptr.To(model.SubnetDhcpConfig_MODE_SERVER),
+							},
+							AdvancedConfig: &model.SubnetAdvancedConfig{
+								StaticIpAllocation: &model.StaticIpAllocation{
+									Enabled:    ptr.To(true),
+									PoolRanges: []string{"172.26.2.2-172.26.2.8"},
+								},
+							},
 						}}
 					})
 				patches.ApplyFunc((*subnetport.SubnetPortService).AllocatePortFromSubnet,
 					func(s *subnetport.SubnetPortService, nsxSubnet *model.VpcSubnet, sharedSubnet bool, interfaceType v1alpha1.IPAddressType, staticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding, portUID ...types.UID) (bool, error) {
+						assert.Equal(t, v1alpha1.StaticIPAllocationTypeIPv4, staticIPAllocationType)
 						return true, nil
 					})
 				return patches
@@ -3242,10 +3253,12 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 					Namespace: "ns-1",
 				},
 				Spec: v1alpha1.SubnetPortSpec{
-					Subnet: "subnet-1",
+					Subnet:          "subnet-1",
+					AddressBindings: []v1alpha1.PortAddressBinding{{IPAddress: "172.26.2.6"}},
 				},
 			},
-			expectedIPType: v1alpha1.IPAddressTypeIPv4,
+			expectedIPType:     v1alpha1.IPAddressTypeIPv4,
+			expectedStaticType: v1alpha1.StaticIPAllocationTypeIPv4,
 		},
 		{
 			name: "SpecificSubnetSetNotExisted",
@@ -3353,7 +3366,8 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 					SubnetSet: "subnetset-1",
 				},
 			},
-			expectedIPType: v1alpha1.IPAddressTypeIPv4,
+			expectedIPType:     v1alpha1.IPAddressTypeIPv4,
+			expectedStaticType: v1alpha1.StaticIPAllocationTypeIPv4,
 		},
 		{
 			name: "DefaultSubnetDeleted",
@@ -3408,7 +3422,8 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 					Namespace: "ns-1",
 				},
 			},
-			expectedIPType: v1alpha1.IPAddressTypeIPv4,
+			expectedIPType:     v1alpha1.IPAddressTypeIPv4,
+			expectedStaticType: v1alpha1.StaticIPAllocationTypeIPv4,
 		},
 		{
 			name: "RestoreSubnetPortSuccess",
@@ -3484,7 +3499,7 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 			patches := tt.prepareFunc(t, r)
 			defer patches.Reset()
 			r.restoreMode = tt.restoreMode
-			isExisting, isStale, subnetPath, uid, lock, interfaceType, _, err := r.CheckAndGetSubnetPathForSubnetPort(ctx, tt.subnetport)
+			isExisting, isStale, subnetPath, uid, lock, interfaceType, staticType, err := r.CheckAndGetSubnetPathForSubnetPort(ctx, tt.subnetport)
 			if lock != nil {
 				defer common.RUnlockSubnetSet(*uid, lock)
 			}
@@ -3497,6 +3512,7 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 				assert.Nil(t, err)
 				assert.Equal(t, tt.expectedSubnetPath, subnetPath)
 				assert.Equal(t, tt.expectedIPType, interfaceType)
+				assert.Equal(t, tt.expectedStaticType, staticType)
 			}
 		})
 	}
@@ -5075,7 +5091,7 @@ func TestSubnetPortReconciler_UpdateSubnetPortIPType(t *testing.T) {
 		}
 		nsxSubnet := &model.VpcSubnet{}
 
-		err := r.updateSubnetPortIPType(ctx, subnetPort, v1alpha1.IPAddressTypeIPv6, nsxSubnet)
+		err := r.updateSubnetPortIPType(ctx, subnetPort, v1alpha1.IPAddressTypeIPv6, nsxSubnet, "", nil)
 		assert.NoError(t, err)
 		assert.Equal(t, v1alpha1.IPAddressTypeIPv4, subnetPort.Spec.InterfaceIPType)
 	})
@@ -5097,7 +5113,7 @@ func TestSubnetPortReconciler_UpdateSubnetPortIPType(t *testing.T) {
 
 		subClient.EXPECT().Update(ctx, subnetPort).Return(nil)
 
-		err := r.updateSubnetPortIPType(ctx, subnetPort, v1alpha1.IPAddressTypeIPv4IPv6, nsxSubnet)
+		err := r.updateSubnetPortIPType(ctx, subnetPort, v1alpha1.IPAddressTypeIPv4IPv6, nsxSubnet, "", nil)
 		assert.NoError(t, err)
 		assert.Equal(t, v1alpha1.IPAddressTypeIPv4IPv6, subnetPort.Spec.InterfaceIPType)
 	})
@@ -5124,7 +5140,7 @@ func TestSubnetPortReconciler_UpdateSubnetPortIPType(t *testing.T) {
 					Enabled: ptr.To(true),
 				},
 			},
-		})
+		}, "", nil)
 		assert.NoError(t, err)
 		assert.Equal(t, v1alpha1.StaticIPAllocationType(v1alpha1.IPAddressTypeIPv4), subnetPort.Spec.StaticIPAllocationType)
 	})
@@ -5145,9 +5161,92 @@ func TestSubnetPortReconciler_UpdateSubnetPortIPType(t *testing.T) {
 
 		subClient.EXPECT().Update(ctx, subnetPort).Return(nil)
 
-		err := r.updateSubnetPortIPType(ctx, subnetPort, v1alpha1.IPAddressTypeIPv6, &model.VpcSubnet{})
+		err := r.updateSubnetPortIPType(ctx, subnetPort, v1alpha1.IPAddressTypeIPv6, &model.VpcSubnet{}, "", nil)
 		assert.NoError(t, err)
 		assert.Equal(t, v1alpha1.StaticIPAllocationTypeNone, subnetPort.Spec.StaticIPAllocationType)
+	})
+
+	mixedSubnet := &model.VpcSubnet{
+		SubnetDhcpConfig:   &model.SubnetDhcpConfig{Mode: ptr.To(model.SubnetDhcpConfig_MODE_SERVER)},
+		SubnetDhcpv6Config: &model.SubnetDhcpv6Config{Mode: ptr.To(model.SubnetDhcpv6Config_MODE_SERVER)},
+		AdvancedConfig: &model.SubnetAdvancedConfig{
+			StaticIpAllocation: &model.StaticIpAllocation{
+				Enabled: ptr.To(true),
+				PoolRanges: []string{
+					"172.26.2.2 - 172.26.2.8",
+					"2001:db8::10",
+				},
+			},
+		},
+	}
+	for _, tt := range []struct {
+		name          string
+		bindings      []v1alpha1.PortAddressBinding
+		requestedType v1alpha1.StaticIPAllocationType
+		want          v1alpha1.StaticIPAllocationType
+	}{
+		{
+			name:     "IPv4 range endpoint and IPv6 outside pool",
+			bindings: []v1alpha1.PortAddressBinding{{IPAddress: "172.26.2.8"}, {IPAddress: "2001:db8::20"}},
+			want:     v1alpha1.StaticIPAllocationTypeIPv4,
+		},
+		{
+			name:     "IPv6 single-address range",
+			bindings: []v1alpha1.PortAddressBinding{{IPAddress: "2001:db8:0:0:0:0:0:10"}},
+			want:     v1alpha1.StaticIPAllocationTypeIPv6,
+		},
+		{
+			name:     "both families in the pool",
+			bindings: []v1alpha1.PortAddressBinding{{IPAddress: "172.26.2.6"}, {IPAddress: "2001:db8::10"}},
+			want:     v1alpha1.StaticIPAllocationTypeIPv4IPv6,
+		},
+		{
+			name:     "outside the pool and MAC-only",
+			bindings: []v1alpha1.PortAddressBinding{{IPAddress: "172.26.2.9"}, {MACAddress: "02:00:00:00:00:01"}},
+			want:     v1alpha1.StaticIPAllocationTypeNone,
+		},
+		{
+			name:          "existing None is preserved",
+			bindings:      []v1alpha1.PortAddressBinding{{IPAddress: "172.26.2.6"}},
+			requestedType: v1alpha1.StaticIPAllocationTypeNone,
+			want:          v1alpha1.StaticIPAllocationTypeNone,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			subClient := mock_client.NewMockClient(gomock.NewController(t))
+			r.Client = subClient
+			subnetPort := &v1alpha1.SubnetPort{Spec: v1alpha1.SubnetPortSpec{
+				InterfaceIPType:        v1alpha1.IPAddressTypeIPv4IPv6,
+				StaticIPAllocationType: tt.requestedType,
+				AddressBindings:        tt.bindings,
+			}}
+			if tt.requestedType == "" {
+				expected := subnetPort.DeepCopy()
+				expected.Spec.StaticIPAllocationType = tt.want
+				subClient.EXPECT().Update(ctx, expected).Return(nil)
+			}
+			assert.NoError(t, r.updateSubnetPortIPType(ctx, subnetPort, subnetPort.Spec.InterfaceIPType, mixedSubnet, "", subnetPort.Spec.AddressBindings))
+			assert.Equal(t, tt.want, subnetPort.Spec.StaticIPAllocationType)
+		})
+	}
+
+	t.Run("retry when pool ranges change after reservation", func(t *testing.T) {
+		subClient := mock_client.NewMockClient(gomock.NewController(t))
+		r.Client = subClient
+		bindings := []v1alpha1.PortAddressBinding{{IPAddress: "172.26.2.6"}}
+		subnetPort := &v1alpha1.SubnetPort{Spec: v1alpha1.SubnetPortSpec{AddressBindings: bindings}}
+
+		err := r.updateSubnetPortIPType(ctx, subnetPort, v1alpha1.IPAddressTypeIPv4, mixedSubnet, v1alpha1.StaticIPAllocationTypeNone, bindings)
+		assert.ErrorContains(t, err, "changed from None to IPv4")
+		assert.Empty(t, subnetPort.Spec.InterfaceIPType)
+		assert.Empty(t, subnetPort.Spec.StaticIPAllocationType)
+
+		expected := subnetPort.DeepCopy()
+		expected.Spec.InterfaceIPType = v1alpha1.IPAddressTypeIPv4
+		expected.Spec.StaticIPAllocationType = v1alpha1.StaticIPAllocationTypeIPv4
+		subClient.EXPECT().Update(ctx, expected).Return(nil)
+		err = r.updateSubnetPortIPType(ctx, subnetPort, v1alpha1.IPAddressTypeIPv4, mixedSubnet, v1alpha1.StaticIPAllocationTypeIPv4, bindings)
+		assert.NoError(t, err)
 	})
 }
 
@@ -6687,7 +6786,7 @@ func TestSubnetPortReconciler_Reconcile_ReusePortRetryPreservesProtection(t *tes
 		})
 
 	patches.ApplyPrivateMethod(r, "updateSubnetPortIPType",
-		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet) error {
+		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet, _ v1alpha1.StaticIPAllocationType, _ []v1alpha1.PortAddressBinding) error {
 			return nil
 		})
 
@@ -7152,7 +7251,7 @@ func TestSubnetPortReconciler_Reconcile_ReuseSubnetPort(t *testing.T) {
 		})
 
 	patchesReuse.ApplyPrivateMethod(r, "updateSubnetPortIPType",
-		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet) error {
+		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet, _ v1alpha1.StaticIPAllocationType, _ []v1alpha1.PortAddressBinding) error {
 			return nil
 		})
 
@@ -7518,7 +7617,7 @@ func TestSubnetPortReconciler_Reconcile_RestoreScenarioRealignsTags(t *testing.T
 	defer patchesReuse.Reset()
 
 	patchesUpdateIPType := gomonkey.ApplyPrivateMethod(r, "updateSubnetPortIPType",
-		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet) error {
+		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet, _ v1alpha1.StaticIPAllocationType, _ []v1alpha1.PortAddressBinding) error {
 			return nil
 		})
 	defer patchesUpdateIPType.Reset()
@@ -7836,7 +7935,7 @@ func TestSubnetPortReconciler_Reconcile_RestoreMode_RecreatesMissingMigratedPort
 		})
 
 	patchesUpdateIPType := gomonkey.ApplyPrivateMethod(r, "updateSubnetPortIPType",
-		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet) error {
+		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet, _ v1alpha1.StaticIPAllocationType, _ []v1alpha1.PortAddressBinding) error {
 			return nil
 		})
 	defer patchesUpdateIPType.Reset()
@@ -7988,7 +8087,7 @@ func TestSubnetPortReconciler_Reconcile_RollbackRetryPreservesProtection(t *test
 		})
 
 	patches.ApplyPrivateMethod(r, "updateSubnetPortIPType",
-		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet) error {
+		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet, _ v1alpha1.StaticIPAllocationType, _ []v1alpha1.PortAddressBinding) error {
 			return nil
 		})
 
@@ -8368,7 +8467,7 @@ func TestSubnetPortReconciler_Reconcile_NormalUpdate_SupportReusePortDisabled_Su
 		})
 
 	patchesOriginPort.ApplyPrivateMethod(r, "updateSubnetPortIPType",
-		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet) error {
+		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet, _ v1alpha1.StaticIPAllocationType, _ []v1alpha1.PortAddressBinding) error {
 			return nil
 		})
 

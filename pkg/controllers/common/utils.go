@@ -110,11 +110,11 @@ func getSubnetFromVPCNetworkConfiguration(vpcService servicecommon.VPCServicePro
 // ResolveEffectiveStaticIPAllocationType returns the StaticIPAllocationType a SubnetPort
 // actually allocates from for the given candidate Subnet: the CR-set value if present,
 // otherwise the same default the SubnetPort controller backfills the CR with.
-func ResolveEffectiveStaticIPAllocationType(rawStaticIPAllocationType v1alpha1.StaticIPAllocationType, nsxSubnet *model.VpcSubnet, interfaceIPType v1alpha1.IPAddressType) v1alpha1.StaticIPAllocationType {
+func ResolveEffectiveStaticIPAllocationType(rawStaticIPAllocationType v1alpha1.StaticIPAllocationType, nsxSubnet *model.VpcSubnet, interfaceIPType v1alpha1.IPAddressType, addressBindings []v1alpha1.PortAddressBinding) v1alpha1.StaticIPAllocationType {
 	if rawStaticIPAllocationType != "" {
 		return rawStaticIPAllocationType
 	}
-	return util.ComputeDefaultStaticIPAllocationType(nsxSubnet, interfaceIPType)
+	return util.ComputeDefaultStaticIPAllocationType(nsxSubnet, interfaceIPType, addressBindings)
 }
 
 // Get a Subnet with available IPs from the pre-created SubnetSet. Also returns the
@@ -190,7 +190,7 @@ func GetSubnetFromSubnetSet(reader k8sclient.Reader, subnetSet *v1alpha1.SubnetS
 			}
 		}
 		matched = true
-		effectiveStaticType := ResolveEffectiveStaticIPAllocationType(rawStaticIPAllocationType, nsxSubnet, interfaceIPType)
+		effectiveStaticType := ResolveEffectiveStaticIPAllocationType(rawStaticIPAllocationType, nsxSubnet, interfaceIPType, addressBindings)
 		canAllocate, err := subnetPortService.AllocatePortFromSubnet(nsxSubnet, servicecommon.IsSharedSubnet(subnetCR), interfaceIPType, effectiveStaticType, addressBindings, portUID...)
 		if err != nil {
 			log.Error(err, "Failed to check capacity of NSX Subnet", "Subnet", subnetName, "SubnetSet", subnetSet.Name, "Namespace", subnetSet.Namespace, "NSXSubnet", nsxSubnet.Id)
@@ -324,7 +324,7 @@ func AllocateSubnetFromSubnetSet(client k8sclient.Client, apiReader k8sclient.Re
 			}
 		}
 		matched = true
-		effectiveStaticType := ResolveEffectiveStaticIPAllocationType(rawStaticIPAllocationType, nsxSubnet, interfaceIPType)
+		effectiveStaticType := ResolveEffectiveStaticIPAllocationType(rawStaticIPAllocationType, nsxSubnet, interfaceIPType, addressBindings)
 		canAllocate, err := subnetPortService.AllocatePortFromSubnet(nsxSubnet, false, interfaceIPType, effectiveStaticType, addressBindings, portUID...)
 		if err != nil {
 			if len(requestedIPs) > 0 {
@@ -356,7 +356,7 @@ func AllocateSubnetFromSubnetSet(client k8sclient.Client, apiReader k8sclient.Re
 	if err != nil {
 		return "", "", nil, nil, err
 	}
-	effectiveStaticType := ResolveEffectiveStaticIPAllocationType(rawStaticIPAllocationType, nsxSubnet, interfaceIPType)
+	effectiveStaticType := ResolveEffectiveStaticIPAllocationType(rawStaticIPAllocationType, nsxSubnet, interfaceIPType, addressBindings)
 	canAllocate, err := subnetPortService.AllocatePortFromSubnet(nsxSubnet, false, interfaceIPType, effectiveStaticType, addressBindings, portUID...)
 	if err != nil {
 		return "", "", nil, nil, err
