@@ -475,6 +475,7 @@ func (m *MockManager) Start(context.Context) error {
 
 func TestIPAddressAllocationReconciler_handleUpdate(t *testing.T) {
 	r := &IPAddressAllocationReconciler{
+		Client:        fake.NewClientBuilder().Build(),
 		StatusUpdater: ctlcommon.StatusUpdater{},
 		Service:       &ipaddressallocation.IPAddressAllocationService{},
 	}
@@ -527,6 +528,9 @@ func TestIPAddressAllocationReconciler_handleUpdate(t *testing.T) {
 			expectErr:    false,
 		},
 		{
+			name: "pending realization", updateErr: ipaddressallocation.ErrRealizationPending, expectConds: true,
+		},
+		{
 			name:         "update error",
 			updated:      false,
 			updateErr:    errors.New("update err"),
@@ -570,7 +574,13 @@ func TestIPAddressAllocationReconciler_handleUpdate(t *testing.T) {
 				func(_ *ctlcommon.StatusUpdater) {})
 			defer patches4.Reset()
 
-			_, err := r.handleUpdate(ctx, obj)
+			result, err := r.handleUpdate(ctx, obj)
+			if tt.updateErr == ipaddressallocation.ErrRealizationPending {
+				assert.Equal(t, ctlcommon.ResultRequeueAfter10sec, result)
+				condition := allocationCondition([]v1alpha1.IPAddressAllocation{*obj})
+				assert.Equal(t, metav1.ConditionUnknown, condition.Status)
+				assert.Equal(t, "IPAddressAllocationPending", condition.Reason)
+			}
 			if tt.expectSkip {
 				assert.False(t, called)
 			}
