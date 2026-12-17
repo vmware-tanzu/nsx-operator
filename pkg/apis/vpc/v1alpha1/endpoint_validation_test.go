@@ -27,6 +27,10 @@ func TestVPCCRDAdmission(t *testing.T) {
 		spec, old map[string]any
 		valid     bool
 	}
+	nextHops := []any{map[string]any{"ipAddress": "192.0.2.1"}}
+	networkRoute := map[string]any{"network": "198.51.100.0/24", "nextHops": nextHops}
+	allocationRoute := map[string]any{"networkIpAllocationName": "allocation", "nextHops": nextHops}
+	routeWithoutDestination := map[string]any{"nextHops": nextHops}
 	tests := []struct {
 		resource string
 		cases    []admissionCase
@@ -50,6 +54,25 @@ func TestVPCCRDAdmission(t *testing.T) {
 			{"unchanged", map[string]any{"serviceEndpointName": "project:vpc:endpoint", "ipAllocationName": "allocation"}, map[string]any{"serviceEndpointName": "project:vpc:endpoint", "ipAllocationName": "allocation"}, true},
 			{"changed endpoint", map[string]any{"serviceEndpointName": "project:vpc:other", "ipAllocationName": "allocation"}, map[string]any{"serviceEndpointName": "project:vpc:endpoint", "ipAllocationName": "allocation"}, false},
 			{"changed allocation", map[string]any{"serviceEndpointName": "project:vpc:endpoint", "ipAllocationName": "other"}, map[string]any{"serviceEndpointName": "project:vpc:endpoint", "ipAllocationName": "allocation"}, false},
+		}},
+		{"staticroutes", []admissionCase{
+			{"network only", networkRoute, nil, true},
+			{"allocation only", allocationRoute, nil, true},
+			{"both specified", map[string]any{"network": "198.51.100.0/24", "networkIpAllocationName": "allocation", "nextHops": nextHops}, nil, false},
+			{"network with blank allocation", map[string]any{"network": "198.51.100.0/24", "networkIpAllocationName": " \t ", "nextHops": nextHops}, nil, false},
+			{"allocation with blank network", map[string]any{"network": " \t ", "networkIpAllocationName": "allocation", "nextHops": nextHops}, nil, false},
+			{"both omitted", routeWithoutDestination, nil, false},
+			{"invalid CIDR", map[string]any{"network": "not-a-cidr", "nextHops": nextHops}, nil, false},
+			{"empty network", map[string]any{"network": "", "nextHops": nextHops}, nil, false},
+			{"whitespace network", map[string]any{"network": " \t ", "nextHops": nextHops}, nil, false},
+			{"empty allocation", map[string]any{"networkIpAllocationName": "", "nextHops": nextHops}, nil, false},
+			{"whitespace allocation", map[string]any{"networkIpAllocationName": " \t ", "nextHops": nextHops}, nil, false},
+			{"missing spec", nil, nil, false},
+			{"switch network to allocation", allocationRoute, networkRoute, true},
+			{"switch allocation to network", networkRoute, allocationRoute, true},
+			{"remove destination", routeWithoutDestination, networkRoute, false},
+			{"replace network with blank allocation", map[string]any{"networkIpAllocationName": " \t ", "nextHops": nextHops}, networkRoute, false},
+			{"repair legacy route without destination", networkRoute, routeWithoutDestination, true},
 		}},
 	}
 	tests[0].cases = append(tests[0].cases,
