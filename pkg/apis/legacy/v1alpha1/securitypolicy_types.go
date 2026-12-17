@@ -108,8 +108,10 @@ type IPBlock struct {
 	CIDR string `json:"cidr"`
 }
 
+// The CEL rule checks the declared fields for port to fit the static cost budget for unbounded port lists.
+
 // SecurityPolicyPort describes protocol and ports for traffic.
-// +kubebuilder:validation:XValidation:rule="!has(self.endPort) || self.endPort >= (has(self.port) ? self.port : 0)",message="endPort must be greater than or equal to port"
+// +kubebuilder:validation:XValidation:rule="!has(self.endPort) || dyn(self).exists(field, field == 'port' && type(self.port) == int && self.endPort >= self.port)",message="endPort requires an integer port and must be greater than or equal to port"
 type SecurityPolicyPort struct {
 	// Protocol(TCP, UDP) is the protocol to match traffic.
 	// It is TCP by default.
