@@ -107,6 +107,7 @@ func TestVPCCRDAdmission(t *testing.T) {
 		{"switch trunk target from subnet set to subnet", implicitTrunk, trunkSet, true},
 		{"use subnet set as branch target", bindingSpec("targetSubnetSetName", "target-set", SubnetAssociationBranch), branch, false},
 		{"change source subnet", map[string]any{"subnetName": "other-source", "targetSubnetName": "target"}, implicitTrunk, false},
+		{"remove spec from existing binding", nil, branch, false},
 	}})
 
 	for _, tt := range tests {

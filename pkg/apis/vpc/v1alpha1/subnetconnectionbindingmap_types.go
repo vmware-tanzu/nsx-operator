@@ -68,6 +68,7 @@ type SubnetConnectionBindingMapStatus struct {
 // +kubebuilder:printcolumn:name="targetSubnetSet",type=string,JSONPath=`.spec.targetSubnetSetName`,description="The target SubnetSet which the SubnetConnectionBindingMap is connected to"
 // +kubebuilder:printcolumn:name="vlanTrafficTag",type=integer,JSONPath=`.status.vlanTrafficTag`,description="VLAN traffic tag used in the NSX SubnetConnectionBindingMap"
 // +kubebuilder:printcolumn:name="subnetAssociation",type=string,JSONPath=`.spec.subnetAssociation`,description="Trunk or Branch association for targetSubnetName"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.spec) || has(self.spec)",message="spec is required once set"
 type SubnetConnectionBindingMap struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
