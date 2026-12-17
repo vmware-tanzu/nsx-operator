@@ -167,6 +167,14 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 	require.Equal(t, 1, handoffs)
 	require.True(t, meta.IsStatusConditionTrue(batch.Status.Conditions, api.ConditionNetworkProviderTransitioned))
 
+	setWorkflowPlanCheckpoint(&batch.Status.TransitionStatus, batch.Generation, false)
+	require.NoError(t, kube.Status().Update(ctx, batch))
+	_, err = reconcile()
+	require.ErrorContains(t, err, "without a live verified VDN checkpoint")
+	require.Equal(t, 1, handoffs)
+	setWorkflowPlanCheckpoint(&batch.Status.TransitionStatus, batch.Generation, true)
+	require.NoError(t, kube.Status().Update(ctx, batch))
+
 	state.Targets[tenant.ns.Name] = NamespaceVPCTarget{
 		VPC:           testTenantVPC,
 		SharedSubnets: []NamespaceSharedSubnet{{Name: "different", Path: testTenantVPC + "/subnets/different"}},

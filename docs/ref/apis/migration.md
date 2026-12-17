@@ -320,6 +320,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `vdnName` _string_ | VDNName identifies the source VSphereDistributedNetwork for this workflow. |  | MaxLength: 256 <br />MinLength: 1 <br /> |
+| `workflowID` _string_ | Legacy handle retained for existing records. |  | MaxLength: 256 <br />MinLength: 1 <br /> |
 | `workflowIDs` _string array_ | WorkflowIDs lists the NSX workflow handles for the backing DVPGs that required conversion. A workflow can occur on several VDNs. |  | MinItems: 1 <br />MaxItems: 1000 <br /> |
 
 

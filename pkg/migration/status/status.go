@@ -88,15 +88,15 @@ func RecordWorkflow(status *api.TransitionStatus, workflow api.NSXWorkflowStatus
 		if entry.VDNName != workflow.VDNName {
 			continue
 		}
-		recorded := sets.New(entry.WorkflowIDs...)
-		if recorded.IsSuperset(ids) {
-			return nil
-		}
-		ids.Insert(entry.WorkflowIDs...)
+		recorded := entry.RecordedWorkflowIDs()
+		ids.Insert(recorded...)
 		if len(ids) > 1000 {
 			return fmt.Errorf("VDN %s exceeds the workflow limit", workflow.VDNName)
 		}
-		entry.WorkflowIDs = sets.List(ids)
+		if entry.WorkflowID != "" || len(ids) != len(recorded) {
+			entry.WorkflowID = ""
+			entry.WorkflowIDs = sets.List(ids)
+		}
 		return nil
 	}
 	if len(status.NSXWorkflows) >= 1000 || len(ids) > 1000 {

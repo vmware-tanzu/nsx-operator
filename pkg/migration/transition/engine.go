@@ -62,6 +62,10 @@ type Result struct {
 
 type terminalFailure struct{ error }
 
+func (err terminalFailure) Unwrap() error {
+	return err.error
+}
+
 // TerminalFailure records a failed action without automatically retrying it.
 // A subsequent resource update can trigger a new attempt.
 func TerminalFailure(err error) error {
@@ -226,7 +230,11 @@ func (e *Engine) Reconcile(ctx context.Context, req Request) (Result, error) {
 		infraCondition(req, metav1.ConditionFalse, "CutoverFailed", "Control plane infrastructure transition failed")
 		if req.Action == api.ActionCommit {
 			req.Status.Phase = "Committing"
-			commitCondition(req, metav1.ConditionFalse, "CommitFailed", "Namespace commit failed; resume Commit from its recorded workflow identities")
+			if errors.Is(err, errWorkflowCommitVerificationUnavailable) {
+				commitCondition(req, metav1.ConditionFalse, "WorkflowVerificationUnavailable", errWorkflowCommitVerificationUnavailable.Error())
+			} else {
+				commitCondition(req, metav1.ConditionFalse, "CommitFailed", "Namespace commit failed; resume Commit from its recorded workflow identities")
+			}
 		}
 		condition(req.Status, req.Generation, metav1.ConditionFalse, "ActionFailed", failureMessage(req.Action, err))
 		if _, terminal := err.(terminalFailure); terminal {

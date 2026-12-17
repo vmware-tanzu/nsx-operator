@@ -28,9 +28,14 @@ Both CRDs accept `Evaluate` and `Execute`. Namespace batches also accept
 `Rollback` and `Commit`; infrastructure accepts `Finalize` and rejects
 `Rollback`. The dispatcher persists action/generation checkpoints before
 invoking handlers. Namespace `Commit` validates completed per-Namespace status
-and shared workflow references, then asks the controller to persist
-`status.irreversibleAction: Commit` before deleting the recorded workflow IDs.
-Retries reuse those IDs, including after partial deletion. Failed infrastructure
+and, for recorded workflows, live ownership and dependencies. The controller
+persists `status.irreversibleAction: Commit` before deletion. Retries use the
+recorded IDs and recheck dependencies before deleting each workflow.
+The migration manager currently reports `WorkflowVerificationUnavailable` for
+batches with recorded workflows. That path requires a production integration
+that can verify ownership and prevent new consumers from attaching through
+deletion. Batches whose Execute checkpoint verifies reuse of all mappings can
+commit without deleting workflows. Failed infrastructure
 actions retain checkpoints for forward recovery. Infrastructure reversion uses
 WCP backup and restore outside this migration API.
 
@@ -53,8 +58,8 @@ status-subresource persistence helpers:
   checkpointed action and unrelated milestone conditions.
 - `RecordAction` records `lastAction`, `actionState`, and `actionGeneration`
   together. A blocked request does not promote older work to success.
-- `RecordWorkflow` records one exact workflow handle per VDN. Replacing an
-  accepted handle requires a separately defined recovery/reset flow.
+- `RecordWorkflow` adds exact workflow handles to the source VDN, preserving
+  handles already recorded there.
 - `RecordNamespace` updates one member of the immutable batch while preserving
   other records. Admission rejects progress entries outside `spec.namespaces`.
 - `UpdateControlPlane` and `UpdateNamespace` patch only status from a persisted

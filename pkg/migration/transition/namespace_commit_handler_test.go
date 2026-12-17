@@ -29,7 +29,7 @@ func (f workflowDeleterFunc) DeleteWorkflow(ctx context.Context, id string) erro
 
 func TestVDNWorkflowIDs(t *testing.T) {
 	ids, err := vdnWorkflowIDs([]api.NSXWorkflowStatus{
-		{VDNName: "vdn-b", WorkflowIDs: []string{"workflow-b"}},
+		{VDNName: "vdn-b", WorkflowID: "workflow-b"},
 		{VDNName: "vdn-a", WorkflowIDs: []string{"workflow-c", "workflow-a"}},
 		{VDNName: "vdn-alias", WorkflowIDs: []string{"workflow-a"}},
 	})
@@ -152,7 +152,9 @@ func TestNamespaceCommitRequiresLiveDependencyVerification(t *testing.T) {
 	status := &api.TransitionStatus{NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "vdn", WorkflowIDs: []string{"workflow"}}}}
 	req := Request{Stage: Namespaces, Object: batch, Action: api.ActionCommit, Generation: 2, Status: status}
 	_, err := handler.Reconcile(ctx, req)
-	require.ErrorContains(t, err, "requires live workflow ownership and dependency verification")
+	require.ErrorIs(t, err, errWorkflowCommitVerificationUnavailable)
+	require.ErrorAs(t, err, new(terminalFailure))
+	require.Empty(t, status.IrreversibleAction)
 	require.Zero(t, deleted)
 
 	dependent := errors.New("backing is still needed by another consumer")
@@ -262,7 +264,7 @@ func TestNamespaceCommitRejectsSharedWorkflowAndIncompleteBatch(t *testing.T) {
 	require.NoError(t, err, "the current VDN workflow list contains no shared handle")
 	require.Equal(t, OutcomeCheckpointIrreversible, result.Outcome)
 
-	shared.Status.NSXWorkflows[0].WorkflowIDs = []string{"workflow-a"}
+	shared.Status.NSXWorkflows[0] = api.NSXWorkflowStatus{VDNName: "vdn-b", WorkflowID: "workflow-a"}
 	require.NoError(t, reader.Update(ctx, shared))
 	_, err = handler.Reconcile(ctx, req)
 	require.ErrorContains(t, err, "still referenced by namespace transition", "a current shared handle must block Commit")

@@ -66,7 +66,7 @@ func checkOtherWorkflowConsumers(ctx context.Context, reader client.Reader, batc
 			continue
 		}
 		for _, workflow := range other.Status.NSXWorkflows {
-			for _, id := range workflow.WorkflowIDs {
+			for _, id := range workflow.RecordedWorkflowIDs() {
 				if targets.Has(id) {
 					return fmt.Errorf("workflow %q is still referenced by namespace transition %q", id, other.Name)
 				}
@@ -160,7 +160,7 @@ func vdnWorkflowIDs(workflows []api.NSXWorkflowStatus) ([]string, error) {
 	}
 	ids := sets.New[string]()
 	for _, workflow := range workflows {
-		handles := workflow.WorkflowIDs
+		handles := workflow.RecordedWorkflowIDs()
 		if workflow.VDNName == "" || len(handles) == 0 {
 			return nil, fmt.Errorf("namespace workflow status contains an incomplete workflow identity")
 		}

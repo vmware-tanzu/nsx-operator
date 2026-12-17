@@ -137,10 +137,10 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 	if state.Frontend.VPCPath == "" {
 		return namespaceProviderWait(req, "Waiting for the shared load balancer VPC path"), nil
 	}
-	if err := h.checkHandoffCheckpoint(ctx, batch, req.Generation); err != nil {
-		return reservationReadError(req, "ExecuteCheckpointCheckFailed", "Could not read or verify the Execute checkpoint", err)
-	}
 	if !validated {
+		if err := h.checkHandoffCheckpoint(ctx, batch, req.Generation); err != nil {
+			return reservationReadError(req, "ExecuteCheckpointCheckFailed", "Could not read or verify the Execute checkpoint", err)
+		}
 		meta.SetStatusCondition(&req.Status.Conditions, metav1.Condition{Type: namespaceSourceValidatedCondition, Status: metav1.ConditionTrue,
 			Reason: "SourceVerified", Message: "Every namespace has verified VDS intent and retained Networks", ObservedGeneration: req.Generation})
 		return namespaceProviderWait(req, "Saving the verified namespace source state before provider changes"), nil

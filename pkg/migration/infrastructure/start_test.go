@@ -136,11 +136,11 @@ func TestNSXLookupFailureDoesNotFallbackOrEraseIdentity(t *testing.T) {
 
 func TestResumeAllowsVPCOnlyAfterExecuteCheckpoint(t *testing.T) {
 	service, obj := setup()
+	obj.Spec.Action = api.ActionExecute
 	allow := false
 	service.Readiness = readinessFunc(func(_ context.Context, vpc bool, _ string) error { allow = vpc; return nil })
 	require.NoError(t, service.Check(context.Background(), obj))
 	require.False(t, allow)
-	obj.Spec.Action = api.ActionExecute
 	obj.Status.LastAction = api.ActionExecute
 	obj.Status.ActionState = api.ActionStateFailed
 	require.NoError(t, service.Check(context.Background(), obj))
@@ -195,4 +195,26 @@ func TestReadinessChangeRefreshesCondition(t *testing.T) {
 	require.Error(t, service.Check(context.Background(), obj))
 	require.Equal(t, "NCPNotReady", meta.FindStatusCondition(obj.Status.Conditions, ConditionReady).Reason)
 	require.False(t, meta.IsStatusConditionTrue(obj.Status.Conditions, ConditionReady))
+}
+
+func TestEvaluateCanRunBeforeProviderRegistration(t *testing.T) {
+	service, obj := setup()
+	service.Readiness = readinessFunc(func(context.Context, bool, string) error {
+		return issue("ProviderNotRegistered", "VPC provider is missing")
+	})
+
+	require.NoError(t, service.Check(context.Background(), obj))
+	require.Equal(t, "/orgs/default/projects/default", obj.Status.TargetNSXProjectPath)
+	ready := meta.FindStatusCondition(obj.Status.Conditions, ConditionReady)
+	require.Equal(t, metav1.ConditionTrue, ready.Status)
+	require.Equal(t, "The pre-existing NSX Project is resolved for Evaluate", ready.Message)
+
+	for _, action := range []api.Action{api.ActionExecute, api.ActionFinalize} {
+		obj.Spec.Action = action
+		obj.Generation++
+		require.Error(t, service.Check(context.Background(), obj))
+		ready = meta.FindStatusCondition(obj.Status.Conditions, ConditionReady)
+		require.Equal(t, "ProviderNotRegistered", ready.Reason)
+		require.Equal(t, obj.Generation, ready.ObservedGeneration)
+	}
 }

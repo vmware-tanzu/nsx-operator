@@ -96,7 +96,7 @@ func TestInvalidReportsDoNotMutateStatus(t *testing.T) {
 }
 
 func TestRecordWorkflowAppendsHandlesToExistingVDN(t *testing.T) {
-	state := &api.TransitionStatus{NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "vdn-a", WorkflowIDs: []string{"old"}}}}
+	state := &api.TransitionStatus{NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "vdn-a", WorkflowID: "old"}}}
 	expanded := api.NSXWorkflowStatus{VDNName: "vdn-a", WorkflowIDs: []string{"old", "group"}}
 	require.NoError(t, RecordWorkflow(state, expanded))
 	require.NoError(t, RecordWorkflow(state, expanded))

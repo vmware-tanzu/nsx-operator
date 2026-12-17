@@ -149,9 +149,15 @@ func TestRegisteredCommitResumesWithoutNamespaceAfterCheckpoint(t *testing.T) {
 	var deleted []string
 	engine := newEngine(c, workflowDeleterForTest(func(_ context.Context, id string) error { deleted = append(deleted, id); return nil }))
 	r := controllers.Reconciler{Client: c, APIReader: c, Engine: engine, Stage: transition.Namespaces}
-	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "batch"}})
-	require.ErrorContains(t, err, "requires live workflow ownership and dependency verification")
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: batch.Name}}
+	result, err := r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Zero(t, result.RequeueAfter)
 	require.Empty(t, deleted)
+	require.NoError(t, c.Get(ctx, request.NamespacedName, batch))
+	require.Equal(t, api.ActionStateFailed, batch.Status.ActionState)
+	require.Equal(t, string(api.ActionCommit), batch.Status.IrreversibleAction)
+	require.Equal(t, "WorkflowVerificationUnavailable", meta.FindStatusCondition(batch.Status.Conditions, "NamespaceMigrationCommitted").Reason)
 	commit := engine.Handlers[transition.Key{Stage: transition.Namespaces, Action: api.ActionCommit}].(*transition.NamespaceCommitHandler)
 	commit.VerifyWorkflowCommit = func(context.Context, *api.NamespaceNetworkTransition, []string) error { return nil }
 	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "batch"}})

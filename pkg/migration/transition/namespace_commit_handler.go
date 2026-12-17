@@ -5,12 +5,15 @@ package transition
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 )
+
+var errWorkflowCommitVerificationUnavailable = errors.New("namespace Commit requires live workflow ownership and dependency verification before deleting NSX workflows")
 
 // WorkflowDeleter removes an NSX conversion workflow by its persisted identity.
 // Implementations must treat an already absent, previously recorded workflow as
@@ -91,11 +94,11 @@ func (h *NamespaceCommitHandler) verifyWorkflowCommit(ctx context.Context, batch
 	if len(workflowIDs) == 0 {
 		return nil
 	}
+	if h.VerifyWorkflowCommit == nil {
+		return TerminalFailure(errWorkflowCommitVerificationUnavailable)
+	}
 	if err := checkOtherWorkflowConsumers(ctx, h.Reader, batch.Name, workflowIDs); err != nil {
 		return err
-	}
-	if h.VerifyWorkflowCommit == nil {
-		return fmt.Errorf("namespace Commit requires live workflow ownership and dependency verification")
 	}
 	if err := h.VerifyWorkflowCommit(ctx, batch, workflowIDs); err != nil {
 		return fmt.Errorf("verifying live workflow ownership and dependencies: %w", err)

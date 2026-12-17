@@ -474,6 +474,12 @@ spec:
                       maxLength: 256
                       minLength: 1
                       type: string
+                    workflowID:
+                      description: WorkflowID is retained for upgrades from the original
+                        single-handle status.
+                      maxLength: 256
+                      minLength: 1
+                      type: string
                     workflowIDs:
                       description: |-
                         WorkflowIDs lists the NSX workflow handles for all backing DVPGs that
@@ -488,8 +494,10 @@ spec:
                       x-kubernetes-list-type: set
                   required:
                   - vdnName
-                  - workflowIDs
                   type: object
+                  x-kubernetes-validations:
+                  - message: exactly one workflow ID representation is required
+                    rule: has(self.workflowIDs) != has(self.workflowID)
                 maxItems: 1000
                 type: array
                 x-kubernetes-list-map-keys:
