@@ -145,7 +145,7 @@ func validateCommitWorkflowIDs(workflows []api.NSXWorkflowStatus) ([]string, err
 			return nil, fmt.Errorf("namespace Commit contains an incomplete workflow identity")
 		}
 		if _, exists := seen[workflow.WorkflowID]; exists {
-			return nil, fmt.Errorf("namespace Commit contains duplicate workflow ID %q", workflow.WorkflowID)
+			continue
 		}
 		seen[workflow.WorkflowID] = struct{}{}
 		ids = append(ids, workflow.WorkflowID)
