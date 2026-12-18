@@ -383,6 +383,33 @@ func TestInputAdmission(t *testing.T) {
 				spec(o)["action"] = "Rollback"
 				o["status"] = map[string]any{"lastAction": checkpointAction, "actionState": "Running", "irreversibleAction": checkpointAction}
 			}, false)
+			if stage == "namespaces" {
+				previous := runtime.DeepCopyJSON(example)
+				spec(previous)["action"] = checkpointAction
+				previous["status"] = map[string]any{
+					"lastAction": "Execute", "actionState": "Succeeded", "actionGeneration": int64(1),
+					"observedGeneration": int64(1), "phase": "Completed",
+					"nsxWorkflows": []any{map[string]any{"vdnName": "vdn-a", "workflowID": "workflow-a"}},
+				}
+				check("PONR preserves workflow identities", previous, func(o map[string]any) {
+					o["status"].(map[string]any)["irreversibleAction"] = checkpointAction
+				}, true)
+				check("PONR cannot change workflow identities in same update", previous, func(o map[string]any) {
+					o["status"].(map[string]any)["irreversibleAction"] = checkpointAction
+					o["status"].(map[string]any)["nsxWorkflows"].([]any)[0].(map[string]any)["workflowID"] = "workflow-b"
+				}, false)
+				check("PONR cannot clear workflow identities", previous, func(o map[string]any) {
+					o["status"].(map[string]any)["irreversibleAction"] = checkpointAction
+					delete(o["status"].(map[string]any), "nsxWorkflows")
+				}, false)
+				previousReuseOnly := runtime.DeepCopyJSON(example)
+				spec(previousReuseOnly)["action"] = checkpointAction
+				previousReuseOnly["status"] = map[string]any{"lastAction": "Execute", "actionState": "Succeeded", "phase": "Completed"}
+				check("PONR permits absent and empty workflow lists for reuse-only batch", previousReuseOnly, func(o map[string]any) {
+					o["status"].(map[string]any)["irreversibleAction"] = checkpointAction
+					o["status"].(map[string]any)["nsxWorkflows"] = []any{}
+				}, true)
+			}
 			for _, state := range []ActionState{ActionStateRunning, ActionStateFailed, ActionStateSucceeded} {
 				checkpointed := runtime.DeepCopyJSON(example)
 				spec(checkpointed)["action"] = checkpointAction

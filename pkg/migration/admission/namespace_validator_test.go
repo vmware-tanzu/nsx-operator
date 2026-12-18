@@ -46,6 +46,74 @@ func TestNamespaceProtectionStartsWithExecuteSpec(t *testing.T) {
 	require.False(t, response.Allowed, "deletion is also blocked before Running is checkpointed")
 }
 
+func TestNamespaceLifecycleReservesNamesReferencedByTransition(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	batch := &api.NamespaceNetworkTransition{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 3},
+		Spec: api.NamespaceNetworkTransitionSpec{
+			Namespaces: []string{"tenant"},
+		},
+	}
+	request := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+		Name:     "tenant",
+		Resource: metav1.GroupVersionResource{Group: SupervisorNamespaceGroup, Version: "v1alpha2", Resource: "supervisornamespaces"},
+		Object:   runtime.RawExtension{Raw: []byte(`{"metadata":{"name":"tenant"}}`)},
+	}}
+	for _, stage := range []struct {
+		action   api.Action
+		phase    string
+		released bool
+	}{
+		{api.ActionEvaluate, api.PhaseEvaluated, false},
+		{api.ActionExecute, api.PhaseCompleted, false},
+		{api.ActionCommit, api.PhaseCommitted, true},
+		{api.ActionRollback, api.PhaseRolledBack, true},
+	} {
+		t.Run(stage.phase, func(t *testing.T) {
+			batch := batch.DeepCopy()
+			batch.Spec.Action = stage.action
+			batch.Status = &api.NamespaceNetworkTransitionStatus{
+				TransitionStatus: api.TransitionStatus{
+					LastAction: stage.action, ActionGeneration: 3, ObservedGeneration: 3,
+					ActionState: api.ActionStateSucceeded, Phase: stage.phase,
+				},
+			}
+			if stage.action == api.ActionCommit {
+				batch.Status.IrreversibleAction = string(api.ActionCommit)
+			}
+			if stage.action == api.ActionRollback {
+				batch.Status.RollbackComplete = true
+			}
+			reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch).Build()
+			validator := NamespaceLifecycleValidator{Reader: reader}
+			for _, operation := range []admissionv1.Operation{admissionv1.Delete, admissionv1.Create} {
+				request.Operation = operation
+				response := validator.Handle(ctx, request)
+				require.Equal(t, stage.released, response.Allowed)
+				if !stage.released {
+					require.Contains(t, response.Result.Message, "referenced by migration transition batch")
+				}
+			}
+
+			if stage.released {
+				batch.Status.ObservedGeneration--
+				require.NoError(t, reader.Update(ctx, batch))
+				for _, operation := range []admissionv1.Operation{admissionv1.Delete, admissionv1.Create} {
+					request.Operation = operation
+					require.False(t, validator.Handle(ctx, request).Allowed, "a stale terminal checkpoint must not release the name")
+				}
+			}
+			require.NoError(t, reader.Delete(ctx, batch))
+			for _, operation := range []admissionv1.Operation{admissionv1.Delete, admissionv1.Create} {
+				request.Operation = operation
+				require.True(t, validator.Handle(ctx, request).Allowed)
+			}
+		})
+	}
+}
+
 func TestNamespaceProtectionRemainsUntilCommitCompletes(t *testing.T) {
 	tests := []struct {
 		name       string
