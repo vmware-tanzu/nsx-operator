@@ -547,6 +547,15 @@ func (r *Reconciler) validateVpcSubnetsBySubnetSetCR(ctx context.Context, namesp
 		}
 	}
 
+	if subnetSetCR.Spec.SubnetNames != nil {
+		log.Info("Pre-created SubnetSet cannot be a binding target", "SubnetSet", subnetSetKey.String())
+		return nil, &errorWithRetry{
+			message: fmt.Sprintf("Target SubnetSet %s is pre-created and cannot be used in a SubnetConnectionBindingMap", subnetSetKey),
+			error:   fmt.Errorf("pre-created SubnetSet %s cannot be used as targetSubnetSetName", subnetSetKey),
+			retry:   false,
+		}
+	}
+
 	subnets := r.SubnetService.ListSubnetCreatedBySubnetSet(string(subnetSetCR.UID))
 	if len(subnets) == 0 {
 		log.Info("NSX VpcSubnets by SubnetSet CR do not exist", "SubnetSet", subnetSetKey.String())
