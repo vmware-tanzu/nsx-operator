@@ -418,6 +418,9 @@ func TestServiceLbReconciler_updateServiceDNSReadyCondition_skipsObsoleteResult(
 				Annotations: map[string]string{extann.HostnameKey: "App.example.com"},
 			},
 			Spec: v1.ServiceSpec{Type: v1.ServiceTypeLoadBalancer},
+			Status: v1.ServiceStatus{LoadBalancer: v1.LoadBalancerStatus{
+				Ingress: []v1.LoadBalancerIngress{{IP: "203.0.113.1"}, {IP: "203.0.113.2"}},
+			}},
 		}
 	}
 	tests := []struct {
@@ -436,6 +439,32 @@ func TestServiceLbReconciler_updateServiceDNSReadyCondition_skipsObsoleteResult(
 			// Raw-text comparison: a case-only edit is a change, so the old result must not be written.
 			name:       "case_only_hostname_change_is_skipped",
 			reconciled: func(s *v1.Service) { s.Annotations[extann.HostnameKey] = "app.example.com" },
+		},
+		{
+			// The records were built from the previous ingress targets, so the result must not be written.
+			name: "ingress_ip_changed_is_skipped",
+			reconciled: func(s *v1.Service) {
+				s.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: "203.0.113.1"}, {IP: "203.0.113.9"}}
+			},
+		},
+		{
+			name:       "ingress_removed_is_skipped",
+			reconciled: func(s *v1.Service) { s.Status.LoadBalancer.Ingress = nil },
+		},
+		{
+			name: "ingress_target_added_is_skipped",
+			reconciled: func(s *v1.Service) {
+				s.Status.LoadBalancer.Ingress = append(s.Status.LoadBalancer.Ingress, v1.LoadBalancerIngress{Hostname: "lb.example.com"})
+			},
+		},
+		{
+			// Targets are compared after the normalization used to build the records (sorted, unique,
+			// trimmed), so a reorder or a duplicate does not make the result obsolete.
+			name: "ingress_reordered_is_written",
+			reconciled: func(s *v1.Service) {
+				s.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: "203.0.113.2"}, {IP: "203.0.113.1"}, {IP: " 203.0.113.1 "}}
+			},
+			wantWritten: true,
 		},
 	}
 	for _, tt := range tests {

@@ -161,6 +161,7 @@ func buildServiceDNSReadyCondition(configured []string, err error) metav1.Condit
 func (r *ServiceLbReconciler) updateServiceDNSReadyCondition(ctx context.Context, reconciled *v1.Service, configured []string, err error) error {
 	ownerKey := client.ObjectKeyFromObject(reconciled)
 	hostnames := serviceDNSHostnameAnnotation(reconciled)
+	targets := targetsFromLoadBalancerIngress(reconciled.Status.LoadBalancer.Ingress)
 	cond := buildServiceDNSReadyCondition(configured, err)
 	cond.ObservedGeneration = reconciled.Generation
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -171,9 +172,12 @@ func (r *ServiceLbReconciler) updateServiceDNSReadyCondition(ctx context.Context
 		// Skip an obsolete result if the Service changed while we were applying DNS. The hostname
 		// annotation is compared as raw text on purpose, not case-insensitively: this is a staleness
 		// guard rather than a DNS name comparison, and any edit (even a case-only one) queues a new
-		// reconcile that writes the up-to-date result.
+		// reconcile that writes the up-to-date result. The LoadBalancer ingress is part of the
+		// guard because the DNS records are built from it, and a status change does not bump the
+		// Service generation; targets are compared after the same normalization used to build them.
 		if svc.UID != reconciled.UID || svc.Generation != reconciled.Generation ||
-			serviceDNSHostnameAnnotation(svc) != hostnames {
+			serviceDNSHostnameAnnotation(svc) != hostnames ||
+			!slices.Equal(targetsFromLoadBalancerIngress(svc.Status.LoadBalancer.Ingress), targets) {
 			return nil
 		}
 		if !meta.SetStatusCondition(&svc.Status.Conditions, cond) {
