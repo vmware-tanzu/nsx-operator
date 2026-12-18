@@ -3,8 +3,8 @@ package subnetport
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -28,6 +28,8 @@ import (
 
 var (
 	String = common.String
+	// ErrAmbiguousAddressBinding indicates that a VM-level default has no unique port.
+	ErrAmbiguousAddressBinding = errors.New("default AddressBinding has no unique SubnetPort")
 )
 
 func (service *SubnetPortService) buildSubnetPort(obj interface{}, nsxSubnet *model.VpcSubnet, contextID string, labelTags *map[string]string, isVmSubnetPort bool, restoreMode bool) (*model.VpcSubnetPort, error) {
@@ -321,44 +323,84 @@ func (service *SubnetPortService) buildExternalAddressBinding(sp *v1alpha1.Subne
 }
 
 func (service *SubnetPortService) GetAddressBindingBySubnetPort(sp *v1alpha1.SubnetPort) *v1alpha1.AddressBinding {
-	vm, port, err := controllercommon.GetVirtualMachineNameForSubnetPort(sp)
+	ctx := context.TODO()
+	vm, iface, err := controllercommon.GetVirtualMachineNameForSubnetPort(sp)
 	if err != nil {
-		log.Error(err, "Failed to get VM name from SubnetPort", "namespace", sp.Namespace, "name", sp.Name, "annotations", sp.Annotations)
+		log.Error(err, "Failed to get VM name from SubnetPort", "namespace", sp.Namespace, "name", sp.Name)
 		return nil
-	} else if vm == "" {
+	}
+	if vm == "" {
 		log.Info("Failed to get VM name from SubnetPort", "namespace", sp.Namespace, "name", sp.Name, "annotations", sp.Annotations)
 		return nil
 	}
+	vmKey := fmt.Sprintf("%s/%s", sp.Namespace, vm)
 	abList := &v1alpha1.AddressBindingList{}
-	abIndexValue := fmt.Sprintf("%s/%s", sp.Namespace, vm)
-	err = service.Client.List(context.TODO(), abList, client.MatchingFields{util.AddressBindingNamespaceVMIndexKey: abIndexValue})
-	if err != nil {
-		log.Error(err, "Failed to list AddressBinding from cache", "indexValue", abIndexValue)
+	if err := service.Client.List(ctx, abList, client.MatchingFields{util.AddressBindingNamespaceVMIndexKey: vmKey}); err != nil {
+		log.Error(err, "Failed to list AddressBindings", "vm", vmKey)
 		return nil
 	}
-	// sort by CreationTimestamp
-	slices.SortFunc(abList.Items, func(a, b v1alpha1.AddressBinding) int {
-		return a.CreationTimestamp.UTC().Compare(b.CreationTimestamp.UTC())
+	ab, err := MatchAddressBinding(abList.Items, iface, func() (int, error) {
+		spList := &v1alpha1.SubnetPortList{}
+		err := service.Client.List(ctx, spList, client.MatchingFields{util.SubnetPortNamespaceVMIndexKey: vmKey})
+		return len(spList.Items), err
 	})
-	for _, ab := range abList.Items {
-		switch ab.Spec.InterfaceName {
-		case "":
-			spList := &v1alpha1.SubnetPortList{}
-			spIndexValue := fmt.Sprintf("%s/%s", ab.Namespace, ab.Spec.VMName)
-			err = service.Client.List(context.TODO(), spList, client.MatchingFields{util.SubnetPortNamespaceVMIndexKey: spIndexValue})
-			if err != nil || len(spList.Items) == 0 {
-				log.Error(err, "Failed to list SubnetPort from cache", "indexValue", spIndexValue)
-				return nil
-			}
-			if len(spList.Items) == 1 {
-				log.Info("Found default AddressBinding for SubnetPort", "namespace", sp.Namespace, "name", sp.Name, "defaultAddressBindingName", ab.Name, "VM", vm)
-				return &ab
-			}
-			log.Info("Found multiple SubnetPorts for a VM, ignore default AddressBinding for SubnetPort", "namespace", sp.Namespace, "name", sp.Name, "defaultAddressBindingName", ab.Name, "VM", vm)
-		case port:
-			log.Debug("Found AddressBinding for SubnetPort", "namespace", sp.Namespace, "name", sp.Name, "addressBindingName", ab.Name)
-			return &ab
+	if err != nil && !errors.Is(err, ErrAmbiguousAddressBinding) {
+		log.Error(err, "Failed to list SubnetPorts", "vm", vmKey)
+	}
+	return ab
+}
+
+// addressBindingPreferred reports whether candidate should replace the current selection.
+func addressBindingPreferred(candidate, current *v1alpha1.AddressBinding) bool {
+	if current == nil {
+		return true
+	}
+	if order := candidate.CreationTimestamp.Time.Compare(current.CreationTimestamp.Time); order != 0 {
+		return order < 0
+	}
+
+	// Creation timestamps can tie at second precision. Favor a binding with
+	// a recorded IP so an unrealized duplicate does not take its place.
+	candidateHasIP := candidate.Status.IPAddress != ""
+	currentHasIP := current.Status.IPAddress != ""
+	if candidateHasIP != currentHasIP {
+		return candidateHasIP
+	}
+	return candidate.Name < current.Name
+}
+
+// MatchAddressBinding picks the oldest applicable binding for a VM interface.
+// A VM-wide default applies only when the VM has exactly one SubnetPort.
+func MatchAddressBinding(bindings []v1alpha1.AddressBinding, iface string, countPorts func() (int, error)) (*v1alpha1.AddressBinding, error) {
+	var match, explicit *v1alpha1.AddressBinding
+	for i := range bindings {
+		ab := &bindings[i]
+		name := ab.Spec.InterfaceName
+		if name != "" && name != iface {
+			continue
+		}
+		if addressBindingPreferred(ab, match) {
+			match = ab
+		}
+		// Keep an interface-specific fallback for VMs with multiple ports.
+		if name != "" && addressBindingPreferred(ab, explicit) {
+			explicit = ab
 		}
 	}
-	return nil
+	if match == nil || match.Spec.InterfaceName != "" {
+		return match, nil
+	}
+	// Count ports only for a VM-wide default: it is unambiguous only when
+	// the VM has a single SubnetPort.
+	portCount, err := countPorts()
+	if err != nil {
+		return nil, err
+	}
+	if portCount == 1 {
+		return match, nil
+	}
+	if portCount > 1 && explicit != nil {
+		return explicit, nil
+	}
+	return nil, ErrAmbiguousAddressBinding
 }

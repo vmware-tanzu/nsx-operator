@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -1109,6 +1110,75 @@ func TestGetAddressBindingBySubnetPort(t *testing.T) {
 		})
 	}
 
+}
+
+func TestMatchAddressBindingTimestampTies(t *testing.T) {
+	timestamp := metav1.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	newBinding := func(name, iface, ip string) v1alpha1.AddressBinding {
+		return v1alpha1.AddressBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: name, CreationTimestamp: timestamp},
+			Spec:       v1alpha1.AddressBindingSpec{VMName: "vm", InterfaceName: iface},
+			Status:     v1alpha1.AddressBindingStatus{IPAddress: ip},
+		}
+	}
+	tests := []struct {
+		name      string
+		bindings  []v1alpha1.AddressBinding
+		portCount int
+		wantName  string
+	}{
+		{
+			name: "prefer recorded IP over name",
+			bindings: []v1alpha1.AddressBinding{
+				newBinding("a-default", "", ""),
+				newBinding("z-explicit", "eth0", "192.0.2.1"),
+			},
+			portCount: 1,
+			wantName:  "z-explicit",
+		},
+		{
+			name: "prefer name when neither binding has a recorded IP",
+			bindings: []v1alpha1.AddressBinding{
+				newBinding("z-explicit", "eth0", ""),
+				newBinding("a-default", "", ""),
+			},
+			portCount: 1,
+			wantName:  "a-default",
+		},
+		{
+			name: "prefer name when both bindings have a recorded IP",
+			bindings: []v1alpha1.AddressBinding{
+				newBinding("z-explicit", "eth0", "192.0.2.2"),
+				newBinding("a-explicit", "eth0", "192.0.2.1"),
+			},
+			portCount: 1,
+			wantName:  "a-explicit",
+		},
+		{
+			name: "rank explicit fallback when the VM has multiple ports",
+			bindings: []v1alpha1.AddressBinding{
+				newBinding("a-default", "", "192.0.2.1"),
+				newBinding("b-explicit", "eth0", ""),
+				newBinding("z-explicit", "eth0", "192.0.2.2"),
+			},
+			portCount: 2,
+			wantName:  "z-explicit",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reversed := slices.Clone(tt.bindings)
+			slices.Reverse(reversed)
+			for _, bindings := range [][]v1alpha1.AddressBinding{tt.bindings, reversed} {
+				got, err := MatchAddressBinding(bindings, "eth0", func() (int, error) {
+					return tt.portCount, nil
+				})
+				if assert.NoError(t, err) && assert.NotNil(t, got) {
+					assert.Equal(t, tt.wantName, got.Name)
+				}
+			}
+		})
+	}
 }
 
 func TestBuildExternalAddressBinding(t *testing.T) {

@@ -1097,7 +1097,7 @@ func TestSubnetPortReconciler_GarbageCollector(t *testing.T) {
 		a.Items[0].Name = "addressBinding1"
 		return nil
 	})
-	patches := gomonkey.ApplyPrivateMethod(r, "collectAddressBindingGarbage", func(r *SubnetPortReconciler, _ context.Context) {})
+	patches := gomonkey.ApplyPrivateMethod(r, "updateAddressBindingStatuses", func(_ *SubnetPortReconciler, _ context.Context, _ []v1alpha1.AddressBinding, _ *string) {})
 	defer patches.Reset()
 	r.CollectGarbage(context.Background())
 }
