@@ -150,6 +150,7 @@ func (ep *Endpoint) keepAlive() error {
 	ep.UpdateCAforEnvoy(req)
 	resp, err := ep.noBalancerClient.Do(req)
 	if err != nil {
+		ep.setStatus(DOWN)
 		log.Error(err, "Failed to validate API cluster", "endpoint", ep.Host())
 		return err
 	}
