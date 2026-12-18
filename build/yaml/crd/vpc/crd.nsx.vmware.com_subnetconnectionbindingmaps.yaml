@@ -70,14 +70,12 @@ spec:
                   SubnetAssociation indicates the role of TargetSubnetName in the binding.
                   Trunk: TargetSubnetName is the trunk Subnet (default behavior).
                   Branch: TargetSubnetName is the branch Subnet; SubnetName is the trunk Subnet that hosts the binding map.
+                  The role is immutable after creation. Omitting this field is equivalent to Trunk.
                   Supported starting with VCF 9.2.0.
                 enum:
                 - Trunk
                 - Branch
                 type: string
-                x-kubernetes-validations:
-                - message: subnetAssociation is immutable
-                  rule: self == oldSelf
               subnetName:
                 description: SubnetName is the Subnet name which this SubnetConnectionBindingMap
                   is associated.
@@ -115,6 +113,10 @@ spec:
                 is Branch
               rule: '!(has(self.subnetAssociation) && self.subnetAssociation == ''Branch''
                 && has(self.targetSubnetSetName))'
+            - fieldPath: .subnetAssociation
+              message: subnetAssociation is immutable
+              rule: '(has(self.subnetAssociation) ? self.subnetAssociation : ''Trunk'')
+                == (has(oldSelf.subnetAssociation) ? oldSelf.subnetAssociation : ''Trunk'')'
           status:
             description: SubnetConnectionBindingMapStatus defines the observed state
               of SubnetConnectionBindingMap.
@@ -157,6 +159,9 @@ spec:
                 type: integer
             type: object
         type: object
+        x-kubernetes-validations:
+        - message: spec is required once set
+          rule: '!has(oldSelf.spec) || has(self.spec)'
     selectableFields:
     - jsonPath: .spec.subnetName
     served: true
