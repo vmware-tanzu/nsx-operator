@@ -56,6 +56,8 @@ type DNSRecordStatus struct {
 
 	// Conditions represents the latest available observations of the DNSRecord's current state.
 	// +optional
+	// +listType=map
+	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 

@@ -163,6 +163,9 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               fqdn:
                 description: FQDN is the fully qualified domain name returned after
                   a successful sync.
