@@ -229,6 +229,80 @@ func TestNetworkInfoReconciler_SkipTerminatingNamespace(t *testing.T) {
 	}
 }
 
+func TestAutoCreatedVPCPublishesNSXLBSPathOnlyForNSXLB(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		provider vpc.LBProvider
+		wantPath string
+	}{
+		{name: "AVI", provider: vpc.AVILB},
+		{name: "NSX LB", provider: vpc.NSXLB, wantPath: "/orgs/default/projects/project-quality/vpcs/tenant-vpc/vpc-lbs/default"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			r := createNetworkInfoReconciler([]client.Object{
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}},
+				&v1alpha1.NetworkInfo{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "tenant"}},
+				&v1alpha1.VPCNetworkConfiguration{
+					ObjectMeta: metav1.ObjectMeta{Name: servicecommon.SystemVPCNetworkConfigurationName},
+					Status: v1alpha1.VPCNetworkConfigurationStatus{Conditions: []v1alpha1.Condition{{
+						Type: v1alpha1.GatewayConnectionReady, Status: corev1.ConditionTrue,
+					}}},
+				},
+				&v1alpha1.VPCNetworkConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "tenant-vpc"}},
+			})
+			v1alpha1.AddToScheme(r.Scheme)
+			defaultLBSPath := "/orgs/default/projects/project-quality/vpcs/tenant-vpc/vpc-lbs/default"
+			defaultLBSID := "tenant-vpc_default"
+			require.NoError(t, r.Service.LbsStore.Add(&model.LBService{
+				Id:   &defaultLBSID,
+				Path: &defaultLBSPath,
+			}))
+			require.Equal(t, defaultLBSPath, r.Service.GetDefaultNSXLBSPathByVPC("tenant-vpc"))
+
+			patches := gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetNetworkconfigNameFromNS", func(_ *vpc.VPCService, _ context.Context, _ string) (string, error) {
+				return "tenant-vpc", nil
+			})
+			defer patches.Reset()
+			patches.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCNetworkConfig", func(_ *vpc.VPCService, _ string) (*v1alpha1.VPCNetworkConfiguration, bool, error) {
+				return &v1alpha1.VPCNetworkConfiguration{
+					ObjectMeta: metav1.ObjectMeta{Name: "tenant-vpc"},
+					Spec:       v1alpha1.VPCNetworkConfigurationSpec{NSXProject: "/orgs/default/projects/project-quality"},
+				}, true, nil
+			})
+			patches.ApplyMethod(reflect.TypeOf(r.Service), "GetLBProvider", func(_ *vpc.VPCService) (vpc.LBProvider, error) {
+				return tc.provider, nil
+			})
+			patches.ApplyMethod(reflect.TypeOf(r.Service), "GetNetworkStackFromNC", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration) (v1alpha1.NetworkStackType, error) {
+				return v1alpha1.FullStackVPC, nil
+			})
+			patches.ApplyMethod(reflect.TypeOf(r.Service), "CreateOrUpdateVPC", func(_ *vpc.VPCService, _ context.Context, _ *v1alpha1.NetworkInfo, _ *v1alpha1.VPCNetworkConfiguration, _ vpc.LBProvider, _ bool, _ bool) (*model.Vpc, error) {
+				return &model.Vpc{
+					DisplayName:             servicecommon.String("tenant-vpc"),
+					Path:                    servicecommon.String("/orgs/default/projects/project-quality/vpcs/tenant-vpc"),
+					Id:                      servicecommon.String("tenant-vpc"),
+					LoadBalancerVpcEndpoint: &model.LoadBalancerVPCEndpoint{Enabled: servicecommon.Bool(true)},
+				}, nil
+			})
+			patches.ApplyMethod(reflect.TypeOf(r.Service), "GetAVISubnetInfo", func(_ *vpc.VPCService, _ model.Vpc) (string, []string, error) {
+				return "/orgs/default/projects/project-quality/vpcs/tenant-vpc/subnets/avi-lb", []string{"192.0.2.0/24"}, nil
+			})
+			patches.ApplyPrivateMethod(reflect.TypeOf(r), "updateDefaultSubnetSet", func(_ *NetworkInfoReconciler, _ context.Context, _ string, _ string, _ *v1alpha1.VPCNetworkConfiguration, _ bool, _ v1alpha1.IPAddressType) error {
+				return nil
+			})
+			patches.ApplyFunc(setNSNetworkReadyCondition, func(context.Context, client.Client, string, *corev1.NamespaceCondition) {})
+
+			result, err := r.Reconcile(ctx, controllerruntime.Request{NamespacedName: types.NamespacedName{Namespace: "tenant", Name: "tenant"}})
+			require.NoError(t, err)
+			require.Equal(t, common.ResultNormal, result)
+			updatedNC := &v1alpha1.VPCNetworkConfiguration{}
+			require.NoError(t, r.Client.Get(ctx, types.NamespacedName{Name: "tenant-vpc"}, updatedNC))
+			require.Len(t, updatedNC.Status.VPCs, 1)
+			assert.Equal(t, tc.wantPath, updatedNC.Status.VPCs[0].NSXLoadBalancerPath)
+		})
+	}
+}
+
 func TestReconcileVLANBackedAVIWithoutEdgeCluster(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
