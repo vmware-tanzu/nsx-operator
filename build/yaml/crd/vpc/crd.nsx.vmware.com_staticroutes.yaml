@@ -50,7 +50,10 @@ spec:
           metadata:
             type: object
           spec:
-            description: StaticRouteSpec defines static routes configuration on VPC.
+            description: |-
+              StaticRouteSpec defines static routes configuration on VPC.
+              Specify exactly one destination, either a network CIDR or an IPAddressAllocation name.
+              The selected field must be non-blank. Omit the other field.
             properties:
               network:
                 description: |-
@@ -81,9 +84,10 @@ spec:
             - nextHops
             type: object
             x-kubernetes-validations:
-            - message: spec.network and spec.networkIpAllocationName are mutually
-                exclusive
-              rule: '!has(self.network) || !has(self.networkIpAllocationName)'
+            - message: Specify exactly one of spec.network or spec.networkIpAllocationName
+                with a non-blank value
+              rule: 'has(self.network) != has(self.networkIpAllocationName) && (has(self.network)
+                ? self.network : self.networkIpAllocationName).trim().size() > 0'
           status:
             description: StaticRouteStatus defines the observed state of StaticRoute.
             properties:
@@ -118,6 +122,8 @@ spec:
             required:
             - conditions
             type: object
+        required:
+        - spec
         type: object
     served: true
     storage: true

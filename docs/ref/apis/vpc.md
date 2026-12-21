@@ -916,6 +916,8 @@ _Appears in:_
 
 
 StaticRouteSpec defines static routes configuration on VPC.
+Specify exactly one destination, either a network CIDR or an IPAddressAllocation name.
+The selected field must be non-blank. Omit the other field.
 
 
 
