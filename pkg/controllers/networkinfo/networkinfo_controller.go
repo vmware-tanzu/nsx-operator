@@ -441,7 +441,9 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	} else {
 		privateIPs = nc.Spec.PrivateIPs
 		vpcConnectivityProfilePath = nc.Spec.VPCConnectivityProfile
-		nsxLBSPath = r.Service.GetDefaultNSXLBSPathByVPC(*createdVpc.Id)
+		if lbProvider == vpc.NSXLB {
+			nsxLBSPath = r.Service.GetDefaultNSXLBSPathByVPC(*createdVpc.Id)
+		}
 	}
 
 	snatIP, aviSubnetPath, lbIP := "", "", ""
