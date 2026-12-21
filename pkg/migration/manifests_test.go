@@ -180,7 +180,7 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 		"networks":                       {"get", "list"},
 		"networkinterfaces":              {"list"},
 		"networksettings":                {"get"},
-		"vdnsubnetlinks":                 {"create", "get", "list"},
+		"vdnsubnetlinks":                 {"create", "get", "list", "watch"},
 		"vspheredistributednetworks":     {"get", "list"},
 		"ippools":                        {"get", "list"},
 		"ipaddressallocations":           {"get", "list", "create", "delete"},
@@ -205,4 +205,47 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 	require.True(t, statusPatches)
 	require.True(t, providerIntent)
 	require.True(t, stagingVPCConfig)
+}
+
+func containsResource(resources []string, resource string) bool {
+	for _, item := range resources {
+		if item == resource {
+			return true
+		}
+	}
+	return false
+}
+
+func TestTransferObservationRBACIsReadOnly(t *testing.T) {
+	var role rbacv1.ClusterRole
+	for _, doc := range readManifestDocuments(t, "../../build/yaml/migration/rbac/role.yaml") {
+		var resource struct{ Kind string }
+		require.NoError(t, json.Unmarshal(doc, &resource))
+		if resource.Kind == "ClusterRole" {
+			require.NoError(t, json.Unmarshal(doc, &role))
+		}
+	}
+	for group, resources := range map[string][]string{
+		"":                             {"namespaces"},
+		"migration.network.vmware.com": {"networkresourcetransitions"},
+		"netoperator.vmware.com":       {"vdnsubnetlinks"},
+		"crd.nsx.vmware.com":           {"subnetipreservations", "subnetports", "ipaddressallocations"},
+	} {
+		for _, resource := range resources {
+			verbs := map[string]bool{}
+			for _, rule := range role.Rules {
+				if containsResource(rule.APIGroups, group) && containsResource(rule.Resources, resource) {
+					for _, verb := range rule.Verbs {
+						verbs[verb] = true
+					}
+				}
+			}
+			for _, verb := range []string{"get", "list", "watch"} {
+				require.True(t, verbs[verb], "%s/%s requires %s", group, resource, verb)
+			}
+			if group != "netoperator.vmware.com" {
+				require.Len(t, verbs, 3, "%s/%s must be read-only", group, resource)
+			}
+		}
+	}
 }
