@@ -75,7 +75,9 @@ func NewOwnerScopedAggregatedRouteDNS(scopeOwner *ResourceRef, rows []EndpointRo
 type DNSRecordProvider interface {
 	CreateOrUpdateRecords(ctx context.Context, batch *AggregatedDNSEndpoints) (bool, error)
 	DeleteRecordByOwnerNN(ctx context.Context, kind, namespace, name string) (bool, error)
+	DeleteContributionsByOwnerNN(ctx context.Context, kind, namespace, name string) (bool, error)
 	ValidateEndpointsByZone(namespace string, owner *ResourceRef, eps []*extdns.Endpoint) ([]EndpointRow, map[string]string, error)
 	ListReferredGatewayNN() sets.Set[types.NamespacedName]
 	ListRecordOwnerResource() map[string]sets.Set[types.NamespacedName]
+	ListRecordContributors() map[string]sets.Set[types.NamespacedName]
 }

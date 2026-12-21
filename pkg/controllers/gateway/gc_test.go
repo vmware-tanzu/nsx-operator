@@ -5,7 +5,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -13,7 +15,25 @@ import (
 
 	mockclient "github.com/vmware-tanzu/nsx-operator/pkg/mock/controller-runtime/client"
 	mockdns "github.com/vmware-tanzu/nsx-operator/pkg/mock/dnsrecordprovider"
+	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/dns"
 )
+
+func TestGCContributorBeforePrimary(t *testing.T) {
+	env := setupTestEnv(t)
+	r := env.reconciler
+	r.apiResources.routeReconcilers = []routeReconciler{newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, dns.ResourceKindHTTPRoute, newHTTPRoute, func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })}
+	env.client.EXPECT().List(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
+		list.(*gatewayv1.HTTPRouteList).Items = []gatewayv1.HTTPRoute{{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "live"}}}
+		return nil
+	})
+	primary := types.NamespacedName{Namespace: "ns", Name: "primary"}
+	contributor := types.NamespacedName{Namespace: "ns", Name: "contributor"}
+	env.dns.EXPECT().ListRecordOwnerResource().Return(map[string]sets.Set[types.NamespacedName]{dns.ResourceKindHTTPRoute: sets.New(primary)})
+	env.dns.EXPECT().ListRecordContributors().Return(map[string]sets.Set[types.NamespacedName]{dns.ResourceKindHTTPRoute: sets.New(contributor, types.NamespacedName{Namespace: "ns", Name: "live"})})
+	first := env.dns.EXPECT().DeleteContributionsByOwnerNN(gomock.Any(), dns.ResourceKindHTTPRoute, "ns", "contributor").Return(true, nil)
+	env.dns.EXPECT().DeleteRecordByOwnerNN(gomock.Any(), dns.ResourceKindHTTPRoute, "ns", "primary").Return(true, nil).After(first)
+	require.NoError(t, gcOwnerMissingDNSRecords(env.ctx, r, nil))
+}
 
 func TestCollectGarbage(t *testing.T) {
 	ctx := context.Background()
@@ -33,6 +53,7 @@ func TestCollectGarbage(t *testing.T) {
 				d.EXPECT().ListRecordOwnerResource().Return(map[string]sets.Set[types.NamespacedName]{
 					"Gateway": sets.New(types.NamespacedName{Namespace: "ns", Name: "gw1"}),
 				}).AnyTimes()
+				d.EXPECT().ListRecordContributors().Return(nil).AnyTimes()
 				d.EXPECT().ListReferredGatewayNN().Return(sets.New(types.NamespacedName{Namespace: "ns", Name: "gw1"})).AnyTimes()
 				d.EXPECT().DeleteRecordByOwnerNN(ctx, gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
 			},
@@ -65,6 +86,7 @@ func TestCollectGarbage(t *testing.T) {
 				c.EXPECT().List(ctx, gomock.AssignableToTypeOf(&gatewayv1.HTTPRouteList{}), gomock.Any()).Return(assert.AnError).Times(1)
 
 				d.EXPECT().ListRecordOwnerResource().Return(nil).AnyTimes()
+				d.EXPECT().ListRecordContributors().Return(nil).AnyTimes()
 				d.EXPECT().ListReferredGatewayNN().Return(nil).AnyTimes()
 			},
 			wantErr: true,

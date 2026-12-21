@@ -42,11 +42,28 @@ func gcListExistingOwners(ctx context.Context, c client.Client, r *GatewayReconc
 // gcOwnerMissingDNSRecords deletes store rows whose owner object is gone (per enabled kinds + Gateway set).
 func gcOwnerMissingDNSRecords(ctx context.Context, r *GatewayReconciler, gatewayCRSet sets.Set[types.NamespacedName]) error {
 	ownersByKind := r.DNS.ListRecordOwnerResource()
+	contributorsByKind := r.DNS.ListRecordContributors()
 	existingByKind, err := gcListExistingOwners(ctx, r.Client, r)
 	if err != nil {
 		return err
 	}
 	existingByKind[dns.ResourceKindGateway] = gatewayCRSet
+
+	// Remove stale contributions before primary owners can promote them.
+	for kind, contributors := range contributorsByKind {
+		apiSet, ok := existingByKind[kind]
+		if !ok {
+			continue
+		}
+		for nn := range contributors {
+			if apiSet.Has(nn) {
+				continue
+			}
+			if _, err := r.DNS.DeleteContributionsByOwnerNN(ctx, kind, nn.Namespace, nn.Name); err != nil {
+				return err
+			}
+		}
+	}
 
 	for kind, cachedOwners := range ownersByKind {
 		apiSet, ok := existingByKind[kind]

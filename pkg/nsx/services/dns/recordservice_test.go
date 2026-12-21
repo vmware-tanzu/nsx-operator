@@ -1741,6 +1741,37 @@ func TestRefreshDNSZone_RecordLifecycle(t *testing.T) {
 	}
 }
 
+func TestDeleteContributionsOnly(t *testing.T) {
+	ctx := context.Background()
+	store := BuildDNSRecordStore()
+	env := newTestDNSRecordService(t, store)
+	primary := &ResourceRef{Kind: ResourceKindHTTPRoute, Object: &metav1.ObjectMeta{Namespace: "ns", Name: "primary"}}
+	contributor := &ResourceRef{Kind: ResourceKindHTTPRoute, Object: &metav1.ObjectMeta{Namespace: "ns", Name: "contributor"}}
+	row := *NewEndpointRow(extdns.NewEndpoint("shared.example.com", "A", "192.0.2.1"), testDNSZonePathOld, "shared")
+	row.contributingOwnerKeys = []string{ownerNNIndexKeyForResourceRef(contributor)}
+	rec, err := env.BuildDnsRecord(primary, row)
+	require.NoError(t, err)
+	require.NoError(t, store.Apply([]*model.DnsRecord{rec}))
+	ownedRow := *NewEndpointRow(extdns.NewEndpoint("owned.example.com", "A", "192.0.2.2"), testDNSZonePathOld, "owned")
+	owned, err := env.BuildDnsRecord(contributor, ownedRow)
+	require.NoError(t, err)
+	require.NoError(t, store.Apply([]*model.DnsRecord{owned}))
+	require.True(t, env.ListRecordContributors()[ResourceKindHTTPRoute].Has(types.NamespacedName{Namespace: "ns", Name: "contributor"}))
+	updated, changed, err := recordAfterContributingRemoval(rec, ownerNNIndexKeyForResourceRef(contributor))
+	require.NoError(t, err)
+	require.True(t, changed)
+	env.bodies[*rec.Id] = updated
+	changed, err = env.DeleteContributionsByOwnerNN(ctx, ResourceKindHTTPRoute, "ns", "contributor")
+	require.NoError(t, err)
+	require.True(t, changed)
+	got := store.GetByKey(recordStoreKey(row.zonePath, row.nsxRecordName, extdns.RecordTypeA))
+	require.NotNil(t, got)
+	require.Equal(t, ownerNNIndexKeyForResourceRef(primary), getDNSRecordOwnerNamespacedName(got))
+	require.Empty(t, parseContributingOwnersFromRecord(got))
+	require.Empty(t, env.ListRecordContributors())
+	require.NotNil(t, store.GetByKey(recordStoreKey(ownedRow.zonePath, ownedRow.nsxRecordName, extdns.RecordTypeA)))
+}
+
 func TestCreateOrUpdateRecords_ConflictDoesNotBlockCleanup(t *testing.T) {
 	ctx := context.Background()
 	store := BuildDNSRecordStore()
