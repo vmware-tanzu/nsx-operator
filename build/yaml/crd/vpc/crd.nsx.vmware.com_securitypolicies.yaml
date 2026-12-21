@@ -624,11 +624,11 @@ spec:
                             type: string
                         type: object
                         x-kubernetes-validations:
-                        - message: endPort requires an integer port and must be greater
-                            than or equal to port
-                          rule: '!has(self.endPort) || dyn(self).exists(field, field
-                            == ''port'' && type(self.port) == int && self.endPort
-                            >= self.port)'
+                        - message: endPort must be greater than or equal to the integer
+                            port (0 when omitted)
+                          rule: '!has(self.endPort) || (has(self.port) ? dyn(self).exists(field,
+                            field == ''port'' && type(self.port) == int && self.endPort
+                            >= self.port) : self.endPort >= 0)'
                       type: array
                     sources:
                       description: |-

@@ -57,7 +57,9 @@ func TestSecurityPolicyPortCELValidation(t *testing.T) {
 				{"descending range", map[string]any{"port": int64(90), "endPort": int64(80)}, false},
 				{"named port with endPort", map[string]any{"port": "http", "endPort": int64(90)}, false},
 				{"stringified integer with endPort", map[string]any{"port": "80", "endPort": int64(90)}, false},
-				{"endPort without port", map[string]any{"endPort": int64(90)}, false},
+				{"positive endPort without port", map[string]any{"endPort": int64(6000)}, true},
+				{"zero endPort without port", map[string]any{"endPort": int64(0)}, true},
+				{"negative endPort without port", map[string]any{"endPort": int64(-1)}, false},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					rule := map[string]any{"action": "Allow", "direction": "Ingress", "ports": []any{tc.port}}
@@ -70,7 +72,7 @@ func TestSecurityPolicyPortCELValidation(t *testing.T) {
 					}
 					require.Len(t, errs, 1)
 					require.Equal(t, "resource.spec.rules[0].ports[0]", errs[0].Field)
-					require.Equal(t, "endPort requires an integer port and must be greater than or equal to port", errs[0].Detail)
+					require.Equal(t, "endPort must be greater than or equal to the integer port (0 when omitted)", errs[0].Detail)
 				})
 			}
 		})
