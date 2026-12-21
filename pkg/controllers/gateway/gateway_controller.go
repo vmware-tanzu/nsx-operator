@@ -25,8 +25,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	crmanager "sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -79,6 +82,7 @@ type GatewayReconciler struct {
 	apiResources           gatewayAPIResources // from discovery: which Gateway API kinds exist
 	discoveryClient        discovery.DiscoveryInterface
 	ipCache                *gatewayIPCache
+	gatewayResyncCh        chan event.GenericEvent
 	ipCacheWarmedOnStartup atomic.Bool // set after startup warm; Route DNS waits on this
 }
 
@@ -465,6 +469,8 @@ func (r *GatewayReconciler) setupWithManager(mgr ctrl.Manager) error {
 			dnsWatch,
 			builder.WithPredicates(predicateNetworkInfoAllowedDNSRecordDomainsChanged()),
 		)
+	r.gatewayResyncCh = make(chan event.GenericEvent, 256)
+	b.WatchesRawSource(source.Channel(r.gatewayResyncCh, &handler.EnqueueRequestForObject{}))
 
 	if r.apiResources.listenerSetEnabled {
 		b = b.Watches(&gatewayv1.ListenerSet{}, r.listenerSetEnqueueHandler(), builder.WithPredicates(predicate.GenerationChangedPredicate{}))

@@ -1770,6 +1770,16 @@ func TestDeleteContributionsOnly(t *testing.T) {
 	require.Empty(t, parseContributingOwnersFromRecord(got))
 	require.Empty(t, env.ListRecordContributors())
 	require.NotNil(t, store.GetByKey(recordStoreKey(ownedRow.zonePath, ownedRow.nsxRecordName, extdns.RecordTypeA)))
+
+	// A subsequent reconcile by a recreated contributor restores the shared ownership.
+	env.bodies[*rec.Id] = rec
+	reconciledRow := *NewEndpointRow(extdns.NewEndpoint("shared.example.com", "A", "192.0.2.1"), testDNSZonePathOld, "shared")
+	changed, err = env.CreateOrUpdateRecords(ctx, NewOwnerScopedAggregatedRouteDNS(contributor, []EndpointRow{reconciledRow}))
+	require.NoError(t, err)
+	require.True(t, changed)
+	got = store.GetByKey(recordStoreKey(row.zonePath, row.nsxRecordName, extdns.RecordTypeA))
+	require.Equal(t, ownerNNIndexKeyForResourceRef(primary), getDNSRecordOwnerNamespacedName(got))
+	require.Equal(t, []string{ownerNNIndexKeyForResourceRef(contributor)}, parseContributingOwnersFromRecord(got))
 }
 
 func TestCreateOrUpdateRecords_ConflictDoesNotBlockCleanup(t *testing.T) {

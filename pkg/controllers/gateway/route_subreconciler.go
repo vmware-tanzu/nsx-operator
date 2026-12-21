@@ -47,6 +47,7 @@ type routeReconciler interface {
 	registerWatcher(mgr ctrl.Manager, opts controller.Options, listenerSetEnabled bool) error
 	getKind() string
 	fetchExistingOwnerNNSet(ctx context.Context, c client.Client) (sets.Set[types.NamespacedName], error)
+	enqueueRoute(ctx context.Context, nn types.NamespacedName) error
 	setRouteIndexField(mgr ctrl.Manager, listenerSetEnabled bool) error
 }
 
@@ -597,6 +598,19 @@ func mergeTargetsUnion(a, b extdns.Targets) extdns.Targets {
 	out = append(out, a...)
 	out = append(out, b...)
 	return extdns.NewTargets(out...)
+}
+
+func (r *genericRouteReconciler[PT, T, PI]) enqueueRoute(ctx context.Context, nn types.NamespacedName) error {
+	obj := new(T)
+	route := any(obj).(PI)
+	route.SetNamespace(nn.Namespace)
+	route.SetName(nn.Name)
+	select {
+	case r.resyncCh <- event.TypedGenericEvent[*T]{Object: obj}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (r *genericRouteReconciler[PT, T, PI]) resyncRouteDNS(ctx context.Context, gwNN types.NamespacedName, lsList []gatewayv1.ListenerSet) {
