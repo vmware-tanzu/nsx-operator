@@ -608,7 +608,10 @@ spec:
                           for traffic.
                         properties:
                           endPort:
-                            description: EndPort defines the end of port range.
+                            description: |-
+                              EndPort defines the inclusive end of a port range.
+                              When both fields are set, Port must be an integer no greater than EndPort.
+                              An omitted Port is treated as zero for this comparison.
                             type: integer
                           port:
                             anyOf:
