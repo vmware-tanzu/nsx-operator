@@ -208,6 +208,9 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		var isReusedPort bool
 		var reusedPort *model.VpcSubnetPort
 		allocationBindings := subnetPort.Spec.AddressBindings
+		if r.restoreMode && len(subnetPort.Status.NetworkInterfaceConfig.IPAddresses) > 0 {
+			allocationBindings = subnetport.SavedPortAddressBindings(subnetPort.Status.NetworkInterfaceConfig)
+		}
 
 		existingSubnetPort, _ := r.SubnetPortService.SubnetPortStore.GetVpcSubnetPortByUID(subnetPort.GetUID())
 		// Supervisor 2.0 cpVM port reuse:
@@ -277,13 +280,14 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		if !isReusedPort {
 			allocationPort := subnetPort
-			if !r.restoreMode && isPodPort && existingSubnetPort == nil && subnetPort.Status.NetworkInterfaceConfig.MACAddress != "" && r.SubnetPortService.NSXConfig.NetworkMigrationEnabled() {
-				// The migration allocator checks membership, ownership and capacity
-				// for these exact addresses. Keep this request out of the CR spec.
+			if !r.restoreMode && isPodPort && existingSubnetPort == nil && subnetPort.Status.NetworkInterfaceConfig.MACAddress != "" {
 				if bindings := subnetport.SavedPortAddressBindings(subnetPort.Status.NetworkInterfaceConfig); len(bindings) > 0 {
-					allocationPort = subnetPort.DeepCopy()
-					allocationPort.Spec.AddressBindings = bindings
 					allocationBindings = bindings
+					if r.SubnetPortService.NSXConfig.NetworkMigrationEnabled() {
+						// The migration allocator reserves the saved addresses without writing them to spec.
+						allocationPort = subnetPort.DeepCopy()
+						allocationPort.Spec.AddressBindings = bindings
+					}
 				}
 			}
 			isExisting, isParentResourceTerminating, nsxSubnetPath, subnetSetUID, subnetSetLock, interfaceIPType, staticIPAllocationType, err = r.CheckAndGetSubnetPathForSubnetPort(ctx, allocationPort)
@@ -300,11 +304,15 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 				return common.ResultRequeue, err
 			}
 			if isExisting {
+				if existingSubnetPort == nil && staticIPAllocationType != "" {
+					// Allocation recovered a backend port after an ambiguous write.
+					existingSubnetPort, _ = r.SubnetPortService.SubnetPortStore.GetVpcSubnetPortByUID(subnetPort.UID)
+				}
 				staticIPAllocationType = ""
-				allocationBindings = subnetPort.Spec.AddressBindings
 			} else {
-				// Later API updates may replace spec. Release the pool and bindings used for the reservation.
-				defer r.SubnetPortService.ReleasePortInSubnet(nsxSubnetPath, interfaceIPType, staticIPAllocationType, slices.Clone(allocationBindings))
+				// Release exactly the reservation made by the allocator.
+				defer r.SubnetPortService.ReleasePortInSubnet(nsxSubnetPath, interfaceIPType, staticIPAllocationType, slices.Clone(allocationPort.Spec.AddressBindings))
+				allocationBindings = allocationPort.Spec.AddressBindings
 			}
 		}
 
@@ -393,14 +401,13 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 				return common.ResultNormal, err
 			}
 		}
-		err = r.updateSubnetPortIPType(ctx, subnetPort, interfaceIPType, nsxSubnet, staticIPAllocationType, allocationBindings)
-		if err != nil {
-			return common.ResultNormal, err
+		if reusedPort != nil {
+			existingSubnetPort = reusedPort
 		}
-		if useSavedPodStatus {
-			// Updating spec returns the server's status, which is still empty for a
-			// newly recreated CR. Keep the original network data for the NSX restore.
-			subnetPort.Status = *old_status.DeepCopy()
+		staticIPAllocationType, err = resolveSubnetPortStaticIPType(subnetPort, interfaceIPType, nsxSubnet, staticIPAllocationType, allocationBindings, existingSubnetPort)
+		if err != nil {
+			r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Could not resolve SubnetPort static IP allocation", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
+			return common.ResultNormal, err
 		}
 		segmentPath, isSegmentTracking := r.SubnetPortService.GetSegmentTrackingPath(nsxSubnet)
 		var raDeactivated bool
@@ -423,7 +430,7 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			dnsResolverIPs = filterDNSResolverIPsByIPType(dnsResolverIPs, interfaceIPType)
 		}
 
-		return r.reconcileSubnetPort(ctx, req, subnetPort, old_status, nsxSubnet, nsxSubnetPath, segmentPath, isSegmentTracking, labels, isVmSubnetPort, interfaceIPType, vm, nicName, raDeactivated, dnsResolverIPs, isPublicSubnet, contextID, pod, reader, reusedPort)
+		return r.reconcileSubnetPort(ctx, req, subnetPort, old_status, nsxSubnet, nsxSubnetPath, segmentPath, isSegmentTracking, labels, isVmSubnetPort, interfaceIPType, staticIPAllocationType, vm, nicName, raDeactivated, dnsResolverIPs, isPublicSubnet, contextID, pod, reader, reusedPort)
 	} else {
 		r.StatusUpdater.IncreaseDeleteTotal()
 		if r.isSupportReusePortEnabled() && util.IsCPVM(subnetPort.Labels) {
@@ -499,6 +506,7 @@ func (r *SubnetPortReconciler) reconcileSubnetPort(
 	labels *map[string]string,
 	isVmSubnetPort bool,
 	interfaceIPType v1alpha1.IPAddressType,
+	staticIPAllocationType v1alpha1.StaticIPAllocationType,
 	vm *vmv1alpha1.VirtualMachine,
 	nicName string,
 	raDeactivated bool,
@@ -531,7 +539,10 @@ func (r *SubnetPortReconciler) reconcileSubnetPort(
 			if nsx.DNSAutoRecordFeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig) && subnetPortSupportsDNS(subnetPort) {
 				dnsHostName = subnetPortDNSHostname(subnetPort)
 			}
-			nsxPortState, err = r.SubnetPortService.CreateOrUpdateSubnetPort(subnetPort, nsxSubnet, contextID, labels, isVmSubnetPort, r.restoreMode, interfaceIPType, dnsHostName)
+			desiredPort := subnetPort.DeepCopy()
+			desiredPort.Spec.InterfaceIPType = interfaceIPType
+			desiredPort.Spec.StaticIPAllocationType = staticIPAllocationType
+			nsxPortState, err = r.SubnetPortService.CreateOrUpdateSubnetPort(desiredPort, nsxSubnet, contextID, labels, isVmSubnetPort, r.restoreMode, interfaceIPType, dnsHostName)
 		}
 	}
 
@@ -554,40 +565,38 @@ func (r *SubnetPortReconciler) reconcileSubnetPort(
 	}
 
 	isPodPort := pod != nil && nsx.PodV2FeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig)
-	var realizedID string
-	if nsxPortState != nil {
-		saved := old_status.NetworkInterfaceConfig
-		preservePodAddresses := isPodPort && saved.MACAddress != "" && hasIPAddress(saved.IPAddresses)
-		if !isSegmentTracking {
-			if preservePodAddresses {
-				if err := verifyPodPortAddresses(saved, nsxPortState.RealizedBindings); err != nil {
-					r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
-					return common.ResultRequeue, err
-				}
-			}
-			ab := r.SubnetPortService.GetAddressBindingBySubnetPort(subnetPort)
-			if nsxPortState.ExternalAddressBinding == nil && ab == nil {
-				err = r.IpAddressAllocationService.DeleteIPAddressAllocationForAddressBinding(subnetPort)
-				if err != nil {
-					log.Error(err, "Failed to cleanup possible NSX IPAddressAllocation", "SubnetPort", subnetPort)
-					r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
-					return common.ResultRequeue, err
-				}
-			}
-			// Check StaticIPAllocationType as mixed mode Subnet also have static ip allocation enabled but SubnetPort may be created in dhcp pool
-			// Use subnetPort.Spec.StaticIPAllocationType, not the value resolved above: that one is empty on
-			// reconciles of an already-realized port, while updateSubnetPortIPType keeps Spec backfilled.
-			if !r.restoreMode && util.NSXSubnetStaticIPAllocationEnabled(nsxSubnet) && subnetPort.Spec.StaticIPAllocationType != v1alpha1.StaticIPAllocationTypeNone {
-				// Wait until every requested static family is realized, not just any binding,
-				// since mixed-mode Subnets can realize the DHCP family first.
-				if !realizedBindingsCoverStaticFamilies(nsxPortState.RealizedBindings, subnetPort.Spec.StaticIPAllocationType) {
-					err = errors.New("IP and MAC are missing for SubnetPort")
-					r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "IP and MAC are missing for SubnetPort", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
-					return common.ResultNormal, err
-				}
+	saved := old_status.NetworkInterfaceConfig
+	preservePodAddresses := isPodPort && saved.MACAddress != "" && hasIPAddress(saved.IPAddresses)
+	if nsxPortState != nil && !isSegmentTracking {
+		if preservePodAddresses {
+			if err := verifyPodPortAddresses(saved, nsxPortState.RealizedBindings); err != nil {
+				r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
+				return common.ResultRequeue, err
 			}
 		}
+		ab := r.SubnetPortService.GetAddressBindingBySubnetPort(subnetPort)
+		if nsxPortState.ExternalAddressBinding == nil && ab == nil {
+			err = r.IpAddressAllocationService.DeleteIPAddressAllocationForAddressBinding(subnetPort)
+			if err != nil {
+				r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to cleanup possible NSX IPAddressAllocation", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
+				return common.ResultRequeue, err
+			}
+		}
+		// A mixed-mode Subnet can realize its DHCP family before the requested static family.
+		if !r.restoreMode && staticIPAllocationType != v1alpha1.StaticIPAllocationTypeNone &&
+			util.NSXSubnetStaticIPAllocationEnabled(nsxSubnet) && !realizedBindingsCoverStaticFamilies(nsxPortState.RealizedBindings, staticIPAllocationType) {
+			err = errors.New("IP and MAC are missing for SubnetPort")
+			r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "IP and MAC are missing for SubnetPort", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
+			return common.ResultNormal, err
+		}
+	}
+	if err := r.backfillSubnetPortIPTypes(ctx, subnetPort, interfaceIPType, staticIPAllocationType); err != nil {
+		r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to update SubnetPort InterfaceIPType or StaticIPAllocationType", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
+		return common.ResultNormal, err
+	}
 
+	var realizedID string
+	if nsxPortState != nil {
 		if nsxPortState.Attachment != nil && nsxPortState.Attachment.Id != nil {
 			realizedID = *nsxPortState.Attachment.Id
 			subnetPort.Status.Attachment = v1alpha1.PortAttachment{ID: realizedID}
@@ -908,35 +917,43 @@ func restoreSubnetPortStatusFromPod(sp *v1alpha1.SubnetPort, pod *v1.Pod) (bool,
 	return true, nil
 }
 
-func (r *SubnetPortReconciler) updateSubnetPortIPType(ctx context.Context, subnetPort *v1alpha1.SubnetPort, interfaceIPType v1alpha1.IPAddressType, nsxSubnet *model.VpcSubnet, reservedStaticType v1alpha1.StaticIPAllocationType, allocationBindings []v1alpha1.PortAddressBinding) error {
-	isPublicSubnet := nsxSubnet != nil && nsxSubnet.AccessMode != nil && strings.EqualFold(*nsxSubnet.AccessMode, model.VpcSubnet_ACCESS_MODE_PUBLIC)
-	if subnetPort.Spec.InterfaceIPType != "" {
-		interfaceIPType = subnetPort.Spec.InterfaceIPType
-	}
-	staticType := subnetPort.Spec.StaticIPAllocationType
-	if staticType == "" {
-		staticType = util.ComputeDefaultStaticIPAllocationType(nsxSubnet, interfaceIPType, allocationBindings)
-		// The latest Subnet can have different pool ranges than the one used for
-		// the capacity check. Retry before writing an immutable allocation type.
-		if reservedStaticType != "" && len(allocationBindings) > 0 && reservedStaticType != staticType {
-			return fmt.Errorf("Subnet static IP allocation type changed from %s to %s during allocation", reservedStaticType, staticType)
+// resolveSubnetPortStaticIPType keeps an accepted allocation across a failed
+// CR update. Before NSX accepts the port, retries can infer from the current pool.
+func resolveSubnetPortStaticIPType(subnetPort *v1alpha1.SubnetPort, interfaceIPType v1alpha1.IPAddressType, nsxSubnet *model.VpcSubnet, reservedStaticType v1alpha1.StaticIPAllocationType, allocationBindings []v1alpha1.PortAddressBinding, existingPort *model.VpcSubnetPort) (v1alpha1.StaticIPAllocationType, error) {
+	if staticType := subnetPort.Spec.StaticIPAllocationType; staticType != "" {
+		if staticType != v1alpha1.StaticIPAllocationTypeNone {
+			return staticType, validateStaticIPSubsetOfInterface(staticType, interfaceIPType)
 		}
-	} else if staticType != v1alpha1.StaticIPAllocationTypeNone {
-		// User-set StaticIPAllocationType must be a subset of InterfaceIPType.
-		if err := validateStaticIPSubsetOfInterface(staticType, interfaceIPType); err != nil {
-			r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "SubnetPort spec is invalid", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
-			return err
+		return staticType, nil
+	}
+	if existingPort != nil && existingPort.StaticIpAllocationType != nil {
+		switch *existingPort.StaticIpAllocationType {
+		case common.NSXIPAddressTypeIPv4, common.NSXIPAddressTypeIPv6, common.NSXIPAddressTypeIPv4IPv6:
+			return v1alpha1.StaticIPAllocationType(common.ConvertNSXIPAddressTypeToCR(*existingPort.StaticIpAllocationType)), nil
+		case common.NSXIPAddressTypeNone:
+			return v1alpha1.StaticIPAllocationTypeNone, nil
 		}
 	}
-	if subnetPort.Spec.InterfaceIPType != interfaceIPType || subnetPort.Spec.StaticIPAllocationType != staticType {
-		subnetPort.Spec.InterfaceIPType = interfaceIPType
-		subnetPort.Spec.StaticIPAllocationType = staticType
-		err := r.Client.Update(ctx, subnetPort)
-		if err != nil {
-			r.StatusUpdater.UpdateFail(ctx, subnetPort, err, "Failed to update SubnetPort InterfaceIPType or StaticIPAllocationType", r.setSubnetPortReadyStatusFalse, r.SubnetPortService, r.restoreMode, isPublicSubnet)
-			return err
-		}
+	staticType := util.ComputeDefaultStaticIPAllocationType(nsxSubnet, interfaceIPType, allocationBindings)
+	if reservedStaticType != "" && len(allocationBindings) > 0 && reservedStaticType != staticType {
+		return "", fmt.Errorf("Subnet static IP allocation type changed from %s to %s during allocation", reservedStaticType, staticType)
 	}
+	return staticType, nil
+}
+
+func (r *SubnetPortReconciler) backfillSubnetPortIPTypes(ctx context.Context, subnetPort *v1alpha1.SubnetPort, interfaceIPType v1alpha1.IPAddressType, staticType v1alpha1.StaticIPAllocationType) error {
+	if subnetPort.Spec.InterfaceIPType == interfaceIPType && subnetPort.Spec.StaticIPAllocationType == staticType {
+		return nil
+	}
+	updated := subnetPort.DeepCopy()
+	updated.Spec.InterfaceIPType = interfaceIPType
+	updated.Spec.StaticIPAllocationType = staticType
+	if err := r.Client.Update(ctx, updated); err != nil {
+		return err
+	}
+	// Keep any saved Pod network state loaded into status for this restore.
+	updated.Status = subnetPort.Status
+	*subnetPort = *updated
 	return nil
 }
 

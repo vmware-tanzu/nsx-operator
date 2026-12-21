@@ -285,7 +285,7 @@ func TestReconcileSegmentPortSwitchUUIDWithoutPortState(t *testing.T) {
 			key := types.NamespacedName{Namespace: sp.Namespace, Name: sp.Name}
 			result, err := r.reconcileSubnetPort(ctx, ctrl.Request{NamespacedName: key}, sp, oldStatus,
 				&model.VpcSubnet{RealizationId: tt.subnetRealizationID}, "/tracking-subnet", "/infra/segments/segment-1", true,
-				nil, !tt.nonVM, v1alpha1.IPAddressTypeIPv4, nil, "", false, nil, false, "", nil, k8sClient, nil)
+				nil, !tt.nonVM, v1alpha1.IPAddressTypeIPv4, v1alpha1.StaticIPAllocationTypeNone, nil, "", false, nil, false, "", nil, k8sClient, nil)
 			assert.Equal(t, tt.existingSwitchID == "", lookupCalled)
 			if tt.wantErr {
 				require.Error(t, err)
