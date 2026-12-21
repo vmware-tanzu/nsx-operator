@@ -372,6 +372,33 @@ func TestWorkflowConsumersAllowsReadOnlyEvaluate(t *testing.T) {
 	}
 }
 
+func TestWorkflowConsumersWaitingExecute(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, workflow string
+		generation     int64
+		wantErr        bool
+	}{
+		{"waiting", "other-workflow", 2, false},
+		{"shared workflow", "workflow-a", 2, true},
+		{"stale checkpoint", "other-workflow", 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCommitFixture(t, workflowCleanupStub{check: func(string) (bool, error) { return true, nil }})
+			other := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "other", UID: "other-uid", Generation: tc.generation}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}}}
+			require.NoError(t, f.client.Create(ctx, other))
+			other.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionEvaluate, ActionState: api.ActionStateSucceeded, ActionGeneration: 1, NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "vdn-a", WorkflowID: tc.workflow}}}}
+			require.NoError(t, f.client.Status().Update(ctx, other))
+			_, err := f.reconcile(ctx)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestCompletedIndependentBatchesCanCommitInEitherOrder(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
@@ -410,6 +437,133 @@ func TestCompletedIndependentBatchesCanCommitInEitherOrder(t *testing.T) {
 	b.Status.NSXWorkflows[0].VDNName = "vdn-a"
 	reader = fake.NewClientBuilder().WithScheme(scheme).WithObjects(a, b).Build()
 	require.ErrorContains(t, checkWorkflowConsumers(ctx, reader, a, []string{"workflow-a"}), "VDN")
+}
+
+func TestCommitChecksIndependentRollbackConsumers(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	require.NoError(t, netop.AddToScheme(scheme))
+	owner := &api.NamespaceNetworkTransition{
+		ObjectMeta: metav1.ObjectMeta{Name: "owner", UID: "owner-uid"},
+		Spec:       api.NamespaceNetworkTransitionSpec{Namespaces: []string{"owner-ns"}},
+		Status:     &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "owner-vdn", WorkflowID: "owner-workflow"}}}},
+	}
+	peer := &api.NamespaceNetworkTransition{
+		ObjectMeta: metav1.ObjectMeta{Name: "peer", UID: "peer-uid", Generation: 3},
+		Spec:       api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionRollback}, Namespaces: []string{"peer-ns"}},
+		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+			LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 2, ObservedGeneration: 2, Phase: api.PhaseCompleted,
+			NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "peer-vdn", WorkflowID: "peer-workflow"}},
+		}, NamespaceStatuses: []api.NamespaceStatus{{Name: "peer-ns", Phase: api.PhaseCompleted}}},
+	}
+	vdn := func(name, id string) *netop.VSphereDistributedNetwork {
+		return &netop.VSphereDistributedNetwork{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: netop.VSphereDistributedNetworkSpec{PortGroupID: id}}
+	}
+	network := &netop.Network{ObjectMeta: metav1.ObjectMeta{Namespace: "peer-ns", Name: "source"}, Spec: netop.NetworkSpec{
+		Type: netop.NetworkTypeVDS, ProviderRef: netop.NetworkProviderReference{APIGroup: netop.GroupName, Kind: "VSphereDistributedNetwork", Name: "peer-vdn"},
+	}}
+	for _, tc := range []struct {
+		name    string
+		change  func(*api.NamespaceNetworkTransition, *netop.VSphereDistributedNetwork)
+		wantErr string
+	}{
+		{name: "queued rollback"},
+		{name: "blocked rollback", change: func(b *api.NamespaceNetworkTransition, _ *netop.VSphereDistributedNetwork) {
+			b.Status.Phase = api.PhaseBlocked
+			b.Status.ObservedGeneration = 3
+		}},
+		{name: "running rollback", change: func(b *api.NamespaceNetworkTransition, _ *netop.VSphereDistributedNetwork) {
+			b.Status.LastAction = api.ActionRollback
+			b.Status.ActionState = api.ActionStateRunning
+			b.Status.ActionGeneration = 3
+			b.Status.ObservedGeneration = 3
+			b.Status.Phase = api.PhaseRollingBack
+			b.Status.NamespaceStatuses[0].Phase = api.PhaseRollingBack
+		}},
+		{name: "failed rollback", change: func(b *api.NamespaceNetworkTransition, _ *netop.VSphereDistributedNetwork) {
+			b.Status.LastAction = api.ActionRollback
+			b.Status.ActionState = api.ActionStateFailed
+			b.Status.ActionGeneration = 3
+			b.Status.ObservedGeneration = 3
+			b.Status.Phase = "Failed"
+		}},
+		{name: "stale rollback", change: func(b *api.NamespaceNetworkTransition, _ *netop.VSphereDistributedNetwork) {
+			b.Status.LastAction = api.ActionRollback
+			b.Status.ActionState = api.ActionStateRunning
+			b.Status.Phase = api.PhaseRollingBack
+		}, wantErr: "cannot verify shared workflow consumers"},
+		{name: "shared workflow", change: func(b *api.NamespaceNetworkTransition, _ *netop.VSphereDistributedNetwork) {
+			b.Status.NSXWorkflows[0].WorkflowID = "owner-workflow"
+		}, wantErr: "still referenced"},
+		{name: "shared vdn", change: func(b *api.NamespaceNetworkTransition, _ *netop.VSphereDistributedNetwork) {
+			b.Status.NSXWorkflows[0].VDNName = "owner-vdn"
+		}, wantErr: "VDN"},
+		{name: "shared dvpg", change: func(_ *api.NamespaceNetworkTransition, v *netop.VSphereDistributedNetwork) {
+			v.Spec.PortGroupID = "dvpg-owner"
+		}, wantErr: "share DVPG"},
+		{name: "overlapping namespace", change: func(b *api.NamespaceNetworkTransition, _ *netop.VSphereDistributedNetwork) {
+			b.Spec.Namespaces = []string{"owner-ns"}
+			b.Status.NamespaceStatuses[0].Name = "owner-ns"
+		}, wantErr: "cannot verify shared workflow consumers"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, otherVDN := peer.DeepCopy(), vdn("peer-vdn", "dvpg-peer")
+			if tc.change != nil {
+				tc.change(b, otherVDN)
+			}
+			reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(owner, b, vdn("owner-vdn", "dvpg-owner"), otherVDN, network).Build()
+			err := checkWorkflowConsumers(ctx, reader, owner, []string{"owner-workflow"})
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestCommitRechecksRollbackBackingAfterCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	var deleted []string
+	f := newCommitFixture(t, workflowCleanupStub{
+		check:  func(string) (bool, error) { return true, nil },
+		delete: func(id string) error { deleted = append(deleted, id); return nil },
+	})
+	peer := &api.NamespaceNetworkTransition{
+		ObjectMeta: metav1.ObjectMeta{Name: "rollback-peer", UID: "peer-uid", Generation: 3},
+		Spec:       api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionRollback}, Namespaces: []string{"peer-ns"}},
+	}
+	require.NoError(t, f.client.Create(ctx, peer))
+	peer.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+		LastAction: api.ActionRollback, ActionState: api.ActionStateRunning, ActionGeneration: 3, ObservedGeneration: 3, Phase: api.PhaseRollingBack,
+		NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "peer-vdn", WorkflowID: "peer-workflow"}},
+	}}
+	require.NoError(t, f.client.Status().Update(ctx, peer))
+	for _, v := range []*netop.VSphereDistributedNetwork{
+		{ObjectMeta: metav1.ObjectMeta{Name: "vdn-a"}, Spec: netop.VSphereDistributedNetworkSpec{PortGroupID: "dvpg-a"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "vdn-b"}, Spec: netop.VSphereDistributedNetworkSpec{PortGroupID: "dvpg-b"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "peer-vdn"}, Spec: netop.VSphereDistributedNetworkSpec{PortGroupID: "dvpg-peer"}},
+	} {
+		require.NoError(t, f.client.Create(ctx, v))
+	}
+	require.NoError(t, f.client.Create(ctx, &netop.Network{ObjectMeta: metav1.ObjectMeta{Namespace: "peer-ns", Name: "source"}, Spec: netop.NetworkSpec{
+		Type: netop.NetworkTypeVDS, ProviderRef: netop.NetworkProviderReference{APIGroup: netop.GroupName, Kind: "VSphereDistributedNetwork", Name: "peer-vdn"},
+	}}))
+	f.checkpoint(t, ctx)
+	var vdn netop.VSphereDistributedNetwork
+	require.NoError(t, f.client.Get(ctx, client.ObjectKey{Name: "peer-vdn"}, &vdn))
+	vdn.Spec.PortGroupID = "dvpg-a"
+	require.NoError(t, f.client.Update(ctx, &vdn))
+	_, err := f.reconcile(ctx)
+	require.ErrorContains(t, err, "share DVPG")
+	require.Empty(t, deleted)
+	vdn.Spec.PortGroupID = "dvpg-peer"
+	require.NoError(t, f.client.Update(ctx, &vdn))
+	result, err := f.reconcile(ctx)
+	require.NoError(t, err)
+	require.Equal(t, OutcomeSucceeded, result.Outcome)
+	require.Equal(t, []string{"workflow-a", "workflow-b"}, deleted)
 }
 
 func TestVerifyDistinctDVPGsUsesAllPortGroupIDs(t *testing.T) {

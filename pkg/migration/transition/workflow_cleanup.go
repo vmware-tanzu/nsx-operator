@@ -58,7 +58,7 @@ func checkWorkflowConsumers(ctx context.Context, reader client.Reader, owner cli
 			}
 			continue
 		}
-		if namespaceReadOnlyEvaluate(other) {
+		if namespaceReadOnlyEvaluate(other) || (namespaceOwner != nil && namespaceExecuteWaiting(other)) {
 			// Evaluate validation workflows are read-only and do not retain a
 			// dependency on the owner's workflow. Still fail closed if the same
 			// workflow ID is recorded by both batches.
@@ -80,7 +80,7 @@ func checkWorkflowConsumers(ctx context.Context, reader client.Reader, owner cli
 				return fmt.Errorf("VDN %q is still referenced by namespace transition %q", workflow.VDNName, other.Name)
 			}
 		}
-		if namespaceOwner != nil && completedIndependentBatch(namespaceOwner, other, ownerVDNs) {
+		if namespaceOwner != nil && independentBatchCanBeChecked(namespaceOwner, other, ownerVDNs) {
 			if err := verifyDistinctDVPGs(ctx, reader, ownerVDNs, other); err != nil {
 				return fmt.Errorf("verify shared backing with namespace transition %q: %w", other.Name, err)
 			}
@@ -91,9 +91,20 @@ func checkWorkflowConsumers(ctx context.Context, reader client.Reader, owner cli
 	return nil
 }
 
-// Completed batches with disjoint recorded VDN/workflow identities are
-// candidates for a live physical DVPG check before independent commit.
-func completedIndependentBatch(owner, other *api.NamespaceNetworkTransition, ownerVDNs map[string]struct{}) bool {
+// namespaceExecuteWaiting identifies a request that has not started Execute.
+func namespaceExecuteWaiting(batch *api.NamespaceNetworkTransition) bool {
+	if batch == nil || batch.Status == nil || !batch.DeletionTimestamp.IsZero() {
+		return false
+	}
+	status := batch.Status
+	return batch.Spec.Action == api.ActionExecute && status.LastAction == api.ActionEvaluate &&
+		status.ActionState == api.ActionStateSucceeded && status.IrreversibleAction == "" &&
+		status.ActionGeneration > 0 && status.ActionGeneration == batch.Generation-1
+}
+
+// Eligible batches with disjoint recorded identities still require a live
+// physical DVPG check before another batch can commit.
+func independentBatchCanBeChecked(owner, other *api.NamespaceNetworkTransition, ownerVDNs map[string]struct{}) bool {
 	status := other.Status
 	if status == nil || !other.DeletionTimestamp.IsZero() || status.ActionGeneration < 1 || len(ownerVDNs) == 0 {
 		return false
@@ -103,7 +114,8 @@ func completedIndependentBatch(owner, other *api.NamespaceNetworkTransition, own
 	// remains eligible for the same live DVPG checks while it commits or retries.
 	switch status.LastAction {
 	case api.ActionExecute:
-		if status.ActionState != api.ActionStateSucceeded || status.Phase != api.PhaseCompleted {
+		if status.ActionState != api.ActionStateSucceeded || (status.Phase != api.PhaseCompleted &&
+			(other.Spec.Action != api.ActionRollback || status.Phase != api.PhaseBlocked)) {
 			return false
 		}
 		switch other.Spec.Action {
@@ -115,6 +127,11 @@ func completedIndependentBatch(owner, other *api.NamespaceNetworkTransition, own
 			if status.ActionGeneration+1 != other.Generation {
 				return false
 			}
+		case api.ActionRollback:
+			if status.ActionGeneration+1 != other.Generation ||
+				(status.ObservedGeneration != status.ActionGeneration && status.ObservedGeneration != other.Generation) {
+				return false
+			}
 		default:
 			return false
 		}
@@ -124,10 +141,17 @@ func completedIndependentBatch(owner, other *api.NamespaceNetworkTransition, own
 			(status.ActionState != api.ActionStateRunning && status.ActionState != api.ActionStateFailed) {
 			return false
 		}
+	case api.ActionRollback:
+		if other.Spec.Action != api.ActionRollback || status.ActionGeneration != other.Generation || status.ObservedGeneration != other.Generation ||
+			status.IrreversibleAction != "" ||
+			(status.ActionState != api.ActionStateRunning && status.ActionState != api.ActionStateFailed) ||
+			(status.Phase != api.PhaseRollingBack && status.Phase != "Failed" && status.Phase != api.PhaseBlocked) {
+			return false
+		}
 	default:
 		return false
 	}
-	if len(other.Spec.Namespaces) == 0 || checkCompletedNamespaces(other) != nil {
+	if len(other.Spec.Namespaces) == 0 || (status.LastAction != api.ActionRollback && checkCompletedNamespaces(other) != nil) {
 		return false
 	}
 	for _, namespace := range other.Spec.Namespaces {
