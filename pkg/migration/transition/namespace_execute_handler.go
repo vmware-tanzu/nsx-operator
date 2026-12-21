@@ -39,7 +39,7 @@ type NamespaceExecuteHandler struct {
 	Staging   reservation.StagingObserver
 	ReadState func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error)
 	Writer    client.Writer
-	Cutover   Handler
+	Cutover   CutoverVerificationHandler
 }
 
 func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Result, error) {
@@ -50,8 +50,11 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 	if len(batch.Spec.Namespaces) == 0 || batch.UID == "" || batch.Status == nil {
 		return Result{}, fmt.Errorf("namespace Execute requires a live batch UID, namespace scope, and status")
 	}
-	if h.Staging.Reader == nil || h.ReadState == nil || h.Writer == nil || h.Cutover == nil {
+	if h.Staging.Reader == nil || h.ReadState == nil || h.Writer == nil {
 		return Result{}, fmt.Errorf("namespace Execute requires live staging, preparation, and provider-switch collaborators")
+	}
+	if err := h.Cutover.validate(); err != nil {
+		return Result{}, err
 	}
 	if meta.IsStatusConditionTrue(req.Status.Conditions, api.ConditionNetworkProviderTransitioned) {
 		setNamespaceProviderCondition(req, metav1.ConditionFalse, "ProviderVerificationPending", "Rechecking namespace provider configuration")

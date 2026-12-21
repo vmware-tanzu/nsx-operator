@@ -56,6 +56,7 @@ func TestCutoverVerificationRequiresCurrentEvidenceForEveryCheck(t *testing.T) {
 	}{
 		{name: "all checks pass", mutate: func(*CutoverVerificationState) {}},
 		{name: "inventory unavailable", mutate: func(s *CutoverVerificationState) { s.InventoryReady = false }, reason: "VerificationInventoryPending"},
+		{name: "stale inventory", mutate: func(s *CutoverVerificationState) { s.Operation.Generation-- }, reason: "VerificationInventoryMismatch"},
 		{name: "duplicate expectation", mutate: func(s *CutoverVerificationState) { s.Expected = append(s.Expected, s.Expected[0]) }, reason: "InvalidVerificationInventory"},
 		{name: "missing WCP quorum", mutate: func(s *CutoverVerificationState) { s.Observations = s.Observations[:len(passing)-1] }, reason: "EvidenceMissing"},
 		{name: "wrong transition", mutate: func(s *CutoverVerificationState) { s.Observations[0].Operation.TransitionUID = "old-infra" }, reason: "EvidenceMissing"},
@@ -92,10 +93,10 @@ func TestCutoverVerificationRequiresCurrentEvidenceForEveryCheck(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			state := CutoverVerificationState{InventoryReady: true, ReadySince: now.Add(-3 * time.Minute),
+			state := CutoverVerificationState{Operation: operation, InventoryReady: true, ReadySince: now.Add(-3 * time.Minute),
 				Expected: append([]ExpectedCutoverCheck(nil), expected...), Observations: append([]CutoverObservation(nil), passing...)}
 			tc.mutate(&state)
-			reason, _ := state.blocker(operation, now, time.Minute)
+			reason, _ := state.blocker(operation, nil, now, time.Minute)
 			require.Equal(t, tc.reason, reason)
 		})
 	}
@@ -109,12 +110,13 @@ func TestCutoverVerificationGatesRollbackCompletion(t *testing.T) {
 		}},
 	}
 	batch.Spec.Action = api.ActionRollback
+	batch.Spec.Namespaces = []string{"tenant"}
 	status := &batch.Status.TransitionStatus
 	req := Request{Stage: Namespaces, Action: api.ActionRollback, Object: batch, Generation: batch.Generation, Status: status}
 	operation := CutoverOperation{Stage: Namespaces, TransitionName: batch.Name, TransitionUID: batch.UID,
 		Generation: batch.Generation, Action: api.ActionRollback, Direction: CutoverReverse}
 	check := ExpectedCutoverCheck{Key: CutoverCheckKey{Kind: VMInterfaceAttachment,
-		Resource: client.ObjectKey{Namespace: "tenant", Name: "vm"}, ResourceUID: "vm-uid", Path: "eth0"},
+		Resource: client.ObjectKey{Namespace: "other-tenant", Name: "vm"}, ResourceUID: "vm-uid", Path: "eth0"},
 		Endpoint: CutoverEndpoint{Backing: "vds-1/dvpg-2"}}
 	readySince := time.Now().Add(-time.Second)
 	observation := CutoverObservation{Operation: operation, Key: check.Key, ObservedAt: time.Now(),
@@ -133,7 +135,7 @@ func TestCutoverVerificationGatesRollbackCompletion(t *testing.T) {
 		Read: func(_ context.Context, current CutoverOperation) (CutoverVerificationState, error) {
 			require.Equal(t, operation, current)
 			reads++
-			return CutoverVerificationState{InventoryReady: true, ReadySince: readySince,
+			return CutoverVerificationState{Operation: current, InventoryReady: true, ReadySince: readySince,
 				Expected: []ExpectedCutoverCheck{check}, Observations: []CutoverObservation{observation}}, nil
 		},
 		MaxAge: time.Minute,
@@ -155,6 +157,11 @@ func TestCutoverVerificationGatesRollbackCompletion(t *testing.T) {
 	require.Positive(t, result.RequeueAfter)
 	require.False(t, batch.Status.RollbackComplete)
 	require.Equal(t, api.PhaseRollingBack, status.Phase)
+	require.Equal(t, "InvalidVerificationInventory", meta.FindStatusCondition(status.Conditions, conditionCutoverVerified).Reason)
+
+	check.Key.Resource.Namespace = "tenant"
+	observation.Key = check.Key
+	require.Equal(t, OutcomeInProgress, reconcile().Outcome)
 	require.Equal(t, "EvidenceMissing", meta.FindStatusCondition(status.Conditions, conditionCutoverVerified).Reason)
 
 	observation.Operation = operation
@@ -164,4 +171,37 @@ func TestCutoverVerificationGatesRollbackCompletion(t *testing.T) {
 	condition := meta.FindStatusCondition(status.Conditions, conditionCutoverVerified)
 	require.Equal(t, metav1.ConditionTrue, condition.Status)
 	require.Equal(t, req.Generation, condition.ObservedGeneration)
+}
+
+func TestCutoverVerificationRejectsMismatchedRequest(t *testing.T) {
+	batch := &api.NamespaceNetworkTransition{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch", UID: "batch-uid", Generation: 3},
+		Spec:       api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionRollback}, Namespaces: []string{"tenant"}},
+	}
+	req := Request{Stage: Namespaces, Object: batch, Action: api.ActionRollback, Generation: batch.Generation, Status: &api.TransitionStatus{}}
+	h := CutoverVerificationHandler{
+		Cutover: handlerFunc(func(context.Context, Request) (Result, error) {
+			t.Fatal("cutover prerequisites ran for a stale or invalid request")
+			return Result{}, nil
+		}),
+		Read: func(context.Context, CutoverOperation) (CutoverVerificationState, error) {
+			t.Fatal("evidence was requested for a stale or invalid request")
+			return CutoverVerificationState{}, nil
+		},
+		MaxAge: time.Minute,
+	}
+	stale := req
+	stale.Generation--
+	_, err := h.Reconcile(t.Context(), stale)
+	require.ErrorContains(t, err, "current transition action, generation and status")
+
+	wrongAction := req
+	wrongAction.Action = api.ActionExecute
+	_, err = h.Reconcile(t.Context(), wrongAction)
+	require.ErrorContains(t, err, "current transition action, generation and status")
+
+	wrongStage := req
+	wrongStage.Stage = Infrastructure
+	_, err = h.Reconcile(t.Context(), wrongStage)
+	require.ErrorContains(t, err, "namespace cutover verification requires Execute or Rollback")
 }

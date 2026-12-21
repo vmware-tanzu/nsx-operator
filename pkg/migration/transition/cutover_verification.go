@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
@@ -102,10 +103,12 @@ type CutoverObservation struct {
 
 // CutoverVerificationState is reconstructed from the protected inventory and
 // live owner reports. InventoryReady affirms complete scope even for an empty
-// batch. ReadySince is the time of the latest relevant cutover change, including
-// verified address transfer and port readiness. It is stable across retries of
-// the same state and advances when a change invalidates earlier checks.
+// batch. Operation identifies the request used to build the inventory. ReadySince
+// is the time of the latest cutover change that can invalidate earlier checks,
+// including address transfer, port readiness, and changes to actual attachment or
+// forwarding. It is stable across retries of the same state.
 type CutoverVerificationState struct {
+	Operation      CutoverOperation
 	InventoryReady bool
 	ReadySince     time.Time
 	Expected       []ExpectedCutoverCheck
@@ -124,14 +127,20 @@ type CutoverVerificationHandler struct {
 	MaxAge  time.Duration
 }
 
-func (h CutoverVerificationHandler) Reconcile(ctx context.Context, req Request) (Result, error) {
-	if req.Status == nil || req.Object == nil || req.Object.GetUID() == "" || req.Generation <= 0 ||
-		(req.Stage != Infrastructure && req.Stage != Namespaces) ||
-		(req.Action != api.ActionExecute && (req.Stage != Namespaces || req.Action != api.ActionRollback)) {
-		return Result{}, fmt.Errorf("cutover verification requires an Execute or namespace Rollback request with a live transition and status")
-	}
+func (h CutoverVerificationHandler) validate() error {
 	if h.Cutover == nil || h.Read == nil || h.MaxAge <= 0 {
-		return Result{}, fmt.Errorf("cutover verification requires a cutover handler, evidence reader and positive maximum observation age")
+		return fmt.Errorf("cutover verification requires a cutover handler, evidence reader and positive maximum observation age")
+	}
+	return nil
+}
+
+func (h CutoverVerificationHandler) Reconcile(ctx context.Context, req Request) (Result, error) {
+	operation, members, err := cutoverOperation(req)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := h.validate(); err != nil {
+		return Result{}, err
 	}
 
 	result, err := h.Cutover.Reconcile(ctx, req)
@@ -139,20 +148,12 @@ func (h CutoverVerificationHandler) Reconcile(ctx context.Context, req Request) 
 		cutoverCondition(req, metav1.ConditionFalse, "CutoverPending", "Waiting for cutover prerequisites")
 		return result, err
 	}
-
-	operation := CutoverOperation{
-		Stage: req.Stage, TransitionName: req.Object.GetName(), TransitionUID: req.Object.GetUID(),
-		Generation: req.Generation, Action: req.Action, Direction: CutoverForward,
-	}
-	if req.Action == api.ActionRollback {
-		operation.Direction = CutoverReverse
-	}
 	state, err := h.Read(ctx, operation)
 	if err != nil {
 		cutoverCondition(req, metav1.ConditionFalse, "EvidenceReadFailed", "Could not read cutover verification evidence")
 		return Result{}, fmt.Errorf("reading cutover verification evidence: %w", err)
 	}
-	reason, message := state.blocker(operation, time.Now(), h.MaxAge)
+	reason, message := state.blocker(operation, members, time.Now(), h.MaxAge)
 	if reason != "" {
 		cutoverCondition(req, metav1.ConditionFalse, reason, message)
 		return Result{Outcome: OutcomeInProgress, RequeueAfter: 15 * time.Second}, nil
@@ -161,15 +162,54 @@ func (h CutoverVerificationHandler) Reconcile(ctx context.Context, req Request) 
 	return result, nil
 }
 
+func cutoverOperation(req Request) (CutoverOperation, sets.Set[string], error) {
+	operation := CutoverOperation{
+		Stage: req.Stage, Action: req.Action, Generation: req.Generation, Direction: CutoverForward,
+	}
+	var specAction api.Action
+	var members sets.Set[string]
+	switch obj := req.Object.(type) {
+	case *api.ControlPlaneNetworkTransition:
+		if obj == nil || req.Stage != Infrastructure || req.Action != api.ActionExecute {
+			return CutoverOperation{}, nil, fmt.Errorf("control plane cutover verification requires Execute")
+		}
+		specAction = obj.Spec.Action
+	case *api.NamespaceNetworkTransition:
+		if obj == nil || req.Stage != Namespaces || (req.Action != api.ActionExecute && req.Action != api.ActionRollback) {
+			return CutoverOperation{}, nil, fmt.Errorf("namespace cutover verification requires Execute or Rollback")
+		}
+		if len(obj.Spec.Namespaces) == 0 {
+			return CutoverOperation{}, nil, fmt.Errorf("namespace cutover verification requires a namespace batch")
+		}
+		specAction = obj.Spec.Action
+		members = sets.New(obj.Spec.Namespaces...)
+		if req.Action == api.ActionRollback {
+			operation.Direction = CutoverReverse
+		}
+	default:
+		return CutoverOperation{}, nil, fmt.Errorf("cutover verification requires a network transition")
+	}
+	operation.TransitionName = req.Object.GetName()
+	operation.TransitionUID = req.Object.GetUID()
+	if req.Status == nil || operation.TransitionName == "" || operation.TransitionUID == "" || req.Generation <= 0 ||
+		req.Object.GetGeneration() != req.Generation || !req.Object.GetDeletionTimestamp().IsZero() || specAction != req.Action {
+		return CutoverOperation{}, nil, fmt.Errorf("cutover verification requires the current transition action, generation and status")
+	}
+	return operation, members, nil
+}
+
 func cutoverCondition(req Request, status metav1.ConditionStatus, reason, message string) {
 	meta.SetStatusCondition(&req.Status.Conditions, metav1.Condition{
 		Type: conditionCutoverVerified, Status: status, Reason: reason, Message: message, ObservedGeneration: req.Generation,
 	})
 }
 
-func (s CutoverVerificationState) blocker(operation CutoverOperation, now time.Time, maxAge time.Duration) (string, string) {
+func (s CutoverVerificationState) blocker(operation CutoverOperation, members sets.Set[string], now time.Time, maxAge time.Duration) (string, string) {
 	if !s.InventoryReady || s.ReadySince.IsZero() || s.ReadySince.After(now) {
 		return "VerificationInventoryPending", "Waiting for the complete cutover inventory and readiness time"
+	}
+	if s.Operation != operation {
+		return "VerificationInventoryMismatch", "Waiting for the inventory for the current cutover operation"
 	}
 	expected := make(map[CutoverCheckKey]CutoverEndpoint, len(s.Expected)+3)
 	keys := make([]CutoverCheckKey, 0, len(s.Expected)+3)
@@ -177,6 +217,9 @@ func (s CutoverVerificationState) blocker(operation CutoverOperation, now time.T
 		_, duplicate := expected[check.Key]
 		if duplicate || !check.valid() {
 			return "InvalidVerificationInventory", fmt.Sprintf("Invalid or duplicate expected check for %s", check.Key)
+		}
+		if operation.Stage == Namespaces && !members.Has(check.Key.Resource.Namespace) {
+			return "InvalidVerificationInventory", fmt.Sprintf("%s is outside the namespace batch", check.Key)
 		}
 		expected[check.Key] = check.Endpoint
 		keys = append(keys, check.Key)
