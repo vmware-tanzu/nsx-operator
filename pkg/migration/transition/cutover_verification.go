@@ -40,15 +40,15 @@ type CutoverOperation struct {
 type CutoverCheckKind string
 
 const (
-	// VM Operator reports actual VM attachment and coordinates VM traffic checks.
+	// VM interface checks cover actual backing, link state and traffic.
 	VMInterfaceAttachment CutoverCheckKind = "VMInterfaceAttachment"
 	VMWorkloadTraffic     CutoverCheckKind = "VMWorkloadTraffic"
-	// Spherelet reports actual PodVM attachment and forwarding and coordinates PodVM traffic checks.
+	// PodVM checks cover actual host attachment, forwarding and traffic.
 	PodVMInterfaceAttachment CutoverCheckKind = "PodVMInterfaceAttachment"
 	PodVMWorkloadTraffic     CutoverCheckKind = "PodVMWorkloadTraffic"
-	// Net Operator reports the client-side check correlated with the intended LB.
+	// Load balancer traffic checks correlate a client request with the intended LB.
 	LoadBalancerTraffic CutoverCheckKind = "LoadBalancerTraffic"
-	// WCP reports these checks from the management plane.
+	// Supervisor checks run from the management plane.
 	SupervisorAPIReachability CutoverCheckKind = "SupervisorAPIReachability"
 	SupervisorMembership      CutoverCheckKind = "SupervisorMembership"
 	SupervisorQuorum          CutoverCheckKind = "SupervisorQuorum"
@@ -102,7 +102,7 @@ type CutoverObservation struct {
 }
 
 // CutoverVerificationState is reconstructed from the protected inventory and
-// live owner reports. InventoryReady affirms complete scope even for an empty
+// independent observations. InventoryReady affirms complete scope even for an empty
 // batch. Operation identifies the request used to build the inventory. ReadySince
 // is the time of the latest cutover change that can invalidate earlier checks,
 // including address transfer, port readiness, and changes to actual attachment or
@@ -118,9 +118,9 @@ type CutoverVerificationState struct {
 // CutoverVerificationHandler gates final Execute or namespace Rollback success.
 // Cutover reconciles prerequisites idempotently, including address transfer and
 // the relevant port readiness. Read must derive expected checks independently
-// of the reports and include all affected interfaces and applicable paths
-// (including allowed VDS/VPC coexistence traffic). The adapter accepts reports
-// only from each check's owning component and reads through the management path.
+// of observations and include all affected interfaces and applicable paths
+// (including allowed VDS/VPC coexistence traffic). Readers use trusted sources
+// and the applicable endpoint or independent management path.
 type CutoverVerificationHandler struct {
 	Cutover Handler
 	Read    func(context.Context, CutoverOperation) (CutoverVerificationState, error)
