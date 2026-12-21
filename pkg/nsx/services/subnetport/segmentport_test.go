@@ -441,7 +441,7 @@ func TestCreateOrUpdateSegmentPortExisting(t *testing.T) {
 				return segmentClient.post(port)
 			})
 			restoreVifChecks := 0
-			patches.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client, _ *config.NSXOperatorConfig) bool {
+			patches.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client) bool {
 				restoreVifChecks++
 				return tt.restoreVifEnabled
 			})

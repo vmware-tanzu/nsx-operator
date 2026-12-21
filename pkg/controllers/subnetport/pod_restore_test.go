@@ -136,7 +136,7 @@ func TestPodV2RestoreThenNormalReconcileKeepsOnePort(t *testing.T) {
 			{false, ""},
 			{true, ""},
 		} {
-			t.Run(fmt.Sprintf("restore_vif=%v/status_failure=%v/ip_type=%s", restoreVIF, tc.failStatus, tc.ipAddressType), func(t *testing.T) {
+			t.Run(fmt.Sprintf("nsx_supports_vif_restore=%v/status_failure=%v/ip_type=%s", restoreVIF, tc.failStatus, tc.ipAddressType), func(t *testing.T) {
 				ctx := context.Background()
 				scheme := runtime.NewScheme()
 				require.NoError(t, v1.AddToScheme(scheme))
@@ -163,12 +163,14 @@ func TestPodV2RestoreThenNormalReconcileKeepsOnePort(t *testing.T) {
 						return c.SubResource(subresource).Update(ctx, obj, opts...)
 					}}).Build()
 				cached := util.NewRestoreClient(podRestoreCachedClient{api})
-				cfg := &config.NSXOperatorConfig{NsxConfig: &config.NsxConfig{RestoreVif: &restoreVIF}, K8sConfig: &config.K8sConfig{PodV2: servicecommon.Bool(true)}, CoeConfig: &config.CoeConfig{Cluster: "test"}}
+				cfg := &config.NSXOperatorConfig{NsxConfig: &config.NsxConfig{}, K8sConfig: &config.K8sConfig{PodV2: servicecommon.Bool(true)}, CoeConfig: &config.CoeConfig{Cluster: "test"}}
 				backend := &podRestorePortsClient{ports: map[string]model.VpcSubnetPort{}}
 				svc := &serviceport.SubnetPortService{Service: servicecommon.Service{Client: api, NSXConfig: cfg, NSXClient: &nsx.Client{PortClient: backend}}, SubnetPortStore: newPodRestorePortStore(), SegmentPortStore: newSegmentRestorePortStore()}
 				p := &podcontroller.PodReconciler{Client: cached, APIReader: api, Scheme: scheme, SubnetPortService: svc, Recorder: fakeRecorder{}}
 				p.StatusUpdater = common.NewStatusUpdater(cached, cfg, p.Recorder, "Pod", "SubnetPort", "Pod")
-				patches := gomonkey.ApplyFunc((*nsx.Client).NSXCheckVersion, func(*nsx.Client, int) bool { return true })
+				patches := gomonkey.ApplyFunc((*nsx.Client).NSXCheckVersion, func(_ *nsx.Client, feature int) bool {
+					return feature != nsx.RestoreVIF || restoreVIF
+				})
 				defer patches.Reset()
 				patches.ApplyGlobalVar(&util.K8sClientRetry, wait.Backoff{Steps: 1})
 				patches.ApplyFunc((*serviceport.SubnetPortService).CheckSubnetPortState, func(s *serviceport.SubnetPortService, obj interface{}, path string) (*model.SegmentPortState, error) {

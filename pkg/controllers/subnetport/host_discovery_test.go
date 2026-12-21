@@ -96,7 +96,7 @@ func newHostDiscoveryFixture(t *testing.T) *hostDiscoveryFixture {
 		WithStatusSubresource(sp, pod).
 		WithIndex(&v1alpha1.SubnetPort{}, util.SubnetPortNamespacePodIndexKey, subnetPortNamespacePodIndexFunc).
 		WithIndex(&v1alpha1.Subnet{}, util.SubnetAssociatedResource, subnetAssociatedResourceIndexFunc).Build()
-	cfg := &config.NSXOperatorConfig{NsxConfig: &config.NsxConfig{RestoreVif: servicecommon.Bool(true)}, K8sConfig: &config.K8sConfig{PodV2: servicecommon.Bool(true)}, CoeConfig: &config.CoeConfig{Cluster: "test"}}
+	cfg := &config.NSXOperatorConfig{NsxConfig: &config.NsxConfig{}, K8sConfig: &config.K8sConfig{PodV2: servicecommon.Bool(true)}, CoeConfig: &config.CoeConfig{Cluster: "test"}}
 	inventory := &hostDiscoveryBackend{hosts: []model.HostTransportNode{discoveredHost("first-host", "first-id")}}
 	nodes := &nodeservice.NodeService{Service: servicecommon.Service{Client: api, NSXConfig: cfg, NSXClient: &nsx.Client{HostTransPortNodesClient: inventory}}, NodeStore: &nodeservice.NodeStore{ResourceStore: servicecommon.ResourceStore{Indexer: cache.NewIndexer(func(obj interface{}) (string, error) {
 		return *obj.(*model.HostTransportNode).UniqueId, nil
@@ -350,7 +350,6 @@ func TestPodPortRetriesSavedAddressesAfterFailedRestore(t *testing.T) {
 func testPodPortRestoreRetry(t *testing.T, restoreVIF, createOriginal bool) {
 	t.Helper()
 	f := newHostDiscoveryFixture(t)
-	f.r.SubnetPortService.NSXConfig.NsxConfig.RestoreVif = ptr.To(restoreVIF)
 	ctx := context.Background()
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.sp)}
 	delete(f.sp.Annotations, servicecommon.AnnotationESXHostName)
@@ -378,7 +377,9 @@ func testPodPortRestoreRetry(t *testing.T, restoreVIF, createOriginal bool) {
 
 	// Use the real realization-error cleanup and inspect the actual NSX requests.
 	f.patches.Reset()
-	f.patches.ApplyFunc((*nsx.Client).NSXCheckVersion, func(*nsx.Client, int) bool { return true })
+	f.patches.ApplyFunc((*nsx.Client).NSXCheckVersion, func(_ *nsx.Client, feature int) bool {
+		return feature != nsx.RestoreVIF || restoreVIF
+	})
 	exhausted := true
 	var retryAttachmentID string
 	f.patches.ApplyFunc((*realizestate.RealizeStateService).CheckRealizeState, func(*realizestate.RealizeStateService, wait.Backoff, string, []string) error {

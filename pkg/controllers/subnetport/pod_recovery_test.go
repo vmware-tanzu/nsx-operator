@@ -191,7 +191,9 @@ func TestPodRestoreRetriesPendingNotification(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			f := newHostDiscoveryFixture(t)
-			f.r.SubnetPortService.NSXConfig.NsxConfig.RestoreVif = ptr.To(false)
+			f.patches.ApplyFunc((*nsx.Client).NSXCheckVersion, func(_ *nsx.Client, feature int) bool {
+				return feature != nsx.RestoreVIF
+			})
 			key := client.ObjectKeyFromObject(f.sp)
 			failWrite := true
 			attempts := 0
@@ -274,11 +276,12 @@ func TestPodRecoveryWaitsForRequestedAttachment(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			f := newHostDiscoveryFixture(t)
-			f.r.SubnetPortService.NSXConfig.NsxConfig.RestoreVif = ptr.To(false)
 			f.pod.Status.Conditions = []v1.PodCondition{{Type: reconfig, Status: v1.ConditionFalse}}
 			require.NoError(t, f.api.Status().Update(ctx, f.pod))
 			f.patches.Reset()
-			f.patches.ApplyFunc((*nsx.Client).NSXCheckVersion, func(*nsx.Client, int) bool { return true })
+			f.patches.ApplyFunc((*nsx.Client).NSXCheckVersion, func(_ *nsx.Client, feature int) bool {
+				return feature != nsx.RestoreVIF
+			})
 			f.patches.ApplyFunc((*serviceport.SubnetPortService).CheckSubnetPortState, func(*serviceport.SubnetPortService, interface{}, string, ...bool) (*model.SegmentPortState, error) {
 				return &model.SegmentPortState{Attachment: reported, RealizedBindings: []model.AddressBindingEntry{{
 					Binding: &model.PacketAddressClassifier{IpAddress: ptr.To("10.0.0.10"), MacAddress: ptr.To("02:50:56:00:00:01")},

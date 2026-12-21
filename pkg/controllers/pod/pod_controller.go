@@ -314,7 +314,7 @@ func (r *PodReconciler) reconcileLegacy(ctx context.Context, req ctrl.Request, p
 			}
 		}
 		r.StatusUpdater.UpdateSuccess(ctx, pod, nil)
-		if r.restoreMode && !nsx.RestoreVifFeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig) {
+		if r.restoreMode && !nsx.RestoreVifFeatureEnabled(r.SubnetPortService.NSXClient) {
 			// Update restore status on Pod to notify Spherelet for NSX version < 9.2
 			reader := client.Reader(r.Client)
 			if r.APIReader != nil {
