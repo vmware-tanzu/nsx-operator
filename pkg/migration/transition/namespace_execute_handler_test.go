@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
@@ -65,16 +66,29 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 	state := NamespaceCutoverState{Prepared: true, Frontend: reservation.VIPFrontend{VPCPath: testLBVPC},
 		Targets: map[string]NamespaceVPCTarget{tenant.ns.Name: target, second.ns.Name: target}}
 	handoffs := 0
+	readySince := time.Now().Add(-time.Second)
+	check := ExpectedCutoverCheck{
+		Key:      CutoverCheckKey{Kind: VMInterfaceAttachment, Resource: client.ObjectKey{Namespace: tenant.ns.Name, Name: "vm"}, ResourceUID: "vm-uid", Path: "eth0"},
+		Endpoint: CutoverEndpoint{Backing: "/subnets/workload/ports/vm"},
+	}
+	var observations []CutoverObservation
 	handler := NamespaceExecuteHandler{
 		Staging: reservation.StagingObserver{Reader: kube},
 		Writer:  kube,
 		ReadState: func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error) {
 			return state, nil
 		},
-		Cutover: handlerFunc(func(context.Context, Request) (Result, error) {
-			handoffs++
-			return Result{Outcome: OutcomeInProgress}, nil
-		}),
+		Cutover: CutoverVerificationHandler{
+			Cutover: handlerFunc(func(context.Context, Request) (Result, error) {
+				handoffs++
+				return Result{Outcome: OutcomeSucceeded}, nil
+			}),
+			Read: func(_ context.Context, operation CutoverOperation) (CutoverVerificationState, error) {
+				return CutoverVerificationState{Operation: operation, InventoryReady: true, ReadySince: readySince,
+					Expected: []ExpectedCutoverCheck{check}, Observations: observations}, nil
+			},
+			MaxAge: time.Minute,
+		},
 	}
 	engine := Engine{Enabled: true, Handlers: map[Key]Handler{{Namespaces, api.ActionExecute}: handler}}
 	reconcile := func() (Result, error) {
@@ -85,6 +99,14 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 		require.NoError(t, kube.Status().Update(ctx, batch))
 		return result, err
 	}
+	unconfigured := handler
+	unconfigured.Cutover.Read = nil
+	_, err := unconfigured.Reconcile(ctx, Request{
+		Stage: Namespaces, Object: batch, Action: api.ActionExecute, Generation: batch.Generation, Status: &batch.Status.TransitionStatus,
+	})
+	require.ErrorContains(t, err, "evidence reader")
+	require.Empty(t, written)
+
 	result, err := reconcile()
 	require.NoError(t, err)
 	require.Equal(t, OutcomeInProgress, result.Outcome)
@@ -146,10 +168,12 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 		fixture.config.Spec.Subnets = []vpc.SharedSubnet{{Path: testTenantVPC + "/subnets/workload", Name: "workload-network", VMDefault: true}}
 		require.NoError(t, kube.Update(ctx, fixture.config))
 	}
-	_, err = reconcile()
+	result, err = reconcile()
 	require.NoError(t, err)
+	require.Equal(t, OutcomeInProgress, result.Outcome)
 	require.Equal(t, 1, handoffs)
 	require.True(t, meta.IsStatusConditionTrue(batch.Status.Conditions, api.ConditionNetworkProviderTransitioned))
+	require.Equal(t, "EvidenceMissing", meta.FindStatusCondition(batch.Status.Conditions, conditionCutoverVerified).Reason)
 
 	state.Targets[tenant.ns.Name] = NamespaceVPCTarget{
 		VPC:           testTenantVPC,
@@ -160,6 +184,21 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 	require.True(t, meta.IsStatusConditionFalse(batch.Status.Conditions, api.ConditionNetworkProviderTransitioned))
 	require.Len(t, written, 2)
 	require.Equal(t, 1, handoffs)
+
+	state.Targets[tenant.ns.Name] = target
+	observations = []CutoverObservation{{
+		Operation: CutoverOperation{
+			Stage: Namespaces, TransitionName: batch.Name, TransitionUID: batch.UID, Generation: batch.Generation,
+			Action: api.ActionExecute, Direction: CutoverForward,
+		},
+		Key: check.Key, ObservedAt: time.Now(), Evidence: CutoverEvidence{Endpoint: check.Endpoint, LinkUp: true, Outcome: CutoverPassed},
+	}}
+	result, err = reconcile()
+	require.NoError(t, err)
+	require.Equal(t, OutcomeSucceeded, result.Outcome)
+	require.Equal(t, 2, handoffs)
+	require.Len(t, written, 2, "rechecking evidence must not repeat provider writes")
+	require.Equal(t, api.PhaseCompleted, batch.Status.Phase)
 }
 
 func TestProviderChangesRejectsUncheckpointedVPC(t *testing.T) {
@@ -249,10 +288,17 @@ func TestNamespaceExecuteReadErrors(t *testing.T) {
 						Targets: map[string]NamespaceVPCTarget{"tenant": mappedNamespaceTarget()}}, tc.preparation
 				},
 				Writer: kube,
-				Cutover: handlerFunc(func(context.Context, Request) (Result, error) {
-					t.Fatal("handed off despite a failed read")
-					return Result{}, nil
-				}),
+				Cutover: CutoverVerificationHandler{
+					Cutover: handlerFunc(func(context.Context, Request) (Result, error) {
+						t.Fatal("handed off despite a failed read")
+						return Result{}, nil
+					}),
+					Read: func(context.Context, CutoverOperation) (CutoverVerificationState, error) {
+						t.Fatal("read evidence despite a failed prerequisite")
+						return CutoverVerificationState{}, nil
+					},
+					MaxAge: time.Minute,
+				},
 			}
 			engine := Engine{Enabled: true, Handlers: map[Key]Handler{{Namespaces, api.ActionExecute}: handler}}
 			req := Request{Stage: Namespaces, Object: batch, Action: api.ActionExecute, Generation: batch.Generation, Status: status}

@@ -6,6 +6,7 @@ package controllers
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
@@ -68,10 +69,17 @@ func TestNamespaceControllerBlocksUnstagedWorkloadBeforeHandoff(t *testing.T) {
 				"tenant": {VPC: vpcPath, SharedSubnets: []transition.NamespaceSharedSubnet{{Name: "workload-network", Path: vpcPath + "/subnets/workload"}}},
 			}}, nil
 		},
-		Cutover: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
-			handoffs++
-			return transition.Result{Outcome: transition.OutcomeInProgress}, nil
-		}),
+		Cutover: transition.CutoverVerificationHandler{
+			Cutover: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
+				handoffs++
+				return transition.Result{Outcome: transition.OutcomeInProgress}, nil
+			}),
+			Read: func(context.Context, transition.CutoverOperation) (transition.CutoverVerificationState, error) {
+				t.Fatal("read evidence before staged reservation readiness")
+				return transition.CutoverVerificationState{}, nil
+			},
+			MaxAge: time.Minute,
+		},
 	}
 	engine := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{
 		{Stage: transition.Namespaces, Action: api.ActionExecute}: handler,
