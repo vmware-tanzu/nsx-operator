@@ -6,7 +6,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -205,12 +207,12 @@ func TestInferRouteDNSHostnamesFromAcceptedParents(t *testing.T) {
 	r.ipCache.put(types.NamespacedName{Namespace: "default", Name: "gw1"}, &gatewayDNSCacheEntry{
 		IPs: extdns.Targets{"1.1.1.1"},
 		AdmissionRows: []extdnssrc.AdmissionHostCacheRow{
-			{Filter: "a.com"},
-			{Filter: "b.com"},
+			{Protocol: gatewayv1.HTTPProtocolType, Filter: "a.com"},
+			{Protocol: gatewayv1.HTTPProtocolType, Filter: "b.com"},
 		},
 	})
 
-	hostnames := sub.inferRouteDNSHostnamesFromAcceptedParents("default", refs, status)
+	hostnames := sub.inferRouteDNSHostnamesFromAcceptedParents("default", refs, status, nil)
 	assert.ElementsMatch(t, []string{"a.com", "b.com"}, hostnames)
 }
 
@@ -226,7 +228,7 @@ func TestGenericRouteReconciler_inferRouteDNSHostnamesFromAcceptedParents(t *tes
 		IPs:             extdns.Targets{"1.1.1.1"},
 		GatewayResource: types.NamespacedName{Namespace: "default", Name: "gw1"},
 		AdmissionRows: []extdnssrc.AdmissionHostCacheRow{
-			{Section: "l1", Filter: "a.com"},
+			{Section: "l1", Protocol: gatewayv1.HTTPProtocolType, Filter: "a.com"},
 		},
 	})
 
@@ -235,7 +237,7 @@ func TestGenericRouteReconciler_inferRouteDNSHostnamesFromAcceptedParents(t *tes
 		{ParentRef: parentRefs[0], Conditions: []metav1.Condition{{Type: string(gatewayv1.RouteConditionAccepted), Status: metav1.ConditionTrue}}},
 	}
 
-	hostnames := sub.inferRouteDNSHostnamesFromAcceptedParents("default", parentRefs, parentStatus)
+	hostnames := sub.inferRouteDNSHostnamesFromAcceptedParents("default", parentRefs, parentStatus, nil)
 	assert.Len(t, hostnames, 1)
 	assert.Contains(t, hostnames, "a.com")
 
@@ -244,8 +246,68 @@ func TestGenericRouteReconciler_inferRouteDNSHostnamesFromAcceptedParents(t *tes
 	parentStatusMiss := []gatewayv1.RouteParentStatus{
 		{ParentRef: parentRefsMiss[0], Conditions: []metav1.Condition{{Type: string(gatewayv1.RouteConditionAccepted), Status: metav1.ConditionTrue}}},
 	}
-	hostnamesMiss := sub.inferRouteDNSHostnamesFromAcceptedParents("default", parentRefsMiss, parentStatusMiss)
+	hostnamesMiss := sub.inferRouteDNSHostnamesFromAcceptedParents("default", parentRefsMiss, parentStatusMiss, nil)
 	assert.Len(t, hostnamesMiss, 0)
+}
+
+func TestRouteDNSFiltersListenersByPortAndProtocol(t *testing.T) {
+	r := &GatewayReconciler{ipCache: NewGatewayIPCache()}
+	sub := newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, "HTTPRoute", newHTTPRoute, func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })
+	h80, h8080, htls := gatewayv1.Hostname("p80.example.com"), gatewayv1.Hostname("p8080.example.com"), gatewayv1.Hostname("tls.example.com")
+	gw := &gatewayv1.Gateway{Spec: gatewayv1.GatewaySpec{Listeners: []gatewayv1.Listener{
+		{Name: "http-80", Port: 80, Protocol: gatewayv1.HTTPProtocolType, Hostname: &h80},
+		{Name: "http-8080", Port: 8080, Protocol: gatewayv1.HTTPProtocolType, Hostname: &h8080},
+		{Name: "tls-8443", Port: 8443, Protocol: gatewayv1.TLSProtocolType, Hostname: &htls},
+	}}}
+	r.ipCache.put(types.NamespacedName{Namespace: "ns", Name: "gw"}, &gatewayDNSCacheEntry{
+		IPs: extdns.Targets{"192.0.2.1"}, AdmissionRows: extdnssrc.BuildAdmissionHostCacheRows(gw, nil),
+	})
+	port := gatewayv1.PortNumber(80)
+	ref := gatewayv1.ParentReference{Name: "gw", Port: &port}
+	status := []gatewayv1.RouteParentStatus{{ParentRef: ref, Conditions: []metav1.Condition{{Type: string(gatewayv1.RouteConditionAccepted), Status: metav1.ConditionTrue}}}}
+	refs := []gatewayv1.ParentReference{ref}
+	assert.Equal(t, []string{"p80.example.com"}, sub.inferRouteDNSHostnamesFromAcceptedParents("ns", refs, status, nil))
+	eps, matched := sub.buildRouteDNSEndpointsForHostname("ns", "p8080.example.com", refs, status, false, nil)
+	assert.False(t, matched)
+	assert.Empty(t, eps)
+	eps, matched = sub.buildRouteDNSEndpointsForHostname("ns", "p80.example.com", refs, status, false, nil)
+	require.True(t, matched)
+	require.Len(t, eps, 1)
+	assert.Equal(t, extdns.Targets{"192.0.2.1"}, eps[0].Targets)
+}
+
+func TestRouteDNSNamespaceSelectorChanges(t *testing.T) {
+	ctx := context.Background()
+	gwNamespace := gatewayv1.Namespace("infra")
+	ref := gatewayv1.ParentReference{Name: "gw", Namespace: &gwNamespace}
+	route := &gatewayv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "route"},
+		Spec:   gatewayv1.HTTPRouteSpec{CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{ref}}, Hostnames: []gatewayv1.Hostname{"app.example.com"}},
+		Status: gatewayv1.HTTPRouteStatus{RouteStatus: gatewayv1.RouteStatus{Parents: []gatewayv1.RouteParentStatus{{ParentRef: ref, Conditions: []metav1.Condition{{Type: string(gatewayv1.RouteConditionAccepted), Status: metav1.ConditionTrue}}}}}}}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps", Labels: map[string]string{"team": "allowed"}}}
+	c := getFakeClient(ns)
+	d := mockdns.NewMockDNSRecordProvider(gomock.NewController(t))
+	d.EXPECT().ValidateEndpointsByZone("apps", gomock.Any(), gomock.Any()).DoAndReturn(func(_ string, _ *dns.ResourceRef, eps []*extdns.Endpoint) ([]dns.EndpointRow, map[string]string, error) {
+		if len(eps) == 0 {
+			return nil, nil, nil
+		}
+		return []dns.EndpointRow{*dns.NewEndpointRow(eps[0], "zone", "app")}, nil, nil
+	}).AnyTimes()
+	r := &GatewayReconciler{Client: c, DNS: d, ipCache: NewGatewayIPCache()}
+	from := gatewayv1.NamespacesFromSelector
+	row := extdnssrc.AdmissionHostCacheRow{Protocol: gatewayv1.HTTPProtocolType, Filter: "app.example.com", AllowedRoutes: &gatewayv1.AllowedRoutes{Namespaces: &gatewayv1.RouteNamespaces{From: &from, Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"team": "allowed"}}}}}
+	r.ipCache.put(types.NamespacedName{Namespace: "infra", Name: "gw"}, &gatewayDNSCacheEntry{IPs: extdns.Targets{"192.0.2.1"}, AdmissionRows: []extdnssrc.AdmissionHostCacheRow{row}})
+	sub := newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, "HTTPRoute", newHTTPRoute, func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })
+	batch, _, err := sub.buildRouteDNSMergedEndpoints(ctx, newHTTPRoute(route))
+	require.NoError(t, err)
+	require.Len(t, batch.Rows, 1)
+	ns.Labels["team"] = "denied"
+	require.NoError(t, c.Update(ctx, ns))
+	batch, _, err = sub.buildRouteDNSMergedEndpoints(ctx, newHTTPRoute(route))
+	require.NoError(t, err)
+	require.Nil(t, batch)
+	require.NoError(t, c.Delete(ctx, ns))
+	_, _, err = sub.buildRouteDNSMergedEndpoints(ctx, newHTTPRoute(route))
+	require.Error(t, err, "namespace lookup failure must not be treated as a valid empty DNS batch")
 }
 
 func TestBuildEndpoints(t *testing.T) {
@@ -290,7 +352,7 @@ func TestBuildRouteDNSEndpointsForAggregation(t *testing.T) {
 	r.ipCache.put(types.NamespacedName{Namespace: "default", Name: "gw1"}, &gatewayDNSCacheEntry{
 		IPs: extdns.Targets{"1.1.1.1"},
 		AdmissionRows: []extdnssrc.AdmissionHostCacheRow{
-			{Filter: "a.com"},
+			{Protocol: gatewayv1.HTTPProtocolType, Filter: "a.com"},
 		},
 	})
 
@@ -300,7 +362,7 @@ func TestBuildRouteDNSEndpointsForAggregation(t *testing.T) {
 	mockDNS.EXPECT().ValidateEndpointsByZone(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, map[string]string{"zone": "domain"}, nil)
 
 	owner := &dns.ResourceRef{Kind: dns.ResourceKindHTTPRoute}
-	rows, allowed, admission, err := sub.buildRouteDNSEndpointsForAggregation("default", owner, refs, status, objMeta, specHostnames)
+	rows, allowed, admission, err := sub.buildRouteDNSEndpointsForAggregation(context.Background(), "default", owner, refs, status, objMeta, specHostnames)
 
 	assert.NoError(t, err)
 	assert.Len(t, allowed, 1)
@@ -511,7 +573,7 @@ func TestGenericRouteReconciler_buildRouteDNSEndpointsForHostname(t *testing.T) 
 	r.ipCache.put(types.NamespacedName{Namespace: "default", Name: "gw1"}, &gatewayDNSCacheEntry{
 		IPs: extdns.Targets{"1.1.1.1"},
 		AdmissionRows: []extdnssrc.AdmissionHostCacheRow{
-			{Section: "l1", Filter: "*.com"},
+			{Section: "l1", Protocol: gatewayv1.HTTPProtocolType, Filter: "*.com"},
 		},
 	})
 
@@ -520,11 +582,11 @@ func TestGenericRouteReconciler_buildRouteDNSEndpointsForHostname(t *testing.T) 
 		{ParentRef: gwRef, Conditions: []metav1.Condition{{Type: string(gatewayv1.RouteConditionAccepted), Status: metav1.ConditionTrue}}},
 	}
 
-	eps, listenerMatched := sub.buildRouteDNSEndpointsForHostname("default", "*.com", parentRefs, parentStatus, true)
+	eps, listenerMatched := sub.buildRouteDNSEndpointsForHostname("default", "*.com", parentRefs, parentStatus, true, nil)
 	assert.Len(t, eps, 0)           // NSX DNS records do not support wildcard names.
 	assert.True(t, listenerMatched) // Listener admission is independent of wildcard DNS generation.
 
-	eps, listenerMatched = sub.buildRouteDNSEndpointsForHostname("default", "a.com", parentRefs, parentStatus, true)
+	eps, listenerMatched = sub.buildRouteDNSEndpointsForHostname("default", "a.com", parentRefs, parentStatus, true, nil)
 	assert.Len(t, eps, 1)
 	assert.True(t, listenerMatched)
 	assert.Equal(t, "a.com", eps[0].DNSName)
@@ -535,7 +597,7 @@ func TestGenericRouteReconciler_buildRouteDNSEndpointsForHostname(t *testing.T) 
 	r.ipCache.put(types.NamespacedName{Namespace: "default", Name: "gw2"}, &gatewayDNSCacheEntry{
 		IPs: extdns.Targets{"2.2.2.2"},
 		AdmissionRows: []extdnssrc.AdmissionHostCacheRow{
-			{Section: "l1", Filter: "*.com"},
+			{Section: "l1", Protocol: gatewayv1.HTTPProtocolType, Filter: "*.com"},
 		},
 	})
 
@@ -545,7 +607,7 @@ func TestGenericRouteReconciler_buildRouteDNSEndpointsForHostname(t *testing.T) 
 		{ParentRef: gwRef2, Conditions: []metav1.Condition{{Type: string(gatewayv1.RouteConditionAccepted), Status: metav1.ConditionTrue}}},
 	}
 
-	eps, listenerMatched = sub.buildRouteDNSEndpointsForHostname("default", "a.com", parentRefsMulti, parentStatusMulti, true)
+	eps, listenerMatched = sub.buildRouteDNSEndpointsForHostname("default", "a.com", parentRefsMulti, parentStatusMulti, true, nil)
 	assert.Len(t, eps, 1)
 	assert.True(t, listenerMatched)
 	assert.Equal(t, "a.com", eps[0].DNSName)
@@ -553,26 +615,26 @@ func TestGenericRouteReconciler_buildRouteDNSEndpointsForHostname(t *testing.T) 
 	assert.Equal(t, "default/gw1,default/gw2", eps[0].Labels[dns.EndpointLabelParentGateway])
 
 	// Test no merge due to allowMultiGatewayTargetMerge = false
-	eps, listenerMatched = sub.buildRouteDNSEndpointsForHostname("default", "a.com", parentRefsMulti, parentStatusMulti, false)
+	eps, listenerMatched = sub.buildRouteDNSEndpointsForHostname("default", "a.com", parentRefsMulti, parentStatusMulti, false, nil)
 	assert.Len(t, eps, 1)
 	assert.True(t, listenerMatched)
 	assert.Equal(t, "a.com", eps[0].DNSName)
 	assert.Equal(t, extdns.Targets{"1.1.1.1"}, eps[0].Targets) // Picks best (default/gw1)
 
 	// Add test for empty targets or no admission match
-	eps, listenerMatched = sub.buildRouteDNSEndpointsForHostname("default", "b.org", parentRefs, parentStatus, true)
+	eps, listenerMatched = sub.buildRouteDNSEndpointsForHostname("default", "b.org", parentRefs, parentStatus, true, nil)
 	assert.Len(t, eps, 0)
 	assert.False(t, listenerMatched)
 
 	// The helper reports listener matching; the caller also checks address availability.
 	r.ipCache.put(types.NamespacedName{Namespace: "default", Name: "gw-no-address"}, &gatewayDNSCacheEntry{
-		AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Section: "l1", Filter: "no-address.com"}},
+		AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Section: "l1", Protocol: gatewayv1.HTTPProtocolType, Filter: "no-address.com"}},
 	})
 	gwRefNoAddress := gatewayv1.ParentReference{Group: &gwGroup, Kind: &gwKind, Name: "gw-no-address"}
 	parentStatusNoAddress := []gatewayv1.RouteParentStatus{
 		{ParentRef: gwRefNoAddress, Conditions: []metav1.Condition{{Type: string(gatewayv1.RouteConditionAccepted), Status: metav1.ConditionTrue}}},
 	}
-	eps, listenerMatched = sub.buildRouteDNSEndpointsForHostname("default", "no-address.com", []gatewayv1.ParentReference{gwRefNoAddress}, parentStatusNoAddress, true)
+	eps, listenerMatched = sub.buildRouteDNSEndpointsForHostname("default", "no-address.com", []gatewayv1.ParentReference{gwRefNoAddress}, parentStatusNoAddress, true, nil)
 	assert.Empty(t, eps)
 	assert.True(t, listenerMatched)
 }
@@ -790,7 +852,7 @@ func TestGenericRouteReconciler_Reconcile(t *testing.T) {
 			setupMock: func(c *mockclient.MockClient, d *mockdns.MockDNSRecordProvider, s *mockgateway.MockStatusUpdater, ipCache *gatewayIPCache, sub *genericRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute]) {
 				ipCache.put(types.NamespacedName{Namespace: "default", Name: "gw1"}, &gatewayDNSCacheEntry{
 					IPs:           extdns.Targets{"1.1.1.1"},
-					AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Filter: "a.com"}},
+					AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Protocol: gatewayv1.HTTPProtocolType, Filter: "a.com"}},
 				})
 				c.EXPECT().Get(gomock.Any(), req.NamespacedName, gomock.Any()).Return(nil).AnyTimes()
 				c.EXPECT().Get(gomock.Any(), types.NamespacedName{Namespace: "default", Name: "default"}, gomock.Any()).Return(apierrors.NewNotFound(schema.GroupResource{}, "default")).Times(1)
@@ -902,7 +964,7 @@ func TestGenericRouteReconciler_PartialValidationRetriesDNSFailure(t *testing.T)
 	r.ipCacheWarmedOnStartup.Store(true)
 	r.ipCache.put(types.NamespacedName{Namespace: "ns", Name: "gw"}, &gatewayDNSCacheEntry{
 		IPs:           extdns.Targets{"192.0.2.1"},
-		AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Filter: ""}},
+		AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Protocol: gatewayv1.HTTPProtocolType, Filter: ""}},
 	})
 	sub := newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, "HTTPRoute", newHTTPRoute, func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })
 	for i := 0; i < 2; i++ {
@@ -1025,14 +1087,14 @@ func TestGenericRouteReconciler_DNSPolicyConditions(t *testing.T) {
 			}
 			r := &GatewayReconciler{Client: c, DNS: d, StatusUpdater: s, ipCache: NewGatewayIPCache()}
 			r.ipCacheWarmedOnStartup.Store(true)
-			entry := &gatewayDNSCacheEntry{AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Filter: tc.listener}}}
+			entry := &gatewayDNSCacheEntry{AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Protocol: gatewayv1.HTTPProtocolType, Filter: tc.listener}}}
 			if !tc.noAddress {
 				entry.IPs = extdns.Targets{"192.0.2.1"}
 			}
 			r.ipCache.put(types.NamespacedName{Namespace: "ns", Name: "gw"}, entry)
 			if tc.secondParent {
 				r.ipCache.put(types.NamespacedName{Namespace: "ns", Name: "gw-no-address"}, &gatewayDNSCacheEntry{
-					AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Filter: "*.other.test"}},
+					AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Protocol: gatewayv1.HTTPProtocolType, Filter: "*.other.test"}},
 				})
 			}
 			sub := newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, "HTTPRoute", newHTTPRoute, func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })
@@ -1101,7 +1163,7 @@ func TestGenericRouteReconciler_StatusUsesProcessedGeneration(t *testing.T) {
 	s.EXPECT().UpdateSuccess(gomock.Any(), gomock.Any(), gomock.Any())
 	r := &GatewayReconciler{Client: c, DNS: d, StatusUpdater: s, ipCache: NewGatewayIPCache()}
 	r.ipCacheWarmedOnStartup.Store(true)
-	r.ipCache.put(types.NamespacedName{Namespace: "ns", Name: "gw"}, &gatewayDNSCacheEntry{IPs: extdns.Targets{"192.0.2.1"}, AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Filter: "*.example.com"}}})
+	r.ipCache.put(types.NamespacedName{Namespace: "ns", Name: "gw"}, &gatewayDNSCacheEntry{IPs: extdns.Targets{"192.0.2.1"}, AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Protocol: gatewayv1.HTTPProtocolType, Filter: "*.example.com"}}})
 	sub := newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, "HTTPRoute", newHTTPRoute, func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })
 	_, err := sub.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)})
 	assert.NoError(t, err)

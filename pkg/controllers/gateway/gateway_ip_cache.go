@@ -6,6 +6,7 @@ package gateway
 import (
 	"cmp"
 	"hash/fnv"
+	"reflect"
 	"slices"
 	"sync"
 
@@ -32,7 +33,13 @@ func sortAdmissionRowsForCompare(rows []extdnssrc.AdmissionHostCacheRow) []extdn
 		if c := cmp.Compare(string(a.Section), string(b.Section)); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.Filter, b.Filter)
+		if c := cmp.Compare(a.Filter, b.Filter); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Port, b.Port); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Protocol, b.Protocol)
 	})
 	return out
 }
@@ -49,7 +56,7 @@ func gatewayDNSCacheEntryEqual(a, b *gatewayDNSCacheEntry) bool {
 	if !slices.Equal(ai, bi) {
 		return false
 	}
-	return slices.Equal(sortAdmissionRowsForCompare(a.AdmissionRows), sortAdmissionRowsForCompare(b.AdmissionRows))
+	return reflect.DeepEqual(sortAdmissionRowsForCompare(a.AdmissionRows), sortAdmissionRowsForCompare(b.AdmissionRows))
 }
 
 // gatewayDNSCacheEntry holds resolved data for Route DNS reconcilers (IPs + structured listener admission).

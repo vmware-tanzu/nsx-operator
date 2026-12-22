@@ -55,11 +55,28 @@ func TestPredicateFuncsRouteDNS(t *testing.T) {
 		{"update-unchanged", func(t *testing.T) {
 			assert.False(t, p.Update(event.UpdateEvent{ObjectOld: httpObj1, ObjectNew: httpObj1}))
 		}},
+		{"update-parent-port", func(t *testing.T) {
+			oldPort, newPort := gatewayv1.PortNumber(80), gatewayv1.PortNumber(8080)
+			oldRoute := &gatewayv1.HTTPRoute{Spec: gatewayv1.HTTPRouteSpec{CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gw", Port: &oldPort}}}}}
+			newRoute := oldRoute.DeepCopy()
+			newRoute.Spec.ParentRefs[0].Port = &newPort
+			assert.True(t, p.Update(event.UpdateEvent{ObjectOld: oldRoute, ObjectNew: newRoute}))
+		}},
 		{"delete", func(t *testing.T) { assert.True(t, p.Delete(event.DeleteEvent{Object: httpObj1})) }},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, tc.run)
 	}
+}
+
+func TestPredicateNamespaceLabelsChanged(t *testing.T) {
+	p := predicateNamespaceLabelsChanged()
+	oldNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps", Labels: map[string]string{"team": "a"}}}
+	newNS := oldNS.DeepCopy()
+	assert.False(t, p.Update(event.UpdateEvent{ObjectOld: oldNS, ObjectNew: newNS}))
+	newNS.Labels["team"] = "b"
+	assert.True(t, p.Update(event.UpdateEvent{ObjectOld: oldNS, ObjectNew: newNS}))
+	assert.False(t, p.Create(event.CreateEvent{Object: newNS}))
 }
 
 func TestPredicateNetworkInfoAllowedDNSRecordDomainsChanged(t *testing.T) {

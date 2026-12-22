@@ -1,11 +1,15 @@
 /* Copyright © 2026 Broadcom, Inc. All Rights Reserved.
    SPDX-License-Identifier: Apache-2.0 */
 
+// Portions Copyright 2021-2026 The Kubernetes Authors.
+
 package source
 
 import (
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
@@ -18,6 +22,9 @@ type AdmissionHostCacheRow struct {
 	ListenerSet     types.NamespacedName
 	Section         gatewayv1.SectionName
 	Filter          string
+	Port            gatewayv1.PortNumber
+	Protocol        gatewayv1.ProtocolType
+	AllowedRoutes   *gatewayv1.AllowedRoutes
 }
 
 func admissionFilterStringForHostname(h *gatewayv1.Hostname) (string, bool) {
@@ -46,7 +53,7 @@ func BuildAdmissionHostCacheRows(gw *gatewayv1.Gateway, listenerSets []gatewayv1
 		if !ok {
 			continue
 		}
-		out = append(out, AdmissionHostCacheRow{Section: l.Name, Filter: f})
+		out = append(out, AdmissionHostCacheRow{Section: l.Name, Filter: f, Port: l.Port, Protocol: l.Protocol, AllowedRoutes: l.AllowedRoutes.DeepCopy()})
 	}
 	for lsIdx := range listenerSets {
 		ls := &listenerSets[lsIdx]
@@ -62,6 +69,9 @@ func BuildAdmissionHostCacheRows(gw *gatewayv1.Gateway, listenerSets []gatewayv1
 				ListenerSet:     lsNN,
 				Section:         e.Name,
 				Filter:          f,
+				Port:            e.Port,
+				Protocol:        e.Protocol,
+				AllowedRoutes:   e.AllowedRoutes.DeepCopy(),
 			})
 		}
 	}
@@ -77,20 +87,23 @@ func parentRefSectionName(ref *gatewayv1.ParentReference) gatewayv1.SectionName 
 }
 
 // AdmissionHostnameFiltersForRouteParentFromRows returns admission hostname filters for ref using precomputed rows.
-func AdmissionHostnameFiltersForRouteParentFromRows(rows []AdmissionHostCacheRow, ref *gatewayv1.ParentReference, routeNamespace string) []string {
+func AdmissionHostnameFiltersForRouteParentFromRows(rows []AdmissionHostCacheRow, ref *gatewayv1.ParentReference, routeNamespace, routeKind string, namespaceLabels map[string]string) []string {
 	if ref == nil {
 		return nil
 	}
 	section := parentRefSectionName(ref)
 	seen := make(map[string]struct{})
 	var out []string
-	if _, ok := GatewayNamespacedNameFromParentRef(ref, routeNamespace); ok {
+	if gwNN, ok := GatewayNamespacedNameFromParentRef(ref, routeNamespace); ok {
 		for i := range rows {
 			row := rows[i]
 			if row.FromListenerSet {
 				continue
 			}
 			if section != "" && row.Section != section {
+				continue
+			}
+			if !listenerMatchesRoute(row, ref, gwNN.Namespace, routeNamespace, routeKind, namespaceLabels) {
 				continue
 			}
 			out = appendAdmissionHostnameFilterString(row.Filter, seen, out)
@@ -109,11 +122,83 @@ func AdmissionHostnameFiltersForRouteParentFromRows(rows []AdmissionHostCacheRow
 			if section != "" && row.Section != section {
 				continue
 			}
+			if !listenerMatchesRoute(row, ref, lsNN.Namespace, routeNamespace, routeKind, namespaceLabels) {
+				continue
+			}
 			out = appendAdmissionHostnameFilterString(row.Filter, seen, out)
 		}
 		return out
 	}
 	return nil
+}
+
+// listenerMatchesRoute follows external-dns gateway.go's protocol and parentRef port checks.
+func listenerMatchesRoute(row AdmissionHostCacheRow, ref *gatewayv1.ParentReference, ownerNamespace, routeNamespace, kind string, namespaceLabels map[string]string) bool {
+	if ref.Port != nil && *ref.Port != row.Port {
+		return false
+	}
+	var protocol gatewayv1.ProtocolType
+	switch kind {
+	case "HTTPRoute", "GRPCRoute":
+		protocol = gatewayv1.HTTPProtocolType
+	case "TLSRoute":
+		protocol = gatewayv1.TLSProtocolType
+	default:
+		return false
+	}
+	if !gwProtocolMatches(protocol, row.Protocol) {
+		return false
+	}
+	return routeAllowed(row, ownerNamespace, routeNamespace, kind, namespaceLabels)
+}
+
+// routeAllowed is adapted from upstream external-dns gateway.go routeIsAllowed.
+func routeAllowed(row AdmissionHostCacheRow, ownerNamespace, routeNamespace, kind string, namespaceLabels map[string]string) bool {
+	allow := row.AllowedRoutes
+	from := gatewayv1.NamespacesFromSame
+	if allow != nil && allow.Namespaces != nil && allow.Namespaces.From != nil {
+		from = *allow.Namespaces.From
+	}
+	switch from {
+	case gatewayv1.NamespacesFromSame:
+		if ownerNamespace != routeNamespace {
+			return false
+		}
+	case gatewayv1.NamespacesFromAll:
+	case gatewayv1.NamespacesFromSelector:
+		if namespaceLabels == nil || allow.Namespaces.Selector == nil {
+			return false
+		}
+		selector, err := metav1.LabelSelectorAsSelector(allow.Namespaces.Selector)
+		if err != nil || !selector.Matches(labels.Set(namespaceLabels)) {
+			return false
+		}
+	default:
+		return false
+	}
+	if allow == nil || len(allow.Kinds) == 0 {
+		return true
+	}
+	for _, k := range allow.Kinds {
+		if string(k.Kind) == kind && (k.Group == nil || string(*k.Group) == gatewayv1.GroupName) {
+			return true
+		}
+	}
+	return false
+}
+
+// gwProtocolMatches is adapted from upstream external-dns/source/gateway.go.
+func gwProtocolMatches(a, b gatewayv1.ProtocolType) bool {
+	if a == gatewayv1.HTTPSProtocolType {
+		a = gatewayv1.HTTPProtocolType
+	}
+	if b == gatewayv1.HTTPSProtocolType {
+		b = gatewayv1.HTTPProtocolType
+	}
+	if a == gatewayv1.TCPProtocolType && b == gatewayv1.TLSProtocolType {
+		b = gatewayv1.TCPProtocolType
+	}
+	return a == b
 }
 
 func appendAdmissionHostnameFilterString(s string, seen map[string]struct{}, out []string) []string {

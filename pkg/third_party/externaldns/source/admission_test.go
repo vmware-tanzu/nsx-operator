@@ -77,44 +77,112 @@ func TestBuildAdmissionHostCacheRows(t *testing.T) {
 
 func TestAdmissionHostnameFiltersForRouteParentFromRows(t *testing.T) {
 	rows := []AdmissionHostCacheRow{
-		{FromListenerSet: false, Section: "l1", Filter: "foo.com"},
-		{FromListenerSet: true, ListenerSet: types.NamespacedName{Namespace: "ns1", Name: "ls1"}, Section: "l2", Filter: "bar.com"},
-		{FromListenerSet: true, ListenerSet: types.NamespacedName{Namespace: "ns1", Name: "ls1"}, Section: "l2", Filter: "bar.com"}, // duplicate
+		{FromListenerSet: false, Section: "l1", Protocol: gatewayv1.HTTPProtocolType, Filter: "foo.com"},
+		{FromListenerSet: true, ListenerSet: types.NamespacedName{Namespace: "ns1", Name: "ls1"}, Section: "l2", Protocol: gatewayv1.HTTPProtocolType, Filter: "bar.com"},
+		{FromListenerSet: true, ListenerSet: types.NamespacedName{Namespace: "ns1", Name: "ls1"}, Section: "l2", Protocol: gatewayv1.HTTPProtocolType, Filter: "bar.com"}, // duplicate
 	}
 	gwGroup := gatewayv1.Group(gatewayv1.GroupName)
 	gwKind := gatewayv1.Kind("Gateway")
 	lsKind := gatewayv1.Kind("ListenerSet")
 
 	refGW := &gatewayv1.ParentReference{Group: &gwGroup, Kind: &gwKind, Name: "gw1"}
-	assert.Equal(t, []string{"foo.com"}, AdmissionHostnameFiltersForRouteParentFromRows(rows, refGW, "ns1"))
+	assert.Equal(t, []string{"foo.com"}, AdmissionHostnameFiltersForRouteParentFromRows(rows, refGW, "ns1", "HTTPRoute", nil))
 
 	refLS := &gatewayv1.ParentReference{Group: &gwGroup, Kind: &lsKind, Name: "ls1"}
-	assert.Equal(t, []string{"bar.com"}, AdmissionHostnameFiltersForRouteParentFromRows(rows, refLS, "ns1"))
+	assert.Equal(t, []string{"bar.com"}, AdmissionHostnameFiltersForRouteParentFromRows(rows, refLS, "ns1", "HTTPRoute", nil))
 
 	// test with nil ref
-	assert.Nil(t, AdmissionHostnameFiltersForRouteParentFromRows(rows, nil, "ns1"))
+	assert.Nil(t, AdmissionHostnameFiltersForRouteParentFromRows(rows, nil, "ns1", "HTTPRoute", nil))
 
 	// test with section name
 	secName := gatewayv1.SectionName("l1")
 	refGWWithSec := &gatewayv1.ParentReference{Group: &gwGroup, Kind: &gwKind, Name: "gw1", SectionName: &secName}
-	assert.Equal(t, []string{"foo.com"}, AdmissionHostnameFiltersForRouteParentFromRows(rows, refGWWithSec, "ns1"))
+	assert.Equal(t, []string{"foo.com"}, AdmissionHostnameFiltersForRouteParentFromRows(rows, refGWWithSec, "ns1", "HTTPRoute", nil))
 
 	secNameEmpty := gatewayv1.SectionName("")
 	refGWWithEmptySec := &gatewayv1.ParentReference{Group: &gwGroup, Kind: &gwKind, Name: "gw1", SectionName: &secNameEmpty}
-	assert.Equal(t, []string{"foo.com"}, AdmissionHostnameFiltersForRouteParentFromRows(rows, refGWWithEmptySec, "ns1"))
+	assert.Equal(t, []string{"foo.com"}, AdmissionHostnameFiltersForRouteParentFromRows(rows, refGWWithEmptySec, "ns1", "HTTPRoute", nil))
 
 	secNameMismatch := gatewayv1.SectionName("nomatch")
 	refGWWithSecMismatch := &gatewayv1.ParentReference{Group: &gwGroup, Kind: &gwKind, Name: "gw1", SectionName: &secNameMismatch}
-	assert.Empty(t, AdmissionHostnameFiltersForRouteParentFromRows(rows, refGWWithSecMismatch, "ns1"))
+	assert.Empty(t, AdmissionHostnameFiltersForRouteParentFromRows(rows, refGWWithSecMismatch, "ns1", "HTTPRoute", nil))
 
 	// test with mismatching listener set name
 	refLSMismatch := &gatewayv1.ParentReference{Group: &gwGroup, Kind: &lsKind, Name: "ls2"}
-	assert.Empty(t, AdmissionHostnameFiltersForRouteParentFromRows(rows, refLSMismatch, "ns1"))
+	assert.Empty(t, AdmissionHostnameFiltersForRouteParentFromRows(rows, refLSMismatch, "ns1", "HTTPRoute", nil))
 
 	// test with unknown kind
 	unknownKind := gatewayv1.Kind("Unknown")
 	refUnknown := &gatewayv1.ParentReference{Group: &gwGroup, Kind: &unknownKind, Name: "unknown"}
-	assert.Nil(t, AdmissionHostnameFiltersForRouteParentFromRows(rows, refUnknown, "ns1"))
+	assert.Nil(t, AdmissionHostnameFiltersForRouteParentFromRows(rows, refUnknown, "ns1", "HTTPRoute", nil))
+}
+
+func TestAdmissionFiltersMatchPortAndProtocol(t *testing.T) {
+	gw := &gatewayv1.Gateway{Spec: gatewayv1.GatewaySpec{Listeners: []gatewayv1.Listener{
+		{Name: "http-80", Port: 80, Protocol: gatewayv1.HTTPProtocolType, Hostname: ptr(gatewayv1.Hostname("p80.example.com"))},
+		{Name: "http-8080", Port: 8080, Protocol: gatewayv1.HTTPProtocolType, Hostname: ptr(gatewayv1.Hostname("p8080.example.com"))},
+		{Name: "tls-8443", Port: 8443, Protocol: gatewayv1.TLSProtocolType, Hostname: ptr(gatewayv1.Hostname("tls.example.com"))},
+		{Name: "tls-80", Port: 80, Protocol: gatewayv1.TLSProtocolType, Hostname: ptr(gatewayv1.Hostname("tls80.example.com"))},
+	}}}
+	rows := BuildAdmissionHostCacheRows(gw, nil)
+	for _, tc := range []struct {
+		name    string
+		kind    string
+		port    *gatewayv1.PortNumber
+		section *gatewayv1.SectionName
+		want    []string
+	}{
+		{"http port 80", "HTTPRoute", ptr(gatewayv1.PortNumber(80)), nil, []string{"p80.example.com"}},
+		{"grpc without port", "GRPCRoute", nil, nil, []string{"p80.example.com", "p8080.example.com"}},
+		{"tls", "TLSRoute", nil, nil, []string{"tls.example.com", "tls80.example.com"}},
+		{"port and section both match", "HTTPRoute", ptr(gatewayv1.PortNumber(80)), ptr(gatewayv1.SectionName("http-80")), []string{"p80.example.com"}},
+		{"port and section conflict", "HTTPRoute", ptr(gatewayv1.PortNumber(80)), ptr(gatewayv1.SectionName("http-8080")), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := &gatewayv1.ParentReference{Name: "gw", Port: tc.port, SectionName: tc.section}
+			assert.Equal(t, tc.want, AdmissionHostnameFiltersForRouteParentFromRows(rows, ref, "ns", tc.kind, nil))
+		})
+	}
+}
+
+func TestAdmissionFiltersAllowedRoutes(t *testing.T) {
+	selector := &metav1.LabelSelector{MatchLabels: map[string]string{"team": "network"}}
+	all, selected := gatewayv1.NamespacesFromAll, gatewayv1.NamespacesFromSelector
+	group := gatewayv1.Group(gatewayv1.GroupName)
+	wrongGroup := gatewayv1.Group("")
+	cases := []struct {
+		name    string
+		owner   string
+		allowed *gatewayv1.AllowedRoutes
+		labels  map[string]string
+		want    bool
+	}{
+		{"default same namespace", "apps", nil, nil, true},
+		{"default denies other namespace", "infra", nil, nil, false},
+		{"all allows other namespace", "infra", &gatewayv1.AllowedRoutes{Namespaces: &gatewayv1.RouteNamespaces{From: &all}}, nil, true},
+		{"selector matches", "infra", &gatewayv1.AllowedRoutes{Namespaces: &gatewayv1.RouteNamespaces{From: &selected, Selector: selector}}, map[string]string{"team": "network"}, true},
+		{"selector does not match", "infra", &gatewayv1.AllowedRoutes{Namespaces: &gatewayv1.RouteNamespaces{From: &selected, Selector: selector}}, map[string]string{"team": "other"}, false},
+		{"missing selector", "infra", &gatewayv1.AllowedRoutes{Namespaces: &gatewayv1.RouteNamespaces{From: &selected}}, map[string]string{}, false},
+		{"matching kind", "apps", &gatewayv1.AllowedRoutes{Kinds: []gatewayv1.RouteGroupKind{{Group: &group, Kind: "HTTPRoute"}}}, nil, true},
+		{"wrong kind", "apps", &gatewayv1.AllowedRoutes{Kinds: []gatewayv1.RouteGroupKind{{Kind: "GRPCRoute"}}}, nil, false},
+		{"wrong group", "apps", &gatewayv1.AllowedRoutes{Kinds: []gatewayv1.RouteGroupKind{{Group: &wrongGroup, Kind: "HTTPRoute"}}}, nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := &gatewayv1.ParentReference{Name: "gw", Namespace: ptr(gatewayv1.Namespace(tc.owner))}
+			rows := []AdmissionHostCacheRow{{Protocol: gatewayv1.HTTPProtocolType, Filter: "app.example.com", AllowedRoutes: tc.allowed}}
+			got := AdmissionHostnameFiltersForRouteParentFromRows(rows, ref, "apps", "HTTPRoute", tc.labels)
+			assert.Equal(t, tc.want, len(got) == 1)
+		})
+	}
+	t.Run("ListenerSet uses its own namespace", func(t *testing.T) {
+		kind := gatewayv1.Kind("ListenerSet")
+		ref := &gatewayv1.ParentReference{Name: "ls", Kind: &kind, Namespace: ptr(gatewayv1.Namespace("infra"))}
+		rows := []AdmissionHostCacheRow{{FromListenerSet: true, ListenerSet: types.NamespacedName{Namespace: "infra", Name: "ls"}, Protocol: gatewayv1.HTTPProtocolType, Filter: "app.example.com"}}
+		assert.Empty(t, AdmissionHostnameFiltersForRouteParentFromRows(rows, ref, "apps", "HTTPRoute", nil))
+		rows[0].AllowedRoutes = &gatewayv1.AllowedRoutes{Namespaces: &gatewayv1.RouteNamespaces{From: &all}}
+		assert.Equal(t, []string{"app.example.com"}, AdmissionHostnameFiltersForRouteParentFromRows(rows, ref, "apps", "HTTPRoute", nil))
+	})
 }
 
 func TestRouteHostnamesMatchingAdmission(t *testing.T) {

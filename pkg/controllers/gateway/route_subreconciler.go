@@ -6,18 +6,21 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -122,7 +125,7 @@ func (r *genericRouteReconciler[PT, T, PI]) Reconcile(ctx context.Context, req c
 	}
 
 	observedGeneration := route.GetGeneration()
-	batch, hostnameCondition, err := r.buildRouteDNSMergedEndpoints(wrapper)
+	batch, hostnameCondition, err := r.buildRouteDNSMergedEndpoints(ctx, wrapper)
 	if err != nil {
 		var zoneValErr *dns.DNSZoneValidationError
 		if errors.As(err, &zoneValErr) {
@@ -183,12 +186,12 @@ func (r *genericRouteReconciler[PT, T, PI]) Reconcile(ctx context.Context, req c
 }
 
 // buildRouteDNSMergedEndpoints builds owner-scoped Route DNS rows (Gateway or ListenerSet→root Gateway, same rules as aggregation).
-func (r *genericRouteReconciler[PT, T, PI]) buildRouteDNSMergedEndpoints(route PT) (*dns.AggregatedDNSEndpoints, *metav1.Condition, error) {
+func (r *genericRouteReconciler[PT, T, PI]) buildRouteDNSMergedEndpoints(ctx context.Context, route PT) (*dns.AggregatedDNSEndpoints, *metav1.Condition, error) {
 	owner := route.GetResourceRef()
 	if owner == nil {
 		return nil, nil, nil
 	}
-	rows, _, admission, err := r.buildRouteDNSEndpointsForAggregation(route.GetNamespace(), owner, route.GetParentRefs(), route.GetRouteParentStatus(), route.GetObjectMeta(), route.GetSpecHostnames())
+	rows, _, admission, err := r.buildRouteDNSEndpointsForAggregation(ctx, route.GetNamespace(), owner, route.GetParentRefs(), route.GetRouteParentStatus(), route.GetObjectMeta(), route.GetSpecHostnames())
 	hostnameCondition := buildRouteHostnameAcceptedCondition(admission)
 	if len(rows) == 0 {
 		return nil, hostnameCondition, err
@@ -385,7 +388,7 @@ func (r *genericRouteReconciler[PT, T, PI]) distinctAcceptedRootGatewayNNs(route
 
 // inferRouteDNSHostnamesFromAcceptedParents fills hostnames from listener admission.
 func (r *genericRouteReconciler[PT, T, PI]) inferRouteDNSHostnamesFromAcceptedParents(routeNS string, parentRefs []gatewayv1.ParentReference,
-	parentStatus []gatewayv1.RouteParentStatus) []string {
+	parentStatus []gatewayv1.RouteParentStatus, namespaceLabels map[string]string) []string {
 	seen := sets.New[string]()
 	for i := range parentRefs {
 		ref := parentRefs[i]
@@ -403,7 +406,7 @@ func (r *genericRouteReconciler[PT, T, PI]) inferRouteDNSHostnamesFromAcceptedPa
 		if !ok {
 			continue
 		}
-		filters := extdnssrc.AdmissionHostnameFiltersForRouteParentFromRows(ent.AdmissionRows, &ref, routeNS)
+		filters := extdnssrc.AdmissionHostnameFiltersForRouteParentFromRows(ent.AdmissionRows, &ref, routeNS, r.kind, namespaceLabels)
 		inh := extdnssrc.RouteHostnamesMatchingAdmission(filters, []string{""})
 		seen.Insert(inh...)
 	}
@@ -448,7 +451,7 @@ func buildRouteHostnameAcceptedCondition(result routeHostnameAdmissionResult) *m
 // buildRouteDNSEndpointsForHostname returns DNS endpoints and whether h matches a parent listener.
 func (r *genericRouteReconciler[PT, T, PI]) buildRouteDNSEndpointsForHostname(routeNS, h string,
 	parentRefs []gatewayv1.ParentReference, parentStatus []gatewayv1.RouteParentStatus,
-	allowMultiGatewayTargetMerge bool) ([]*extdns.Endpoint, bool) {
+	allowMultiGatewayTargetMerge bool, namespaceLabels map[string]string) ([]*extdns.Endpoint, bool) {
 	wildcardDNSName := strings.HasPrefix(h, "*.")
 	var matches []parentGatewayMatch
 	listenerMatched := false
@@ -468,7 +471,7 @@ func (r *genericRouteReconciler[PT, T, PI]) buildRouteDNSEndpointsForHostname(ro
 		if !ok {
 			continue
 		}
-		filters := extdnssrc.AdmissionHostnameFiltersForRouteParentFromRows(ent.AdmissionRows, &ref, routeNS)
+		filters := extdnssrc.AdmissionHostnameFiltersForRouteParentFromRows(ent.AdmissionRows, &ref, routeNS, r.kind, namespaceLabels)
 		f, okMatch := extdnssrc.BestMatchingAdmissionFilter(filters, h)
 		if !okMatch {
 			continue
@@ -520,7 +523,7 @@ func (r *genericRouteReconciler[PT, T, PI]) buildRouteDNSEndpointsForHostname(ro
 }
 
 // buildRouteDNSEndpointsForAggregation builds validated EndpointRows for a Route (hostnames → endpoints → ValidateEndpointsByZone).
-func (r *genericRouteReconciler[PT, T, PI]) buildRouteDNSEndpointsForAggregation(routeNS string, owner *dns.ResourceRef, parentRefs []gatewayv1.ParentReference,
+func (r *genericRouteReconciler[PT, T, PI]) buildRouteDNSEndpointsForAggregation(ctx context.Context, routeNS string, owner *dns.ResourceRef, parentRefs []gatewayv1.ParentReference,
 	parentStatus []gatewayv1.RouteParentStatus, objMeta *metav1.ObjectMeta,
 	specHostnames []gatewayv1.Hostname) ([]dns.EndpointRow, map[string]string, routeHostnameAdmissionResult, error) {
 	distinctGWs := r.distinctAcceptedRootGatewayNNs(routeNS, parentRefs, parentStatus)
@@ -537,6 +540,31 @@ func (r *genericRouteReconciler[PT, T, PI]) buildRouteDNSEndpointsForAggregation
 		return nil, nil, admission, nil // no accepted parent Gateway can be resolved
 	}
 
+	var namespaceLabels map[string]string
+	for _, gwNN := range distinctGWs {
+		entry, ok := r.ipCache.get(gwNN)
+		if !ok {
+			continue
+		}
+		for _, row := range entry.AdmissionRows {
+			allow := row.AllowedRoutes
+			if allow != nil && allow.Namespaces != nil && allow.Namespaces.From != nil && *allow.Namespaces.From == gatewayv1.NamespacesFromSelector {
+				ns := &corev1.Namespace{}
+				if err := r.client.Get(ctx, types.NamespacedName{Name: routeNS}, ns); err != nil {
+					return nil, nil, admission, fmt.Errorf("getting Route namespace %s for listener selector: %w", routeNS, err)
+				}
+				namespaceLabels = ns.Labels
+				if namespaceLabels == nil {
+					namespaceLabels = map[string]string{}
+				}
+				break
+			}
+		}
+		if namespaceLabels != nil {
+			break
+		}
+	}
+
 	allowMultiGatewayTargetMerge := len(distinctGWs) >= 2
 
 	desiredHostnames := extdnssrc.RouteHostnames(
@@ -548,7 +576,7 @@ func (r *genericRouteReconciler[PT, T, PI]) buildRouteDNSEndpointsForAggregation
 	if len(desiredHostnames) > 0 {
 		uniqHostnames = append([]string(nil), desiredHostnames...)
 	} else if extdnssrc.RouteHostnameInferenceAllowed(objMeta.GetAnnotations()) {
-		inferredHostnames := r.inferRouteDNSHostnamesFromAcceptedParents(routeNS, parentRefs, parentStatus)
+		inferredHostnames := r.inferRouteDNSHostnamesFromAcceptedParents(routeNS, parentRefs, parentStatus, namespaceLabels)
 		uniqHostnames = append(uniqHostnames, inferredHostnames...)
 	}
 
@@ -558,7 +586,7 @@ func (r *genericRouteReconciler[PT, T, PI]) buildRouteDNSEndpointsForAggregation
 
 	var eps []*extdns.Endpoint
 	for _, h := range uniqHostnames {
-		hostnameEndpoints, listenerMatched := r.buildRouteDNSEndpointsForHostname(routeNS, h, parentRefs, parentStatus, allowMultiGatewayTargetMerge)
+		hostnameEndpoints, listenerMatched := r.buildRouteDNSEndpointsForHostname(routeNS, h, parentRefs, parentStatus, allowMultiGatewayTargetMerge, namespaceLabels)
 		eps = append(eps, hostnameEndpoints...)
 		wildcard := strings.HasPrefix(h, "*.")
 		admission.unsupportedWildcard = admission.unsupportedWildcard || (listenerMatched && wildcard)
@@ -679,6 +707,11 @@ func (r *genericRouteReconciler[PT, T, PI]) registerWatcher(mgr ctrl.Manager, op
 		return err
 	}
 	b.Watches(&v1alpha1.NetworkInfo{}, dnsWatch, builder.WithPredicates(predicateNetworkInfoAllowedDNSRecordDomainsChanged()))
+	namespaceWatch := handler.Funcs{UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+		obj := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Namespace: e.ObjectNew.GetName()}}
+		dnsWatch.Update(ctx, event.UpdateEvent{ObjectNew: obj}, q)
+	}}
+	b.Watches(&corev1.Namespace{}, namespaceWatch, builder.WithPredicates(predicateNamespaceLabelsChanged()))
 
 	return b.Complete(r)
 }
