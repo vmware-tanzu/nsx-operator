@@ -5,19 +5,44 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/dns"
 )
+
+type gatewayGarbageCollector struct {
+	interval time.Duration
+	collect  func(context.Context) error
+}
+
+func (*gatewayGarbageCollector) NeedLeaderElection() bool { return true }
+
+func (gc *gatewayGarbageCollector) Start(ctx context.Context) error {
+	ticker := time.NewTicker(gc.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err := gc.collect(ctx); err != nil && ctx.Err() == nil {
+				log.Error(err, "Gateway garbage collection failed")
+			}
+		}
+	}
+}
 
 // gcListExistingOwners returns API-present owner NNs per kind; disabled kinds get empty sets so GC clears stale rows.
 func gcListExistingOwners(ctx context.Context, c client.Client, r *GatewayReconciler) (map[string]sets.Set[types.NamespacedName], error) {
@@ -41,7 +66,7 @@ func gcListExistingOwners(ctx context.Context, c client.Client, r *GatewayReconc
 	return existing, nil
 }
 
-// gcOwnerMissingDNSRecords deletes store rows whose owner object is gone (per enabled kinds + Gateway set).
+// gcOwnerMissingDNSRecords collects owners absent from the current Kubernetes snapshot.
 func gcOwnerMissingDNSRecords(ctx context.Context, r *GatewayReconciler, gatewayCRSet sets.Set[types.NamespacedName], deleted map[string]sets.Set[types.NamespacedName]) error {
 	ownersByKind := r.DNS.ListRecordOwnerResource()
 	contributorsByKind := r.DNS.ListRecordContributors()
@@ -56,46 +81,54 @@ func gcOwnerMissingDNSRecords(ctx context.Context, r *GatewayReconciler, gateway
 			if !ok {
 				continue
 			}
+			stale := owners.Difference(existing)
+			if len(stale) == 0 {
+				continue
+			}
 			if deleted[kind] == nil {
 				deleted[kind] = sets.New[types.NamespacedName]()
 			}
-			for nn := range owners.Difference(existing) {
+			for nn := range stale {
 				deleted[kind].Insert(nn)
 			}
 		}
 	}
 
-	// Remove stale contributions before primary owners can promote them.
-	for kind, contributors := range contributorsByKind {
-		apiSet, ok := existingByKind[kind]
-		if !ok {
-			continue
-		}
-		for nn := range contributors {
-			if apiSet.Has(nn) {
-				continue
-			}
-			if _, err := r.DNS.DeleteContributionsByOwnerNN(ctx, kind, nn.Namespace, nn.Name); err != nil {
-				return err
-			}
-		}
-	}
-
-	for kind, cachedOwners := range ownersByKind {
-		apiSet, ok := existingByKind[kind]
-		if !ok {
-			continue
-		}
-		for nn := range cachedOwners {
-			if apiSet.Has(nn) {
-				continue
-			}
-			if _, err := r.DNS.DeleteRecordByOwnerNN(ctx, kind, nn.Namespace, nn.Name); err != nil {
-				return err
-			}
-		}
-	}
 	return nil
+}
+
+func (r *GatewayReconciler) cleanupUnregisteredRouteKinds(ctx context.Context, deleted map[string]sets.Set[types.NamespacedName]) error {
+	registered := sets.New[string](dns.ResourceKindGateway)
+	for _, rr := range r.apiResources.routeReconcilers {
+		registered.Insert(rr.getKind())
+	}
+	var cleanupErrors []error
+	// Process all contributions first, including across different Route kinds.
+	for kind, owners := range deleted {
+		if registered.Has(kind) {
+			continue
+		}
+		for nn := range owners {
+			if _, err := r.DNS.DeleteContributionsByOwnerNN(ctx, kind, nn.Namespace, nn.Name); err != nil {
+				cleanupErrors = append(cleanupErrors, fmt.Errorf("remove %s %s contributions: %w", kind, nn, err))
+			}
+		}
+	}
+	// Keep primary owners until all stale contributions have been removed.
+	if len(cleanupErrors) > 0 {
+		return errors.Join(cleanupErrors...)
+	}
+	for kind, owners := range deleted {
+		if registered.Has(kind) {
+			continue
+		}
+		for nn := range owners {
+			if _, err := r.DNS.DeleteRecordByOwnerNN(ctx, kind, nn.Namespace, nn.Name); err != nil {
+				cleanupErrors = append(cleanupErrors, fmt.Errorf("remove %s %s records: %w", kind, nn, err))
+			}
+		}
+	}
+	return errors.Join(cleanupErrors...)
 }
 
 func (r *GatewayReconciler) CollectGarbage(ctx context.Context) error {
@@ -103,12 +136,6 @@ func (r *GatewayReconciler) CollectGarbage(ctx context.Context) error {
 		return nil
 	}
 	deleted := make(map[string]sets.Set[types.NamespacedName])
-	defer func() {
-		if len(deleted) == 0 {
-			return
-		}
-		r.scheduleGCReconcile(ctx, deleted, time.After(10*time.Second))
-	}()
 	gwList := &gatewayv1.GatewayList{}
 	if err := r.Client.List(ctx, gwList); err != nil {
 		log.Error(err, "failed to list K8s Gateways CR for gateway GC")
@@ -130,55 +157,29 @@ func (r *GatewayReconciler) CollectGarbage(ctx context.Context) error {
 	}
 	log.Debug("Gateway CollectGarbage started", "cachedGateways", len(cachedGatewaySet), "listenerSet", r.apiResources.listenerSetEnabled)
 
-	var errList []error
 	if err := gcOwnerMissingDNSRecords(ctx, r, validGatewayCRSet, deleted); err != nil {
-		log.Error(err, "Failed to GC DNS records whose K8s owners are missing")
-		errList = append(errList, err)
+		return err
 	}
-
-	for elem := range staleGateways {
-		gwStub := &gatewayv1.Gateway{
-			ObjectMeta: metav1.ObjectMeta{Namespace: elem.Namespace, Name: elem.Name},
-		}
-		req := ctrl.Request{NamespacedName: elem}
-		if _, err := r.clearGatewayDNSRecordsAndCache(ctx, gwStub, req, "GC stale Gateway in DNS store"); err != nil {
-			log.Error(err, "Failed to delete DNS records for stale Gateway", "Gateway", elem.String())
-			errList = append(errList, err)
-		}
-	}
-
-	if len(errList) > 0 {
-		return fmt.Errorf("errors found in K8s Gateway garbage collection: %s", errList)
-	}
-	return nil
+	enqueueErr := r.enqueueGCReconcile(ctx, deleted)
+	cleanupErr := r.cleanupUnregisteredRouteKinds(ctx, deleted)
+	return errors.Join(enqueueErr, cleanupErr)
 }
 
-func (r *GatewayReconciler) scheduleGCReconcile(ctx context.Context, deleted map[string]sets.Set[types.NamespacedName], after <-chan time.Time) {
-	go func() {
-		select {
-		case <-after:
-			r.enqueueGCReconcile(ctx, deleted)
-		case <-ctx.Done():
-		}
-	}()
-}
-
-func (r *GatewayReconciler) enqueueGCReconcile(ctx context.Context, deleted map[string]sets.Set[types.NamespacedName]) {
+func (r *GatewayReconciler) enqueueGCReconcile(ctx context.Context, deleted map[string]sets.Set[types.NamespacedName]) error {
 	for nn := range deleted[dns.ResourceKindGateway] {
 		gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: nn.Namespace, Name: nn.Name}}
 		select {
 		case r.gatewayResyncCh <- event.GenericEvent{Object: gw}:
 		case <-ctx.Done():
-			log.Error(ctx.Err(), "Failed to enqueue Gateway after garbage collection", "Gateway", nn)
-			return
+			return ctx.Err()
 		}
 	}
 	for _, rr := range r.apiResources.routeReconcilers {
 		for nn := range deleted[rr.getKind()] {
 			if err := rr.enqueueRoute(ctx, nn); err != nil {
-				log.Error(err, "Failed to enqueue Route after garbage collection", "kind", rr.getKind(), "Route", nn)
-				return
+				return err
 			}
 		}
 	}
+	return nil
 }

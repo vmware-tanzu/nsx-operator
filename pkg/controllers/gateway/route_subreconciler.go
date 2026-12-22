@@ -89,6 +89,7 @@ func (r *genericRouteReconciler[PT, T, PI]) routeParentListenerSetIndexFunc(obj 
 // genericRouteReconciler implements reconcile.Reconciler for one Route kind (HTTP/GRPC/TLS) using objCreator PT.
 type genericRouteReconciler[PT RouteObject[T], T any, PI Object[T]] struct {
 	client                 client.Client
+	apiReader              client.Reader
 	dns                    dns.DNSRecordProvider
 	ipCache                *gatewayIPCache
 	ipCacheWarmedOnStartup *atomic.Bool
@@ -107,6 +108,11 @@ func (r *genericRouteReconciler[PT, T, PI]) Reconcile(ctx context.Context, req c
 
 	if err := r.client.Get(ctx, req.NamespacedName, route); err != nil {
 		if apierrors.IsNotFound(err) { // Route gone: drop DNS owner rows
+			if r.apiReader != nil {
+				if readErr := r.apiReader.Get(ctx, req.NamespacedName, route); readErr == nil || !apierrors.IsNotFound(readErr) {
+					return common.ResultRequeueAfter10sec, nil
+				}
+			}
 			if _, derr := r.dns.DeleteRecordByOwnerNN(ctx, r.kind, req.Namespace, req.Name); derr != nil {
 				log.Error(derr, "failed to delete DNS records for route", "route", routeKey)
 				return common.RequeueResultFromReconcileError(derr), nil
@@ -292,6 +298,7 @@ func newRouteReconciler[PT RouteObject[T], T any, PI Object[T]](
 ) *genericRouteReconciler[PT, T, PI] {
 	gr := &genericRouteReconciler[PT, T, PI]{
 		client:                 r.Client,
+		apiReader:              r.APIReader,
 		dns:                    r.DNS,
 		ipCache:                r.ipCache,
 		ipCacheWarmedOnStartup: &r.ipCacheWarmedOnStartup,

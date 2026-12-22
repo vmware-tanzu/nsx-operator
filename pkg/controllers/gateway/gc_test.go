@@ -9,7 +9,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -27,6 +29,75 @@ import (
 )
 
 type staleRouteListClient struct{ client.Client }
+
+func TestGatewayGarbageCollectorStopsOnCancellation(t *testing.T) {
+	started := make(chan struct{})
+	finished := make(chan error, 1)
+	gc := &gatewayGarbageCollector{
+		interval: time.Millisecond,
+		collect: func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	}
+	require.True(t, gc.NeedLeaderElection())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { finished <- gc.Start(ctx) }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("garbage collection did not start")
+	}
+	cancel()
+	select {
+	case err := <-finished:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("garbage collection did not stop after cancellation")
+	}
+}
+
+type missingRouteClient struct{ client.Client }
+
+func (c missingRouteClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*gatewayv1.HTTPRoute); ok {
+		return apierrors.NewNotFound(schema.GroupResource{Resource: "httproutes"}, key.Name)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestRouteReconcileChecksAPIWhenCacheIsStale(t *testing.T) {
+	ctx := context.Background()
+	route := gcTestHTTPRoute("route")
+	api := fake.NewClientBuilder().WithScheme(getTestScheme()).WithObjects(route).Build()
+	r := &GatewayReconciler{Client: missingRouteClient{Client: api}, APIReader: api, ipCache: NewGatewayIPCache()}
+	sub := newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, dns.ResourceKindHTTPRoute, newHTTPRoute, nil)
+	result, err := sub.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)})
+	require.NoError(t, err)
+	require.Equal(t, 10*time.Second, result.RequeueAfter)
+}
+
+func TestRouteCreateWithoutHostnameEnqueues(t *testing.T) {
+	r := &GatewayReconciler{ipCache: NewGatewayIPCache()}
+	sub := newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, dns.ResourceKindHTTPRoute, newHTTPRoute, nil)
+	route := gcTestHTTPRoute("route")
+	route.Spec.Hostnames = nil
+	require.True(t, sub.predicateFuncsRouteDNS().Create(event.CreateEvent{Object: route}))
+}
+
+type failRouteListClient struct {
+	client.Client
+	fail bool
+}
+
+func (c *failRouteListClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*gatewayv1.HTTPRouteList); ok && c.fail {
+		return errors.New("injected route list failure")
+	}
+	return c.Client.List(ctx, list, opts...)
+}
 
 func (c staleRouteListClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
 	if routes, ok := list.(*gatewayv1.HTTPRouteList); ok {
@@ -63,7 +134,6 @@ func TestGCRequeuesRecreatedContributor(t *testing.T) {
 	hasContribution := true
 	d.EXPECT().ListRecordOwnerResource().Return(map[string]sets.Set[types.NamespacedName]{dns.ResourceKindHTTPRoute: sets.New(primary)})
 	d.EXPECT().ListRecordContributors().Return(map[string]sets.Set[types.NamespacedName]{dns.ResourceKindHTTPRoute: sets.New(contributor)})
-	d.EXPECT().DeleteContributionsByOwnerNN(ctx, dns.ResourceKindHTTPRoute, "ns", "contributor").DoAndReturn(func(context.Context, string, string, string) (bool, error) { hasContribution = false; return true, nil })
 	d.EXPECT().ValidateEndpointsByZone("ns", gomock.Any(), gomock.Any()).DoAndReturn(gcTestValidateEndpoints)
 	d.EXPECT().CreateOrUpdateRecords(ctx, gomock.Any()).DoAndReturn(func(_ context.Context, batch *dns.AggregatedDNSEndpoints) (bool, error) {
 		require.Equal(t, "contributor", batch.Owner.GetName())
@@ -78,10 +148,8 @@ func TestGCRequeuesRecreatedContributor(t *testing.T) {
 	r.apiResources.routeReconcilers = []routeReconciler{sub}
 	deleted := make(map[string]sets.Set[types.NamespacedName])
 	require.NoError(t, gcOwnerMissingDNSRecords(ctx, r, nil, deleted))
-	require.False(t, hasContribution, "GC acts on its stale snapshot")
-	tick := make(chan time.Time, 1)
-	r.scheduleGCReconcile(ctx, deleted, tick)
-	tick <- time.Now()
+	require.True(t, hasContribution, "GC must not modify the live contributor")
+	require.NoError(t, r.enqueueGCReconcile(ctx, deleted))
 	select {
 	case e := <-sub.resyncCh:
 		result, err := sub.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(e.Object)})
@@ -91,21 +159,6 @@ func TestGCRequeuesRecreatedContributor(t *testing.T) {
 		t.Fatal("compensation was not enqueued")
 	}
 	require.True(t, hasContribution, "the recreated Route is reconciled after GC")
-}
-
-func TestGCFailureStillCollectsCompensationCandidates(t *testing.T) {
-	env := setupTestEnv(t)
-	r := env.reconciler
-	r.apiResources.routeReconcilers = []routeReconciler{newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, dns.ResourceKindHTTPRoute, newHTTPRoute, func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })}
-	env.client.EXPECT().List(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-	a := types.NamespacedName{Namespace: "ns", Name: "a"}
-	b := types.NamespacedName{Namespace: "ns", Name: "b"}
-	env.dns.EXPECT().ListRecordOwnerResource().Return(map[string]sets.Set[types.NamespacedName]{dns.ResourceKindHTTPRoute: sets.New(b)})
-	env.dns.EXPECT().ListRecordContributors().Return(map[string]sets.Set[types.NamespacedName]{dns.ResourceKindHTTPRoute: sets.New(a)})
-	env.dns.EXPECT().DeleteContributionsByOwnerNN(gomock.Any(), dns.ResourceKindHTTPRoute, "ns", "a").Return(false, errors.New("NSX unavailable"))
-	deleted := make(map[string]sets.Set[types.NamespacedName])
-	require.ErrorContains(t, gcOwnerMissingDNSRecords(env.ctx, r, nil, deleted), "NSX unavailable")
-	require.Equal(t, sets.New(a, b), deleted[dns.ResourceKindHTTPRoute])
 }
 
 func TestGCCompensationEnqueueHonorsCancellation(t *testing.T) {
@@ -161,6 +214,66 @@ func TestRouteCompensationBeforeGatewayRecovery(t *testing.T) {
 	}
 }
 
+func TestGatewayRecoveryLostRouteResync(t *testing.T) {
+	ctx := context.Background()
+	route := gcTestHTTPRoute("route")
+	hostname := gatewayv1.Hostname("shared.example.com")
+	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "gw"},
+		Spec:   gatewayv1.GatewaySpec{GatewayClassName: "istio", Listeners: []gatewayv1.Listener{{Name: "web", Hostname: &hostname}}},
+		Status: gatewayv1.GatewayStatus{Addresses: []gatewayv1.GatewayStatusAddress{{Value: "192.0.2.1"}}, Conditions: []metav1.Condition{{Type: string(gatewayv1.GatewayConditionProgrammed), Status: metav1.ConditionTrue}}}}
+	index := (&genericRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute]{}).routeParentGatewayIndexFunc
+	base := fake.NewClientBuilder().WithScheme(getTestScheme()).WithObjects(route, gw).
+		WithStatusSubresource(route, gw).WithIndex(&gatewayv1.HTTPRoute{}, routeParentGatewayIndex, index).Build()
+	c := &failRouteListClient{Client: base}
+	mc := gomock.NewController(t)
+	d := mockdns.NewMockDNSRecordProvider(mc)
+	s := setupMockStatusUpdater(mc)
+	hasDNS := true
+	d.EXPECT().DeleteRecordByOwnerNN(ctx, dns.ResourceKindHTTPRoute, "ns", "route").DoAndReturn(func(context.Context, string, string, string) (bool, error) {
+		hasDNS = false
+		return true, nil
+	})
+	d.EXPECT().DeleteRecordByOwnerNN(ctx, dns.ResourceKindGateway, "ns", "gw").Return(false, nil).Times(2)
+	d.EXPECT().ValidateEndpointsByZone("ns", gomock.Any(), gomock.Any()).DoAndReturn(gcTestValidateEndpoints).Times(2)
+	d.EXPECT().CreateOrUpdateRecords(ctx, gomock.Any()).DoAndReturn(func(context.Context, *dns.AggregatedDNSEndpoints) (bool, error) {
+		hasDNS = true
+		return true, nil
+	})
+	r := &GatewayReconciler{Client: c, DNS: d, StatusUpdater: s, ipCache: NewGatewayIPCache()}
+	r.ipCacheWarmedOnStartup.Store(true)
+	sub := newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, dns.ResourceKindHTTPRoute, newHTTPRoute, func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })
+	r.apiResources.routeReconcilers = []routeReconciler{sub}
+
+	// GC has removed the Gateway cache; a Route reconcile runs before recovery.
+	result, err := sub.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)})
+	require.NoError(t, err)
+	require.Equal(t, ctrl.Result{}, result)
+	require.False(t, hasDNS)
+
+	// Gateway recovery succeeds even though listing its Routes fails.
+	c.fail = true
+	result, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gw)})
+	require.NoError(t, err)
+	require.Equal(t, ctrl.Result{}, result)
+	_, ok := r.ipCache.get(client.ObjectKeyFromObject(gw))
+	require.True(t, ok)
+	require.Empty(t, sub.resyncCh)
+
+	// A later Gateway reconcile does not resend the notification when its cache is unchanged.
+	c.fail = false
+	result, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gw)})
+	require.NoError(t, err)
+	require.Equal(t, ctrl.Result{}, result)
+	require.Empty(t, sub.resyncCh)
+	require.False(t, hasDNS)
+
+	// A separate Route event is sufficient to restore the missing DNS record.
+	result, err = sub.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)})
+	require.NoError(t, err)
+	require.Equal(t, ctrl.Result{}, result)
+	require.True(t, hasDNS)
+}
+
 func TestGCContributorBeforePrimary(t *testing.T) {
 	env := setupTestEnv(t)
 	r := env.reconciler
@@ -173,20 +286,11 @@ func TestGCContributorBeforePrimary(t *testing.T) {
 	contributor := types.NamespacedName{Namespace: "ns", Name: "contributor"}
 	env.dns.EXPECT().ListRecordOwnerResource().Return(map[string]sets.Set[types.NamespacedName]{dns.ResourceKindHTTPRoute: sets.New(primary)})
 	env.dns.EXPECT().ListRecordContributors().Return(map[string]sets.Set[types.NamespacedName]{dns.ResourceKindHTTPRoute: sets.New(contributor, types.NamespacedName{Namespace: "ns", Name: "live"})})
-	first := env.dns.EXPECT().DeleteContributionsByOwnerNN(gomock.Any(), dns.ResourceKindHTTPRoute, "ns", "contributor").Return(true, nil)
-	env.dns.EXPECT().DeleteRecordByOwnerNN(gomock.Any(), dns.ResourceKindHTTPRoute, "ns", "primary").Return(true, nil).After(first)
 	deleted := make(map[string]sets.Set[types.NamespacedName])
 	require.NoError(t, gcOwnerMissingDNSRecords(env.ctx, r, nil, deleted))
 	require.Equal(t, sets.New(primary, contributor), deleted[dns.ResourceKindHTTPRoute])
 	rr := r.apiResources.routeReconcilers[0].(*genericRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute])
-	tick := make(chan time.Time, 1)
-	r.scheduleGCReconcile(env.ctx, deleted, tick)
-	select {
-	case <-rr.resyncCh:
-		t.Fatal("Route was enqueued before the delay")
-	default:
-	}
-	tick <- time.Now()
+	require.NoError(t, r.enqueueGCReconcile(env.ctx, deleted))
 	got := sets.New[types.NamespacedName]()
 	for i := 0; i < 2; i++ {
 		select {
@@ -199,6 +303,62 @@ func TestGCContributorBeforePrimary(t *testing.T) {
 	require.Equal(t, sets.New(primary, contributor), got)
 }
 
+func TestGCDoesNotScheduleLiveOwners(t *testing.T) {
+	env := setupTestEnv(t)
+	r := env.reconciler
+	r.apiResources.routeReconcilers = []routeReconciler{newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, dns.ResourceKindHTTPRoute, newHTTPRoute, func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })}
+	live := types.NamespacedName{Namespace: "ns", Name: "route"}
+	env.client.EXPECT().List(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
+		list.(*gatewayv1.HTTPRouteList).Items = []gatewayv1.HTTPRoute{{ObjectMeta: metav1.ObjectMeta{Namespace: live.Namespace, Name: live.Name}}}
+		return nil
+	})
+	owners := map[string]sets.Set[types.NamespacedName]{dns.ResourceKindHTTPRoute: sets.New(live)}
+	env.dns.EXPECT().ListRecordOwnerResource().Return(owners)
+	env.dns.EXPECT().ListRecordContributors().Return(owners)
+	deleted := make(map[string]sets.Set[types.NamespacedName])
+	require.NoError(t, gcOwnerMissingDNSRecords(env.ctx, r, nil, deleted))
+	require.Empty(t, deleted)
+}
+
+func TestGCCleansOwnersForUnregisteredRouteKind(t *testing.T) {
+	env := setupTestEnv(t)
+	primary := types.NamespacedName{Namespace: "ns", Name: "primary"}
+	contributor := types.NamespacedName{Namespace: "ns", Name: "contributor"}
+	env.dns.EXPECT().ListRecordOwnerResource().Return(map[string]sets.Set[types.NamespacedName]{dns.ResourceKindTLSRoute: sets.New(primary)})
+	env.dns.EXPECT().ListRecordContributors().Return(map[string]sets.Set[types.NamespacedName]{dns.ResourceKindTLSRoute: sets.New(contributor)})
+	removeFirst := env.dns.EXPECT().DeleteContributionsByOwnerNN(gomock.Any(), dns.ResourceKindTLSRoute, "ns", gomock.Any()).Return(true, nil).Times(2)
+	env.dns.EXPECT().DeleteRecordByOwnerNN(gomock.Any(), dns.ResourceKindTLSRoute, "ns", gomock.Any()).Return(true, nil).Times(2).After(removeFirst)
+	candidates := make(map[string]sets.Set[types.NamespacedName])
+	require.NoError(t, gcOwnerMissingDNSRecords(env.ctx, env.reconciler, nil, candidates))
+	require.Equal(t, sets.New(primary, contributor), candidates[dns.ResourceKindTLSRoute])
+	require.NoError(t, env.reconciler.cleanupUnregisteredRouteKinds(env.ctx, candidates))
+}
+
+func TestGCEnqueuesRegisteredRouteWhenUnregisteredCleanupFails(t *testing.T) {
+	env := setupTestEnv(t)
+	r := env.reconciler
+	r.apiResources.gatewayEnabled = true
+	route := types.NamespacedName{Namespace: "ns", Name: "http-route"}
+	unregistered := types.NamespacedName{Namespace: "ns", Name: "tls-route"}
+	rr := newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, dns.ResourceKindHTTPRoute, newHTTPRoute, func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })
+	r.apiResources.routeReconcilers = []routeReconciler{rr}
+	env.client.EXPECT().List(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(2)
+	env.dns.EXPECT().ListReferredGatewayNN().Return(nil)
+	env.dns.EXPECT().ListRecordOwnerResource().Return(nil)
+	env.dns.EXPECT().ListRecordContributors().Return(map[string]sets.Set[types.NamespacedName]{
+		dns.ResourceKindHTTPRoute: sets.New(route),
+		dns.ResourceKindTLSRoute:  sets.New(unregistered),
+	})
+	env.dns.EXPECT().DeleteContributionsByOwnerNN(gomock.Any(), dns.ResourceKindTLSRoute, unregistered.Namespace, unregistered.Name).Return(false, assert.AnError)
+	require.ErrorIs(t, r.CollectGarbage(env.ctx), assert.AnError)
+	select {
+	case e := <-rr.resyncCh:
+		require.Equal(t, route, client.ObjectKeyFromObject(e.Object))
+	default:
+		t.Fatal("registered HTTPRoute was not enqueued")
+	}
+}
+
 func TestGCGatewayCompensation(t *testing.T) {
 	env := setupTestEnv(t)
 	r := env.reconciler
@@ -208,20 +368,11 @@ func TestGCGatewayCompensation(t *testing.T) {
 	valid := types.NamespacedName{Namespace: "ns", Name: "valid"}
 	env.dns.EXPECT().ListRecordOwnerResource().Return(map[string]sets.Set[types.NamespacedName]{dns.ResourceKindGateway: sets.New(owner, referred, valid)})
 	env.dns.EXPECT().ListRecordContributors().Return(nil)
-	env.dns.EXPECT().DeleteRecordByOwnerNN(gomock.Any(), dns.ResourceKindGateway, "ns", "owner").Return(true, nil)
-	env.dns.EXPECT().DeleteRecordByOwnerNN(gomock.Any(), dns.ResourceKindGateway, "ns", "referred").Return(true, nil)
 	// A Gateway found through the gateway reference index can also be a DNS owner.
 	deleted := map[string]sets.Set[types.NamespacedName]{dns.ResourceKindGateway: sets.New(referred)}
 	require.NoError(t, gcOwnerMissingDNSRecords(env.ctx, r, sets.New(valid), deleted))
 	require.Equal(t, sets.New(owner, referred), deleted[dns.ResourceKindGateway])
-	tick := make(chan time.Time, 1)
-	r.scheduleGCReconcile(env.ctx, deleted, tick)
-	select {
-	case <-r.gatewayResyncCh:
-		t.Fatal("Gateway was enqueued before the delay")
-	default:
-	}
-	tick <- time.Now()
+	require.NoError(t, r.enqueueGCReconcile(env.ctx, deleted))
 	got := sets.New[types.NamespacedName]()
 	for i := 0; i < 2; i++ {
 		select {
@@ -296,6 +447,7 @@ func TestCollectGarbage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			env := setupTestEnv(t)
 			r := env.reconciler
+			r.gatewayResyncCh = make(chan event.GenericEvent, 10)
 			r.apiResources.gatewayEnabled = tc.gatewayEnabled
 			r.apiResources.listenerSetEnabled = tc.gatewayEnabled
 			r.StatusUpdater = setupMockStatusUpdater(env.ctrl)

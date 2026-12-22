@@ -74,6 +74,7 @@ var (
 // GatewayReconciler reconciles Gateway API Gateways: ipCache, annotation DNS, Route resync hooks.
 type GatewayReconciler struct {
 	Client        client.Client
+	APIReader     client.Reader
 	Scheme        *apimachineryruntime.Scheme
 	Recorder      record.EventRecorder
 	DNS           dns.DNSRecordProvider
@@ -96,7 +97,11 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	log.Debug("Reconcile started", "Gateway", req.NamespacedName)
 	r.StatusUpdater.IncreaseSyncTotal()
 	gw := &gatewayv1.Gateway{}
-	if err := r.Client.Get(ctx, req.NamespacedName, gw); err != nil {
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	if err := reader.Get(ctx, req.NamespacedName, gw); err != nil {
 		if apierrors.IsNotFound(err) { // delete path
 			gw.SetName(req.Name)
 			gw.SetNamespace(req.Namespace)
@@ -415,17 +420,20 @@ func (r *GatewayReconciler) StartController(mgr ctrl.Manager, _ webhook.Server) 
 		log.Error(addErr, "Failed to register Gateway ipCache startup sync")
 		return addErr
 	}
-	go common.GenericGarbageCollector(make(chan bool), servicecommon.GCInterval, r.CollectGarbage)
+	if err := mgr.Add(&gatewayGarbageCollector{interval: servicecommon.GCInterval, collect: r.CollectGarbage}); err != nil {
+		return err
+	}
 	return nil
 }
 
 func NewGatewayReconciler(mgr ctrl.Manager, dnsProv dns.DNSRecordProvider) *GatewayReconciler {
 	r := &GatewayReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor("gateway-controller"), //nolint:staticcheck // record.EventRecorder; StatusUpdater not on events.EventRecorder yet
-		DNS:      dnsProv,
-		ipCache:  NewGatewayIPCache(),
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Scheme:    mgr.GetScheme(),
+		Recorder:  mgr.GetEventRecorderFor("gateway-controller"), //nolint:staticcheck // record.EventRecorder; StatusUpdater not on events.EventRecorder yet
+		DNS:       dnsProv,
+		ipCache:   NewGatewayIPCache(),
 	}
 	if svc, ok := dnsProv.(*dns.DNSRecordService); ok && svc != nil && svc.NSXConfig != nil {
 		updater := common.NewStatusUpdater(r.Client, svc.NSXConfig, r.Recorder, common.MetricResTypeGateway, "ProjectDnsRecord", "Gateway")
