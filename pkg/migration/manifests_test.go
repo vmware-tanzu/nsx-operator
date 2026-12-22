@@ -283,7 +283,6 @@ func TestBatchPreflightRBAC(t *testing.T) {
 	require.Contains(t, configReaderBinding.Subjects, rbacv1.Subject{Kind: "ServiceAccount", Name: "ncp-svc-account", Namespace: "vmware-system-nsx"})
 }
 
-
 func containsResource(resources []string, resource string) bool {
 	for _, item := range resources {
 		if item == resource {

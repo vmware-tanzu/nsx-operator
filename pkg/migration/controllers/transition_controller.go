@@ -294,6 +294,15 @@ func arbitrateNamespaceMutations(current, other *api.NamespaceNetworkTransition)
 	if a == mutationStateUnknown || b == mutationStateUnknown {
 		return mutationUnknown
 	}
+	if a == mutationOwner && b == mutationOwner {
+		// Recovered clusters can contain more than one durable owner from an
+		// older controller or a restored snapshot. Elect one to resume so the
+		// global slot cannot deadlock with each owner waiting for the other.
+		if current.Name < other.Name {
+			return mutationProceed
+		}
+		return mutationWait
+	}
 	if a == mutationOwner && b != mutationOwner {
 		return mutationProceed
 	}

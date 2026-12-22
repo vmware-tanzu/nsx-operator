@@ -133,11 +133,32 @@ func (d InspectionDiscoverer) discoverExecute(ctx context.Context, batch *api.Na
 	if err != nil {
 		return BatchSnapshot{}, err
 	}
-	if !result.Ready() {
+	// During Execute recovery, the target topology may be a compatible partial
+	// result of this action (for example, the TGW exists while its VPC or
+	// attachment is still being prepared). Do not let that intermediate state
+	// prevent the handler from resuming the checkpointed preparation. Missing
+	// inputs, source problems, and missing zones remain blocking.
+	pendingExecuteRecovery := hasCurrentExecuteRecoveryCheckpoint(batch) &&
+		result.HasPendingTargets() && len(result.RequiredInputs) == 0 &&
+		len(result.Problems) == 0 && len(result.MissingZones) == 0 && len(result.Networks) > 0 &&
+		pendingTargetsMatchFrozenNames(batch, result)
+	if !result.Ready() && !pendingExecuteRecovery {
 		return BatchSnapshot{}, fmt.Errorf("source inspection incomplete: problems=%v missing zones=%v required inputs=%v", result.Problems, result.MissingZones, result.RequiredInputs)
 	}
 	var claims []ResourceIdentity
 	for _, network := range result.Networks {
+		if pendingExecuteRecovery {
+			// Pending target discovery may not yet produce conversion identities.
+			// Keep the validated source DVPGs in the conflict set while the
+			// checkpointed owner resumes target preparation.
+			for _, backing := range network.Source.Topologies {
+				key, err := inspection.DVPGIdentity(backing.VCenterUUID, backing.PortGroupID)
+				if err != nil {
+					return BatchSnapshot{}, err
+				}
+				claims = append(claims, ResourceIdentity{Kind: ResourceDVPG, Key: key, VDNName: network.Source.VDNName})
+			}
+		}
 		for _, backing := range network.Source.Topologies {
 			for _, conversion := range network.Target.Conversions {
 				if !conversion.Create || conversion.PortGroupID != backing.PortGroupID || conversion.SwitchUUID != backing.SwitchUUID {
@@ -152,6 +173,55 @@ func (d InspectionDiscoverer) discoverExecute(ctx context.Context, batch *api.Na
 		}
 	}
 	return d.discoverShared(ctx, batch, result.Networks, claims)
+}
+
+func hasCurrentExecuteRecoveryCheckpoint(batch *api.NamespaceNetworkTransition) bool {
+	if batch == nil || batch.Spec.Action != api.ActionExecute || batch.Status == nil {
+		return false
+	}
+	status := &batch.Status.TransitionStatus
+	return status.LastAction == api.ActionExecute &&
+		(status.ActionState == api.ActionStateRunning || status.ActionState == api.ActionStateFailed) &&
+		status.ActionGeneration == batch.Generation && status.ObservedGeneration == batch.Generation &&
+		status.IrreversibleAction == ""
+}
+
+// Pending targets are resumable only when the immutable request names identify
+// the same TGW/VPC pair. An action checkpoint alone proves that Execute started,
+// not that an arbitrary incomplete NSX object belongs to this batch.
+func pendingTargetsMatchFrozenNames(batch *api.NamespaceNetworkTransition, result inspection.Result) bool {
+	if batch == nil || batch.Spec.NetworkConfiguration == nil || batch.Spec.NetworkConfiguration.ResourceNaming == nil {
+		return false
+	}
+	var pending int
+	for _, network := range result.Networks {
+		if !network.Target.Pending {
+			continue
+		}
+		pending++
+		matched := false
+		for _, names := range batch.Spec.NetworkConfiguration.ResourceNaming.Networks {
+			if names.TGWName == "" || names.VPCName == "" {
+				continue
+			}
+			if pendingTargetIdentityMatches(network.Target.TGWID, network.Target.TGWName, string(names.TGWName)) &&
+				pendingTargetIdentityMatches(network.Target.VPCID, network.Target.VPCName, string(names.VPCName)) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return pending > 0
+}
+
+func pendingTargetIdentityMatches(id, name, expected string) bool {
+	if id != "" {
+		return id == expected
+	}
+	return name != "" && name == expected
 }
 
 func (d InspectionDiscoverer) discoverShared(ctx context.Context, batch *api.NamespaceNetworkTransition, networks []inspection.Network, claims []ResourceIdentity) (BatchSnapshot, error) {
