@@ -19,6 +19,7 @@ rules:
   - namespaces
   verbs:
   - get
+  - list
 - apiGroups:
   - ""
   resources:
@@ -31,16 +32,18 @@ rules:
   resources:
   - ipaddressallocations
   - subnetipreservations
+  - subnetports
   - subnets
   - vpcnetworkconfigurations
   verbs:
   - get
 - apiGroups:
-  - ""
+  - iaas.vmware.com
   resources:
-  - namespaces
+  - supervisornamespaces
   verbs:
-  - list
+  - get
+  - patch
 - apiGroups:
   - migration.network.vmware.com
   resources:
@@ -68,6 +71,12 @@ rules:
   - list
   - watch
 - apiGroups:
+  - migration.network.vmware.com
+  resources:
+  - networkresourcetransitions
+  verbs:
+  - get
+- apiGroups:
   - netoperator.vmware.com
   resources:
   - ipaddressallocations
@@ -77,24 +86,10 @@ rules:
   - get
   - list
 - apiGroups:
-  - iaas.vmware.com
-  resources:
-  - supervisornamespaces
-  verbs:
-  - get
-  - patch
-- apiGroups:
-  - netoperator.vmware.com
-  resources:
-  - ipaddressallocations
-  - networkinterfaces
-  - vdnsubnetlinks
-  verbs:
-  - list
-- apiGroups:
   - netoperator.vmware.com
   resources:
   - ippools
+  - networkinterfaces
   - networks
   - vspheredistributednetworks
   verbs:
@@ -103,11 +98,10 @@ rules:
 - apiGroups:
   - netoperator.vmware.com
   resources:
-  - vdnsubnetlinks
+  - namespacenetworkconfigurations
+  - workloadnetworkconfigurations
   verbs:
-  - create
   - get
-  - list
 - apiGroups:
   - netoperator.vmware.com
   resourceNames:
@@ -119,10 +113,11 @@ rules:
 - apiGroups:
   - netoperator.vmware.com
   resources:
-  - namespacenetworkconfigurations
-  - workloadnetworkconfigurations
+  - vdnsubnetlinks
   verbs:
+  - create
   - get
+  - list
 - apiGroups:
   - vmoperator.vmware.com
   resources:

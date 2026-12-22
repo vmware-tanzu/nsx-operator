@@ -69,6 +69,9 @@ func TestNamespaceControllerBlocksUnstagedWorkloadBeforeHandoff(t *testing.T) {
 				"tenant": {VPC: vpcPath, SharedSubnets: []transition.NamespaceSharedSubnet{{Name: "workload-network", Path: vpcPath + "/subnets/workload"}}},
 			}}, nil
 		},
+		WorkloadInventory: func(_ context.Context, operation transition.CutoverOperation) (transition.WorkloadHandoffInventory, error) {
+			return transition.WorkloadHandoffInventory{Operation: operation, Complete: true}, nil
+		},
 		Cutover: transition.CutoverVerificationHandler{
 			Cutover: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
 				handoffs++

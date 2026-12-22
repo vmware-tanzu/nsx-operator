@@ -78,6 +78,9 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 		ReadState: func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error) {
 			return state, nil
 		},
+		WorkloadInventory: func(_ context.Context, operation CutoverOperation) (WorkloadHandoffInventory, error) {
+			return WorkloadHandoffInventory{Operation: operation, Complete: true}, nil
+		},
 		Cutover: CutoverVerificationHandler{
 			Cutover: handlerFunc(func(context.Context, Request) (Result, error) {
 				handoffs++
@@ -288,6 +291,9 @@ func TestNamespaceExecuteReadErrors(t *testing.T) {
 						Targets: map[string]NamespaceVPCTarget{"tenant": mappedNamespaceTarget()}}, tc.preparation
 				},
 				Writer: kube,
+				WorkloadInventory: func(_ context.Context, operation CutoverOperation) (WorkloadHandoffInventory, error) {
+					return WorkloadHandoffInventory{Operation: operation, Complete: true}, nil
+				},
 				Cutover: CutoverVerificationHandler{
 					Cutover: handlerFunc(func(context.Context, Request) (Result, error) {
 						t.Fatal("handed off despite a failed read")

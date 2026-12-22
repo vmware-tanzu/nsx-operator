@@ -772,6 +772,34 @@ commit above main and does not change migration APIs or CRDs.
 Concrete external handlers remain unregistered. End-to-end WBS 1.4.9 acceptance
 requires the separately implemented admission webhook/guards and concrete services.
 
+## WBS 1.4.7: Namespace workload network handoff
+
+During Namespace Execute, Net Operator coordinates NetworkResourceTransition
+requests and publishes each target SubnetPort through the NetworkInterface.
+After its transfer handler succeeds, the migration operator reads the protected
+workload inventory and verifies every expected NetworkInterface UID and target
+SubnetPort reference. It checks the matching child operation, current child
+generation, source and target identities, preserved IPs, target SubnetPort UID,
+readiness, Subnet and PortSetting paths, and attachment ID.
+
+A complete inventory is supplied by the cutover integration. It must enumerate
+all protected workload interfaces independently of the observed child set,
+retain original addresses and identities through retries and restarts, and
+include the correlated child NRT identities. A missing, changed, deleting,
+unready, or mismatched resource holds the action for retry. The handler rereads
+the active Execute checkpoint and the inventory before recording completion.
+
+`WorkloadsMigrated=True` reports this network-resource handoff for the current
+generation. VM Operator and Spherelet remain responsible for reconfiguring
+their workload interfaces. WBS 1.4.8 and the enclosing transition must still
+gate overall completion on the applicable workload and LB traffic checks.
+Infrastructure health and eligible rollback remain separate gates.
+
+The production workload inventory reader, address-transfer coordinator and
+namespace Execute registration are pending WBS 1.4.6 and 1.4.12 integration.
+The new handoff handler is invoked by the Namespace Execute handler when those
+collaborators are configured.
+
 ## Build and validate
 
 ```sh

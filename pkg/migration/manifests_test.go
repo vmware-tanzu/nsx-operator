@@ -136,7 +136,15 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 	statusPatches := false
 	providerIntent := false
 	stagingVPCConfig := false
+	subnetPortRead := false
+	resourceTransitionRead := false
 	for _, rule := range role.Rules {
+		if slices.Contains(rule.APIGroups, "crd.nsx.vmware.com") && slices.Contains(rule.Resources, "subnetports") && slices.Contains(rule.Verbs, "get") {
+			subnetPortRead = true
+		}
+		if slices.Contains(rule.APIGroups, "migration.network.vmware.com") && slices.Contains(rule.Resources, "networkresourcetransitions") && slices.Contains(rule.Verbs, "get") {
+			resourceTransitionRead = true
+		}
 		if slices.Contains(rule.Resources, "supervisornamespaces") && slices.Contains(rule.Verbs, "patch") {
 			providerIntent = true
 			require.Equal(t, []string{"iaas.vmware.com"}, rule.APIGroups)
@@ -178,7 +186,7 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 	expectedSourcePermissions := map[string][]string{
 		"namespacenetworkconfigurations": {"get"},
 		"networks":                       {"get", "list"},
-		"networkinterfaces":              {"list"},
+		"networkinterfaces":              {"get", "list"},
 		"networksettings":                {"get"},
 		"vdnsubnetlinks":                 {"create", "get", "list"},
 		"vspheredistributednetworks":     {"get", "list"},
@@ -205,4 +213,6 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 	require.True(t, statusPatches)
 	require.True(t, providerIntent)
 	require.True(t, stagingVPCConfig)
+	require.True(t, subnetPortRead)
+	require.True(t, resourceTransitionRead)
 }

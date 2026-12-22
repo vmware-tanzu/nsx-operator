@@ -36,10 +36,11 @@ const namespaceSourceValidatedCondition = "NamespaceSourceValidated"
 // NamespaceExecuteHandler gates the provider intent on staged reservations and
 // gates workload cutover on the effective configuration published by Net Operator.
 type NamespaceExecuteHandler struct {
-	Staging   reservation.StagingObserver
-	ReadState func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error)
-	Writer    client.Writer
-	Cutover   CutoverVerificationHandler
+	Staging           reservation.StagingObserver
+	ReadState         func(context.Context, *api.NamespaceNetworkTransition) (NamespaceCutoverState, error)
+	Writer            client.Writer
+	Cutover           CutoverVerificationHandler
+	WorkloadInventory func(context.Context, CutoverOperation) (WorkloadHandoffInventory, error)
 }
 
 func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Result, error) {
@@ -56,6 +57,10 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 	if err := h.Cutover.validate(); err != nil {
 		return Result{}, err
 	}
+	if h.WorkloadInventory == nil {
+		return Result{}, fmt.Errorf("namespace Execute requires the protected workload inventory")
+	}
+	setWorkloadsMigrated(req, metav1.ConditionFalse, "HandoffPending", "Rechecking workload network resource handoff")
 	if meta.IsStatusConditionTrue(req.Status.Conditions, api.ConditionNetworkProviderTransitioned) {
 		setNamespaceProviderCondition(req, metav1.ConditionFalse, "ProviderVerificationPending", "Rechecking namespace provider configuration")
 	}
@@ -159,7 +164,11 @@ func (h NamespaceExecuteHandler) Reconcile(ctx context.Context, req Request) (Re
 		return namespaceProviderError(req, "ExecuteCheckpointCheckFailed", err)
 	}
 	setNamespaceProviderCondition(req, metav1.ConditionTrue, "ProviderVerified", "All namespaces have the effective VPC and legacy VDS provider pair")
-	return h.Cutover.Reconcile(ctx, req)
+	verification := h.Cutover
+	verification.Cutover = WorkloadHandoffHandler{
+		Reader: h.Staging.Reader, Inventory: h.WorkloadInventory, Cutover: h.Cutover.Cutover,
+	}
+	return verification.Reconcile(ctx, req)
 }
 
 func (h NamespaceExecuteHandler) providerChanges(ctx context.Context, batch *api.NamespaceNetworkTransition, targets map[string]NamespaceVPCTarget, validated bool) ([]namespaceProviderIntent, error) {
