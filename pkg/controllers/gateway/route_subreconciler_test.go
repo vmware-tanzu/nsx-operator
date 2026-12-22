@@ -310,6 +310,19 @@ func TestRouteDNSNamespaceSelectorChanges(t *testing.T) {
 	require.Error(t, err, "namespace lookup failure must not be treated as a valid empty DNS batch")
 }
 
+func TestRouteDNSAggregationWithNilGatewayCache(t *testing.T) {
+	r := &GatewayReconciler{}
+	sub := newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, dns.ResourceKindHTTPRoute, newHTTPRoute, nil)
+	ref := gatewayv1.ParentReference{Name: "gw"}
+	route := &gatewayv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "route"},
+		Spec:   gatewayv1.HTTPRouteSpec{CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{ref}}},
+		Status: gatewayv1.HTTPRouteStatus{RouteStatus: gatewayv1.RouteStatus{Parents: []gatewayv1.RouteParentStatus{{ParentRef: ref, Conditions: []metav1.Condition{{Type: string(gatewayv1.RouteConditionAccepted), Status: metav1.ConditionTrue}}}}}}}
+	batch, condition, err := sub.buildRouteDNSMergedEndpoints(context.Background(), newHTTPRoute(route))
+	require.NoError(t, err)
+	require.Nil(t, batch)
+	require.Equal(t, reasonNoValidParentGateways, condition.Reason)
+}
+
 func TestBuildEndpoints(t *testing.T) {
 	hostnames := []string{"a.com", "b.com"}
 	targets := extdns.Targets{"1.1.1.1"}

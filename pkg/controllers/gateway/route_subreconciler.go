@@ -542,6 +542,9 @@ func (r *genericRouteReconciler[PT, T, PI]) buildRouteDNSEndpointsForAggregation
 
 	var namespaceLabels map[string]string
 	for _, gwNN := range distinctGWs {
+		if r.ipCache == nil {
+			break
+		}
 		entry, ok := r.ipCache.get(gwNN)
 		if !ok {
 			continue

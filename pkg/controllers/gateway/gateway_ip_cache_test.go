@@ -126,3 +126,10 @@ func TestGatewayDNSCacheEntryDetectsListenerPortAndProtocolChanges(t *testing.T)
 	changedAllowedRoutes := &gatewayDNSCacheEntry{AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Section: "web", Port: 80, Protocol: gatewayv1.HTTPProtocolType, Filter: "example.com", AllowedRoutes: &gatewayv1.AllowedRoutes{Namespaces: &gatewayv1.RouteNamespaces{From: &allow}}}}}
 	assert.False(t, gatewayDNSCacheEntryEqual(base, changedAllowedRoutes))
 }
+
+func TestGatewayDNSCacheEntryEqualNilAndEmptyAdmissionRows(t *testing.T) {
+	withoutRows := &gatewayDNSCacheEntry{}
+	emptyRows := &gatewayDNSCacheEntry{AdmissionRows: []extdnssrc.AdmissionHostCacheRow{}}
+	assert.True(t, gatewayDNSCacheEntryEqual(withoutRows, emptyRows))
+	assert.True(t, gatewayDNSCacheEntryEqual(emptyRows, withoutRows))
+}

@@ -56,7 +56,9 @@ func gatewayDNSCacheEntryEqual(a, b *gatewayDNSCacheEntry) bool {
 	if !slices.Equal(ai, bi) {
 		return false
 	}
-	return reflect.DeepEqual(sortAdmissionRowsForCompare(a.AdmissionRows), sortAdmissionRowsForCompare(b.AdmissionRows))
+	return slices.EqualFunc(sortAdmissionRowsForCompare(a.AdmissionRows), sortAdmissionRowsForCompare(b.AdmissionRows), func(x, y extdnssrc.AdmissionHostCacheRow) bool {
+		return reflect.DeepEqual(x, y)
+	})
 }
 
 // gatewayDNSCacheEntry holds resolved data for Route DNS reconcilers (IPs + structured listener admission).
