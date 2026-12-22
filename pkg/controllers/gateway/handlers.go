@@ -106,16 +106,13 @@ func shouldProcessGateway(gw *gatewayv1.Gateway) bool {
 	return filteredGatewayClasses.Has(string(gw.Spec.GatewayClassName)) && isGatewayProgrammed(gw) && !gatewayDNSIgnored(gw)
 }
 
-// gatewayDNSIgnored: DNS ignore anno present and not equal to "false" (case-insensitive).
+// gatewayDNSIgnored reports whether the Gateway explicitly opts out of DNS.
 func gatewayDNSIgnored(gw *gatewayv1.Gateway) bool {
-	if gw.Annotations == nil {
-		return false
-	}
-	v, ok := gw.Annotations[servicecommon.AnnotationsDNSSkip]
-	if !ok {
-		return false
-	}
-	return !strings.EqualFold(strings.TrimSpace(v), "false")
+	return dnsSkipEnabled(gw.Annotations)
+}
+
+func dnsSkipEnabled(annotations map[string]string) bool {
+	return strings.EqualFold(strings.TrimSpace(annotations[servicecommon.AnnotationsDNSSkip]), "true")
 }
 
 func getRouteParentKey(routeNamespace string, parentRef gatewayv1.ParentReference) string {
@@ -306,7 +303,7 @@ var predicateFuncsGateway = predicate.Funcs{
 			return true
 		}
 		if extann.HasHostnameAnnotationChanged(oldObj.GetAnnotations(), newObj.GetAnnotations()) ||
-			oldObj.GetAnnotations()[servicecommon.AnnotationsDNSSkip] != newObj.GetAnnotations()[servicecommon.AnnotationsDNSSkip] {
+			gatewayDNSIgnored(oldObj) != gatewayDNSIgnored(newObj) {
 			return true
 		}
 
