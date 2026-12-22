@@ -25,3 +25,8 @@ webhooks:
         operations: [CREATE, UPDATE, DELETE]
         resources: [controlplanenetworktransitions, namespacenetworktransitions]
         scope: Cluster
+      - apiGroups: [migration.network.vmware.com]
+        apiVersions: [v1alpha1]
+        operations: [UPDATE]
+        resources: [namespacenetworktransitions/status]
+        scope: Cluster

@@ -93,6 +93,7 @@ rules:
   verbs:
   - get
   - list
+  - update
   - watch
 - apiGroups:
   - netoperator.vmware.com

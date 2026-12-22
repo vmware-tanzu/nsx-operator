@@ -6,7 +6,9 @@ package namespaces
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -22,6 +24,25 @@ type UnavailableError struct {
 	err error
 }
 
+// Identity contains the UIDs of the live objects for one batch member.
+type Identity struct {
+	Name                        string
+	NamespaceUID                types.UID
+	NamespaceCreationTimestamp  time.Time
+	SupervisorNamespaceUID      types.UID
+	SupervisorCreationTimestamp time.Time
+}
+
+// PinnedIdentity is the stable identity snapshot stored in the transition's
+// metadata annotation. Creation timestamps are only needed during first pinning.
+type PinnedIdentity struct {
+	Name                   string    `json:"name"`
+	NamespaceUID           types.UID `json:"namespaceUID"`
+	SupervisorNamespaceUID types.UID `json:"supervisorNamespaceUID"`
+}
+
+const IdentityAnnotation = "migration.network.vmware.com/namespace-identities"
+
 func (e *UnavailableError) Error() string { return e.err.Error() }
 
 func (e *UnavailableError) Unwrap() error { return e.err }
@@ -33,29 +54,87 @@ func unavailable(err error) error { return &UnavailableError{err: err} }
 // or recreating either object while the persisted batch can still operate on it.
 // These reads are not an atomic transaction with concurrent admission requests.
 func Validate(ctx context.Context, reader client.Reader, names []string) error {
+	_, err := ReadIdentities(ctx, reader, names)
+	return err
+}
+
+// ReadIdentities returns a live identity snapshot for every batch member.
+func ReadIdentities(ctx context.Context, reader client.Reader, names []string) ([]Identity, error) {
 	if err := validateNames(names); err != nil {
-		return unavailable(err)
+		return nil, unavailable(err)
 	}
+	identities := make([]Identity, 0, len(names))
 	for _, name := range names {
 		namespace := &corev1.Namespace{}
 		if err := reader.Get(ctx, types.NamespacedName{Name: name}, namespace); err != nil {
 			if apierrors.IsNotFound(err) {
-				return unavailable(fmt.Errorf("reading Kubernetes Namespace %q: %w", name, err))
+				return nil, unavailable(fmt.Errorf("reading Kubernetes Namespace %q: %w", name, err))
 			}
-			return fmt.Errorf("reading Kubernetes Namespace %q: %w", name, err)
+			return nil, fmt.Errorf("reading Kubernetes Namespace %q: %w", name, err)
 		}
 		if !namespace.DeletionTimestamp.IsZero() {
-			return unavailable(fmt.Errorf("Kubernetes Namespace %q is terminating", name))
+			return nil, unavailable(fmt.Errorf("Kubernetes Namespace %q is terminating", name))
 		}
 		supervisorNamespace, err := GetSupervisorNamespace(ctx, reader, name)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if namespace.UID == "" || supervisorNamespace.GetUID() == "" {
-			return unavailable(fmt.Errorf("namespace %q has an empty Kubernetes Namespace or SupervisorNamespace UID", name))
+			return nil, unavailable(fmt.Errorf("namespace %q has an empty Kubernetes Namespace or SupervisorNamespace UID", name))
+		}
+		identities = append(identities, Identity{
+			Name: name, NamespaceUID: namespace.UID, NamespaceCreationTimestamp: namespace.CreationTimestamp.Time,
+			SupervisorNamespaceUID: supervisorNamespace.GetUID(), SupervisorCreationTimestamp: supervisorNamespace.GetCreationTimestamp().Time,
+		})
+	}
+	return identities, nil
+}
+
+// EncodeIdentityPins serializes the live object UIDs for the initial batch.
+func EncodeIdentityPins(identities []Identity) (string, error) {
+	pinned := make([]PinnedIdentity, 0, len(identities))
+	for _, identity := range identities {
+		pinned = append(pinned, PinnedIdentity{
+			Name: identity.Name, NamespaceUID: identity.NamespaceUID,
+			SupervisorNamespaceUID: identity.SupervisorNamespaceUID,
+		})
+	}
+	encoded, err := json.Marshal(pinned)
+	if err != nil {
+		return "", fmt.Errorf("encoding namespace identity pins: %w", err)
+	}
+	return string(encoded), nil
+}
+
+// MatchIdentityPins confirms every current member still has its initially pinned UIDs.
+// Pins for removed members are retained in the annotation for audit and ignored here.
+func MatchIdentityPins(encoded string, members []string, current []Identity) (bool, error) {
+	var pins []PinnedIdentity
+	if err := json.Unmarshal([]byte(encoded), &pins); err != nil {
+		return false, fmt.Errorf("decoding namespace identity pins: %w", err)
+	}
+	pinnedByName := make(map[string]PinnedIdentity, len(pins))
+	for _, pin := range pins {
+		if pin.Name == "" || pin.NamespaceUID == "" || pin.SupervisorNamespaceUID == "" {
+			return false, fmt.Errorf("namespace identity pin is incomplete")
+		}
+		if _, exists := pinnedByName[pin.Name]; exists {
+			return false, fmt.Errorf("namespace %q has duplicate identity pins", pin.Name)
+		}
+		pinnedByName[pin.Name] = pin
+	}
+	currentByName := make(map[string]Identity, len(current))
+	for _, identity := range current {
+		currentByName[identity.Name] = identity
+	}
+	for _, name := range members {
+		pin, exists := pinnedByName[name]
+		live, liveExists := currentByName[name]
+		if !exists || !liveExists || pin.NamespaceUID != live.NamespaceUID || pin.SupervisorNamespaceUID != live.SupervisorNamespaceUID {
+			return false, nil
 		}
 	}
-	return nil
+	return true, nil
 }
 
 func validateNames(names []string) error {

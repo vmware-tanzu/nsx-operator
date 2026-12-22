@@ -39,8 +39,57 @@ WCP backup and restore outside this migration API.
 successful namespace Rollback sets `rollbackComplete`; this checkpoint survives
 subsequent Evaluate so infrastructure Finalize can recognize the restored batch.
 A new Execute, Rollback, or Commit clears it. Namespace status records progress
-per member of the immutable batch; aggregate counts are derived from
+per member of the batch; aggregate counts are derived from
 `spec.namespaces` and `namespaceStatuses`.
+
+## Planned batch membership and namespace lifecycle (WBS 1.1.7)
+
+| Batch state | Remove a Namespace? | What happens next? |
+| --- | --- | --- |
+| Evaluate: `EvaluationFailed`, `NeedsInput`, or `Blocked` | Yes | Invalidate the old result and run Evaluate again. |
+| Evaluate: in progress | Wait until Evaluate reaches a result | Avoid changing scope while discovery is using the old list. |
+| Evaluate: successfully completed | No | The evaluated membership is frozen for Execute. |
+| Execute, Commit, or unverified Rollback | No | Preserve the active migration scope. |
+| Verified Rollback, followed by a request for Evaluate | Yes, before Evaluate succeeds and while it is not running | Evaluate the revised batch before another Execute. |
+| Committed | No | Keep the original list for audit; it does not prevent Namespace deletion. |
+
+The [updated design](https://vmw-confluence.broadcom.net/pages/viewpage.action?pageId=2586034708)
+allows users to remove, but not add, namespace members after Evaluate ends in
+`EvaluationFailed`, `NeedsInput`, or `Blocked`. Removal is also allowed after
+verified whole-batch Rollback and a new Evaluate request, before that Evaluate
+succeeds. At least one member must remain. Membership is frozen while Evaluate
+is running, after it succeeds, and during Execute, Commit, and unverified
+Rollback. Each permitted edit changes the generation and requires fresh
+discovery and successful Evaluate before Execute. Removed members' status,
+inputs, and scoped evidence must be reconciled without deleting shared resources.
+
+Confirmed incompatibility is `EvaluationFailed` and identifies affected
+members when supported by evidence. Missing inputs remain `NeedsInput`; an
+unavailable discovery is `Blocked` and does not establish which member, if any,
+is incompatible. A revised batch may remain blocked or need input.
+
+Namespace and SupervisorNamespace deletion is rejected while any non-committed
+batch references the name, including after Rollback. Removing a member from an
+eligible Evaluate batch releases it only when no other non-committed batch
+references it. Alternatively, delete the safely closed batch after verified
+Rollback, then delete the namespace; use a new batch for remaining members.
+Committed batches retain their original membership for audit without preventing
+deletion or same-name recreation. Same-name replacements must not inherit old
+migration state; admission and controllers must revalidate identity and handle
+concurrent requests.
+
+These requirements are tracked by [NCP-905](https://vmw-jira.broadcom.net/browse/NCP-905).
+The CRD and transition admission permit only member removals in the allowed retry
+windows. The controller pins Kubernetes Namespace and SupervisorNamespace UIDs in
+a controller-managed metadata annotation before dispatch and blocks an action if
+either object is replaced. A first pin also checks object creation timestamps to
+detect a same-name replacement that raced batch creation. Status writers and
+controller reconciliation prune per-Namespace status for removed members; the
+annotation retains the initial identity snapshot for audit. Namespace lifecycle
+admission protects names referenced by non-committed batches and releases them
+after verified Commit. API-server and controller tests cover the removal windows,
+status cleanup, same-name replacement, and deletion protection when another
+batch still references a Namespace.
 
 ## Status contract (WBS 1.1.3)
 
@@ -55,8 +104,9 @@ status-subresource persistence helpers:
   together. A blocked request does not promote older work to success.
 - `RecordWorkflow` records one exact workflow handle per VDN. Replacing an
   accepted handle requires a separately defined recovery/reset flow.
-- `RecordNamespace` updates one member of the immutable batch while preserving
-  other records. Admission rejects progress entries outside `spec.namespaces`.
+- `RecordNamespace` updates one current member while preserving other records.
+  Status writes prune removed members and reject newly written entries outside
+  `spec.namespaces`.
 - `UpdateControlPlane` and `UpdateNamespace` patch only status from a persisted
   snapshot. Resource-version preconditions protect concurrent progress and spec
   changes; callers must recompute after conflicts and avoid external side effects

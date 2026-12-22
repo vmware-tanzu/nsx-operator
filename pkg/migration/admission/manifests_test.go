@@ -27,9 +27,11 @@ func TestTransitionValidationDeploymentManifests(t *testing.T) {
 	require.Equal(t, admissionv1.SideEffectClassNone, *hook.SideEffects)
 	require.Equal(t, TransitionValidationPath, *hook.ClientConfig.Service.Path)
 	require.Equal(t, "vmware-system-nsx", hook.ClientConfig.Service.Namespace)
-	require.Len(t, hook.Rules, 1)
+	require.Len(t, hook.Rules, 2)
 	require.Equal(t, []admissionv1.OperationType{admissionv1.Create, admissionv1.Update, admissionv1.Delete}, hook.Rules[0].Operations)
 	require.ElementsMatch(t, []string{"controlplanenetworktransitions", "namespacenetworktransitions"}, hook.Rules[0].Resources)
+	require.Equal(t, []admissionv1.OperationType{admissionv1.Update}, hook.Rules[1].Operations)
+	require.Equal(t, []string{"namespacenetworktransitions/status"}, hook.Rules[1].Resources)
 	data, err = os.ReadFile("../../../build/yaml/migration/admission/service.yaml")
 	require.NoError(t, err)
 	var svc corev1.Service

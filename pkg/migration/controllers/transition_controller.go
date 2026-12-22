@@ -44,6 +44,7 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=crd.nsx.vmware.com,resources=subnetipreservations;subnetports;ipaddressallocations,verbs=get;list;watch
 // +kubebuilder:rbac:groups=netoperator.vmware.com,resources=vdnsubnetlinks,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
+// +kubebuilder:rbac:groups=migration.network.vmware.com,resources=namespacenetworktransitions,verbs=update
 // +kubebuilder:rbac:groups=migration.network.vmware.com,resources=controlplanenetworktransitions/status;namespacenetworktransitions/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;create;update,namespace=vmware-system-nsx
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
@@ -93,6 +94,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 		if resource.Status == nil {
 			resource.Status = &api.NamespaceNetworkTransitionStatus{}
 		}
+		resource.Status.NamespaceStatuses = retainCurrentNamespaceStatuses(resource.Spec.Namespaces, resource.Status.NamespaceStatuses)
 		status, action = &resource.Status.TransitionStatus, resource.Spec.Action
 	}
 	// Terminal batch records are retained for audit after infrastructure finalization.
@@ -139,9 +141,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 		readyForDispatch := true
 		if r.Engine.Enabled && r.Stage == transition.Namespaces &&
 			r.Engine.Handlers[transition.Key{Stage: r.Stage, Action: action}] != nil &&
+			len(obj.(*api.NamespaceNetworkTransition).Spec.Namespaces) != 0 &&
 			(action != api.ActionCommit || status.IrreversibleAction != string(api.ActionCommit)) {
 			batch := obj.(*api.NamespaceNetworkTransition)
-			if identityErr := namespaces.Validate(ctx, r.reader(), batch.Spec.Namespaces); identityErr != nil {
+			identities, identityErr := namespaces.ReadIdentities(ctx, r.reader(), batch.Spec.Namespaces)
+			if identityErr != nil {
 				var unavailable *namespaces.UnavailableError
 				if !errors.As(identityErr, &unavailable) {
 					return ctrl.Result{}, fmt.Errorf("validating namespace members before %s: %w", action, identityErr)
@@ -150,6 +154,35 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 					fmt.Sprintf("Could not validate namespace members before %s: %v", action, identityErr))
 				reconcileErr = fmt.Errorf("validating namespace members before %s: %w", action, identityErr)
 				readyForDispatch = false
+			} else if batch.Annotations[namespaces.IdentityAnnotation] == "" {
+				if namespaceIdentityCreatedAfterBatch(batch.CreationTimestamp.Time, identities) {
+					transition.Block(status, obj.GetGeneration(), "NamespaceIdentityChanged", "A Namespace or SupervisorNamespace was created after this batch; create a new batch to use the replacement")
+					readyForDispatch = false
+				} else {
+					pins, err := namespaces.EncodeIdentityPins(identities)
+					if err != nil {
+						return ctrl.Result{}, err
+					}
+					if batch.Annotations == nil {
+						batch.Annotations = make(map[string]string, 1)
+					}
+					batch.Annotations[namespaces.IdentityAnnotation] = pins
+					if err := r.Update(ctx, batch); err != nil {
+						return ctrl.Result{}, fmt.Errorf("pinning Namespace identities before %s: %w", action, err)
+					}
+					return ctrl.Result{RequeueAfter: time.Second}, nil
+				}
+			} else {
+				matches, err := namespaces.MatchIdentityPins(batch.Annotations[namespaces.IdentityAnnotation], batch.Spec.Namespaces, identities)
+				if err != nil || !matches {
+					message := "Namespace identity membership changed since Evaluate"
+					if err != nil {
+						message = fmt.Sprintf("Namespace identity snapshot is invalid; create a new batch: %v", err)
+						reconcileErr = fmt.Errorf("validating pinned Namespace identities: %w", err)
+					}
+					transition.Block(status, obj.GetGeneration(), "NamespaceIdentityChanged", message)
+					readyForDispatch = false
+				}
 			}
 		}
 		if readyForDispatch && r.Engine.Enabled && r.Stage == transition.Namespaces && action == api.ActionExecute &&
@@ -194,6 +227,35 @@ func (r *Reconciler) Reconcile(ctx context.Context, key ctrl.Request) (ctrl.Resu
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	return ctrl.Result{RequeueAfter: result.RequeueAfter}, reconcileErr
+}
+
+func retainCurrentNamespaceStatuses(members []string, statuses []api.NamespaceStatus) []api.NamespaceStatus {
+	if len(statuses) == 0 {
+		return statuses
+	}
+	current := make(map[string]struct{}, len(members))
+	for _, name := range members {
+		current[name] = struct{}{}
+	}
+	retained := make([]api.NamespaceStatus, 0, len(statuses))
+	for _, status := range statuses {
+		if _, ok := current[status.Name]; ok {
+			retained = append(retained, status)
+		}
+	}
+	return retained
+}
+
+func namespaceIdentityCreatedAfterBatch(batchCreated time.Time, identities []namespaces.Identity) bool {
+	if batchCreated.IsZero() {
+		return false
+	}
+	for _, identity := range identities {
+		if identity.NamespaceCreationTimestamp.After(batchCreated) || identity.SupervisorCreationTimestamp.After(batchCreated) {
+			return true
+		}
+	}
+	return false
 }
 
 // namespaceExecuteBlock arbitrates the slot while the reconcile lock is held.

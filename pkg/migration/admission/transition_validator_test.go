@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/namespaces"
 )
 
 func TestNamespaceTransitionCreateValidatesLiveMembers(t *testing.T) {
@@ -67,6 +68,89 @@ func TestNamespaceTransitionCreateValidatesLiveMembers(t *testing.T) {
 			require.False(t, (TransitionValidator{}).Handle(context.Background(), req).Allowed, "missing reader must fail closed")
 		})
 	}
+}
+
+func TestNamespaceMembershipChangesAreLimitedToRetryableEvaluate(t *testing.T) {
+	tests := []struct {
+		name       string
+		oldAction  api.Action
+		newAction  api.Action
+		phase      string
+		state      api.ActionState
+		rollback   bool
+		newMembers []string
+		allowed    bool
+	}{
+		{name: "evaluation failed", oldAction: api.ActionEvaluate, newAction: api.ActionEvaluate, phase: api.PhaseEvaluationFailed, state: api.ActionStateFailed, newMembers: []string{"one"}, allowed: true},
+		{name: "needs input", oldAction: api.ActionEvaluate, newAction: api.ActionEvaluate, phase: api.PhaseNeedsInput, state: api.ActionStateRunning, newMembers: []string{"one"}, allowed: true},
+		{name: "blocked", oldAction: api.ActionEvaluate, newAction: api.ActionEvaluate, phase: api.PhaseBlocked, state: api.ActionStateRunning, newMembers: []string{"one"}, allowed: true},
+		{name: "successful evaluation freezes membership", oldAction: api.ActionEvaluate, newAction: api.ActionEvaluate, phase: api.PhaseEvaluationPassed, state: api.ActionStateSucceeded, newMembers: []string{"one"}},
+		{name: "running evaluation freezes membership", oldAction: api.ActionEvaluate, newAction: api.ActionEvaluate, phase: api.PhaseEvaluating, state: api.ActionStateRunning, newMembers: []string{"one"}},
+		{name: "execute freezes membership", oldAction: api.ActionExecute, newAction: api.ActionExecute, phase: api.PhaseExecuting, state: api.ActionStateRunning, newMembers: []string{"one"}},
+		{name: "verified rollback requests evaluate", oldAction: api.ActionRollback, newAction: api.ActionEvaluate, phase: api.PhaseRolledBack, state: api.ActionStateSucceeded, rollback: true, newMembers: []string{"one"}, allowed: true},
+		{name: "unverified rollback freezes membership", oldAction: api.ActionRollback, newAction: api.ActionEvaluate, phase: api.PhaseRolledBack, state: api.ActionStateSucceeded, newMembers: []string{"one"}},
+		{name: "add is rejected", oldAction: api.ActionEvaluate, newAction: api.ActionEvaluate, phase: api.PhaseEvaluationFailed, state: api.ActionStateFailed, newMembers: []string{"one", "three"}},
+		{name: "empty batch is rejected", oldAction: api.ActionEvaluate, newAction: api.ActionEvaluate, phase: api.PhaseEvaluationFailed, state: api.ActionStateFailed, newMembers: []string{}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			status := &api.TransitionStatus{LastAction: tc.oldAction, ActionState: tc.state, ActionGeneration: 4, ObservedGeneration: 4, Phase: tc.phase}
+			response := validateNamespaceMembershipChange(tc.oldAction, tc.newAction, 4, status, tc.rollback, []string{"one", "two"}, tc.newMembers)
+			require.Equal(t, tc.allowed, response == nil)
+		})
+	}
+	status := &api.TransitionStatus{LastAction: api.ActionRollback, ActionState: api.ActionStateSucceeded,
+		ActionGeneration: 3, ObservedGeneration: 3, Phase: api.PhaseRolledBack}
+	require.Nil(t, validateNamespaceMembershipChange(api.ActionEvaluate, api.ActionEvaluate, 4, status, true,
+		[]string{"one", "two"}, []string{"one"}), "the revised list may be edited before the new Evaluate starts")
+	require.Nil(t, validateNamespaceMembershipChange(api.ActionEvaluate, api.ActionEvaluate, 5, status, true,
+		[]string{"one", "two", "three"}, []string{"one", "three"}), "multiple edits remain allowed until the new Evaluate starts")
+}
+
+func TestNamespaceMembershipHelpersRejectDuplicateNames(t *testing.T) {
+	require.False(t, sameNamespaceMembers([]string{"one", "two"}, []string{"one", "one"}))
+	require.False(t, isStrictSubset([]string{"one", "one"}, []string{"one", "two"}))
+	require.False(t, isStrictSubset([]string{"one"}, []string{"one", "one"}))
+	require.True(t, isStrictSubset([]string{"one"}, []string{"one", "two"}))
+}
+
+func TestNamespaceStatusMembershipAllowsCleanupButRejectsNewOutOfBatchRecords(t *testing.T) {
+	oldStatus := &api.NamespaceNetworkTransitionStatus{
+		NamespaceStatuses: []api.NamespaceStatus{{Name: "removed", Phase: api.PhaseCompleted}},
+	}
+	retained := oldStatus.DeepCopy()
+	require.Nil(t, validateNamespaceStatusMembership(oldStatus, retained, []string{"current"}))
+
+	pruned := &api.NamespaceNetworkTransitionStatus{}
+	require.Nil(t, validateNamespaceStatusMembership(oldStatus, pruned, []string{"current"}))
+
+	added := oldStatus.DeepCopy()
+	added.NamespaceStatuses = append(added.NamespaceStatuses, api.NamespaceStatus{Name: "outside", Phase: api.PhaseCompleted})
+	response := validateNamespaceStatusMembership(oldStatus, added, []string{"current"})
+	require.NotNil(t, response)
+	require.Contains(t, response.Result.Message, "outside the batch")
+
+	changed := oldStatus.DeepCopy()
+	changed.NamespaceStatuses[0].Message = "new information for removed namespace"
+	response = validateNamespaceStatusMembership(oldStatus, changed, []string{"current"})
+	require.NotNil(t, response)
+}
+
+func TestNamespaceIdentityAnnotationIsControllerManaged(t *testing.T) {
+	oldAnnotations := map[string]string{}
+	newAnnotations := map[string]string{namespaces.IdentityAnnotation: "[]"}
+	controller := "system:serviceaccount:vmware-system-nsx:ncp-svc-account"
+
+	require.NotNil(t, validateIdentityAnnotation(nil, newAnnotations, admissionv1.Create, controller, controller),
+		"users cannot choose the initial identity pin")
+	require.NotNil(t, validateIdentityAnnotation(oldAnnotations, newAnnotations, admissionv1.Update, "user", controller),
+		"users cannot add identity pins")
+	require.Nil(t, validateIdentityAnnotation(oldAnnotations, newAnnotations, admissionv1.Update, controller, controller),
+		"the controller may write the initial pin")
+	require.Nil(t, validateIdentityAnnotation(newAnnotations, newAnnotations, admissionv1.Update, "user", controller),
+		"an unchanged pin is allowed")
+	require.NotNil(t, validateIdentityAnnotation(newAnnotations, oldAnnotations, admissionv1.Update, controller, controller),
+		"even the controller cannot replace or clear an established pin")
 }
 
 func TestEvaluateToExecuteCheckpoint(t *testing.T) {

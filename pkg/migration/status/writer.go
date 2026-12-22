@@ -48,8 +48,8 @@ func UpdateControlPlane(ctx context.Context, c client.Client, snapshot *api.Cont
 }
 
 // UpdateNamespace patches only batch status with the same optimistic-concurrency
-// contract as UpdateControlPlane. Namespace membership comes from the snapshot's
-// immutable spec.namespaces; no aggregate counters are persisted.
+// contract as UpdateControlPlane. Membership comes from the persisted spec; stale
+// per-member records are pruned after allowed membership edits.
 func UpdateNamespace(ctx context.Context, c client.Client, snapshot *api.NamespaceNetworkTransition, mutate func(*api.NamespaceNetworkTransitionStatus) error) (*api.NamespaceNetworkTransition, error) {
 	if snapshot == nil || mutate == nil {
 		return nil, fmt.Errorf("snapshot and status mutation are required")
@@ -58,6 +58,20 @@ func UpdateNamespace(ctx context.Context, c client.Client, snapshot *api.Namespa
 	if updated.Status == nil {
 		updated.Status = &api.NamespaceNetworkTransitionStatus{}
 	}
+	members := make(map[string]bool, len(snapshot.Spec.Namespaces))
+	for _, name := range snapshot.Spec.Namespaces {
+		members[name] = true
+	}
+	// A membership edit can leave historical status behind until this retry-safe
+	// status patch lands. Drop only entries for removed members before applying
+	// the caller's mutation; newly written out-of-scope entries remain errors.
+	retained := updated.Status.NamespaceStatuses[:0]
+	for _, entry := range updated.Status.NamespaceStatuses {
+		if members[entry.Name] {
+			retained = append(retained, entry)
+		}
+	}
+	updated.Status.NamespaceStatuses = retained
 	if err := mutate(updated.Status); err != nil {
 		return nil, err
 	}
@@ -70,10 +84,6 @@ func UpdateNamespace(ctx context.Context, c client.Client, snapshot *api.Namespa
 	}
 	if err := validateGenerations(&updated.Status.TransitionStatus, previous, snapshot.Generation); err != nil {
 		return nil, err
-	}
-	members := make(map[string]bool, len(snapshot.Spec.Namespaces))
-	for _, name := range snapshot.Spec.Namespaces {
-		members[name] = true
 	}
 	for _, entry := range updated.Status.NamespaceStatuses {
 		if !members[entry.Name] {

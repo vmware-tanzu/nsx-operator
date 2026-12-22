@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/namespaces"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/transition"
 )
 
@@ -72,6 +73,37 @@ func TestReconcileStatus(t *testing.T) {
 	}
 }
 
+func TestRetainCurrentNamespaceStatuses(t *testing.T) {
+	got := retainCurrentNamespaceStatuses([]string{"one", "three"}, []api.NamespaceStatus{
+		{Name: "one", Phase: api.PhaseEvaluationFailed},
+		{Name: "two", Phase: api.PhaseEvaluationFailed},
+	})
+	require.Equal(t, []api.NamespaceStatus{{Name: "one", Phase: api.PhaseEvaluationFailed}}, got)
+}
+
+func TestNamespaceIdentityHelpersDetectReplacement(t *testing.T) {
+	current := []namespaces.Identity{{Name: "tenant", NamespaceUID: "namespace-uid", SupervisorNamespaceUID: "supervisor-uid"}}
+	encoded, err := namespaces.EncodeIdentityPins(current)
+	require.NoError(t, err)
+	matches, err := namespaces.MatchIdentityPins(encoded, []string{"tenant"}, current)
+	require.NoError(t, err)
+	require.True(t, matches)
+	current[0].NamespaceUID = "replacement-uid"
+	matches, err = namespaces.MatchIdentityPins(encoded, []string{"tenant"}, current)
+	require.NoError(t, err)
+	require.False(t, matches)
+	matches, err = namespaces.MatchIdentityPins(encoded, []string{"other"}, current)
+	require.NoError(t, err)
+	require.False(t, matches, "a new batch member must not be missing from the original pin")
+}
+
+func namespacePinAnnotation(t *testing.T, name, namespaceUID, supervisorUID string) map[string]string {
+	t.Helper()
+	encoded, err := namespaces.EncodeIdentityPins([]namespaces.Identity{{Name: name, NamespaceUID: types.UID(namespaceUID), SupervisorNamespaceUID: types.UID(supervisorUID)}})
+	require.NoError(t, err)
+	return map[string]string{namespaces.IdentityAnnotation: encoded}
+}
+
 func TestNamespaceInfrastructureGate(t *testing.T) {
 	for _, state := range []api.ActionState{"", api.ActionStateRunning, api.ActionStateFailed, api.ActionStateSucceeded} {
 		ready := state == api.ActionStateSucceeded
@@ -103,6 +135,114 @@ func TestNamespaceInfrastructureGate(t *testing.T) {
 	}
 }
 
+func TestNamespaceIdentityIsPinnedBeforeEvaluateAndReplacementBlocksExecute(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	supervisorGVK := schema.GroupVersion{Group: "iaas.vmware.com", Version: "v1alpha2"}.WithKind("SupervisorNamespace")
+	scheme.AddKnownTypeWithName(supervisorGVK, &unstructured.Unstructured{})
+	scheme.AddKnownTypeWithName(supervisorGVK.GroupVersion().WithKind("SupervisorNamespaceList"), &unstructured.UnstructuredList{})
+
+	infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 1},
+		Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+			LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1,
+			ObservedGeneration: 1, Phase: api.PhaseInfraTransitionComplete,
+			Conditions: []metav1.Condition{{Type: api.ConditionInfraTransitionComplete, Status: metav1.ConditionTrue, ObservedGeneration: 1}},
+		}}}
+	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "identity-batch", Generation: 1},
+		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionEvaluate}, Namespaces: []string{"tenant"}}}
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "first-namespace-uid"}}
+	supervisor := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace",
+		"metadata": map[string]any{"name": "tenant", "uid": "first-supervisor-uid"},
+	}}
+	supervisor.SetGroupVersionKind(supervisorGVK)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, batch).WithObjects(infra, batch, namespace, supervisor).Build()
+	var evaluateCalls, executeCalls int
+	engine := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{
+		{Stage: transition.Namespaces, Action: api.ActionEvaluate}: actionHandlerFunc(func(_ context.Context, req transition.Request) (transition.Result, error) {
+			evaluateCalls++
+			require.Equal(t, namespacePinAnnotation(t, "tenant", "first-namespace-uid", "first-supervisor-uid")[namespaces.IdentityAnnotation], req.Object.(*api.NamespaceNetworkTransition).Annotations[namespaces.IdentityAnnotation])
+			return transition.Result{Outcome: transition.OutcomeSucceeded}, nil
+		}),
+		{Stage: transition.Namespaces, Action: api.ActionExecute}: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
+			executeCalls++
+			return transition.Result{Outcome: transition.OutcomeSucceeded}, nil
+		}),
+	}}
+	r := Reconciler{Client: c, APIReader: c, Engine: engine, Stage: transition.Namespaces}
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: batch.Name}}
+	result, err := r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	require.Zero(t, evaluateCalls, "identity must persist before Evaluate dispatch")
+	_, err = r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	_, err = r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Equal(t, 1, evaluateCalls)
+
+	current := &api.NamespaceNetworkTransition{}
+	require.NoError(t, c.Get(ctx, request.NamespacedName, current))
+	current.Spec.Action = api.ActionExecute
+	current.Generation++
+	require.NoError(t, c.Update(ctx, current))
+	require.NoError(t, c.Delete(ctx, namespace))
+	replacement := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "replacement-namespace-uid"}}
+	require.NoError(t, c.Create(ctx, replacement))
+
+	_, err = r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Zero(t, executeCalls, "same-name replacement must not inherit the successful Evaluate")
+	require.NoError(t, c.Get(ctx, request.NamespacedName, current))
+	require.Equal(t, "NamespaceIdentityChanged", meta.FindStatusCondition(current.Status.Conditions, api.ConditionReady).Reason)
+}
+
+func TestReplacementBeforeFirstIdentityPinBlocksEvaluate(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	supervisorGVK := schema.GroupVersion{Group: "iaas.vmware.com", Version: "v1alpha2"}.WithKind("SupervisorNamespace")
+	scheme.AddKnownTypeWithName(supervisorGVK, &unstructured.Unstructured{})
+	scheme.AddKnownTypeWithName(supervisorGVK.GroupVersion().WithKind("SupervisorNamespaceList"), &unstructured.UnstructuredList{})
+
+	createdBeforeReplacement := metav1.NewTime(time.Now().Add(-time.Hour))
+	createdAfterBatch := metav1.NewTime(time.Now())
+	infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 1},
+		Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+			LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 1,
+			ObservedGeneration: 1, Phase: api.PhaseInfraTransitionComplete,
+			Conditions: []metav1.Condition{{Type: api.ConditionInfraTransitionComplete, Status: metav1.ConditionTrue, ObservedGeneration: 1}},
+		}}}
+	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "replacement-before-pin", Generation: 1, CreationTimestamp: createdBeforeReplacement},
+		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionEvaluate}, Namespaces: []string{"tenant"}}}
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "replacement-namespace-uid", CreationTimestamp: createdAfterBatch}}
+	supervisor := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace",
+		"metadata": map[string]any{"name": "tenant", "uid": "replacement-supervisor-uid", "creationTimestamp": createdAfterBatch.Format(time.RFC3339Nano)},
+	}}
+	supervisor.SetGroupVersionKind(supervisorGVK)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(infra, batch).WithObjects(infra, batch, namespace, supervisor).Build()
+	var evaluateCalls int
+	engine := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{
+		{Stage: transition.Namespaces, Action: api.ActionEvaluate}: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
+			evaluateCalls++
+			return transition.Result{Outcome: transition.OutcomeSucceeded}, nil
+		}),
+	}}
+	r := Reconciler{Client: c, APIReader: c, Engine: engine, Stage: transition.Namespaces}
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: batch.Name}}
+	_, err := r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Zero(t, evaluateCalls, "a same-name replacement created after the batch must not be evaluated")
+	current := &api.NamespaceNetworkTransition{}
+	require.NoError(t, c.Get(ctx, request.NamespacedName, current))
+	require.Empty(t, current.Annotations[namespaces.IdentityAnnotation], "replacement UIDs must not be pinned")
+	require.Equal(t, "NamespaceIdentityChanged", meta.FindStatusCondition(current.Status.Conditions, api.ConditionReady).Reason)
+}
+
 func TestNamespaceExecuteValidatesMembersBeforeDispatch(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
@@ -117,11 +257,9 @@ func TestNamespaceExecuteValidatesMembersBeforeDispatch(t *testing.T) {
 			Phase: "InfraTransitionComplete", LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 5,
 			Conditions: []metav1.Condition{{Type: "InfraTransitionComplete", Status: metav1.ConditionTrue, Reason: "ActionCompleted", ObservedGeneration: 5}},
 		}}}
-	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 3},
-		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}},
-		Status: &api.NamespaceNetworkTransitionStatus{
-			TransitionStatus: api.TransitionStatus{LastAction: api.ActionEvaluate, ActionState: api.ActionStateSucceeded, ActionGeneration: 2},
-		}}
+	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 3, Annotations: namespacePinAnnotation(t, "tenant", "namespace-uid", "supervisor-uid")},
+		Spec:   api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}},
+		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionEvaluate, ActionState: api.ActionStateSucceeded, ActionGeneration: 2}}}
 	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "namespace-uid", Finalizers: []string{"test.example/retain"}}}
 	supervisorNamespace := &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace",
@@ -211,11 +349,9 @@ func TestEvaluateFailurePersistsStatus(t *testing.T) {
 			Phase: "InfraTransitionComplete", LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 3,
 			Conditions: []metav1.Condition{{Type: "InfraTransitionComplete", Status: metav1.ConditionTrue, Reason: "ActionCompleted", ObservedGeneration: 3}},
 		}}}
-	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 4},
-		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionEvaluate}, Namespaces: []string{"tenant"}},
-		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
-			LastAction: api.ActionEvaluate, ActionState: api.ActionStateRunning, ActionGeneration: 4,
-		}}}
+	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 4, Annotations: namespacePinAnnotation(t, "tenant", "namespace-uid", "supervisor-uid")},
+		Spec:   api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionEvaluate}, Namespaces: []string{"tenant"}},
+		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionEvaluate, ActionState: api.ActionStateRunning, ActionGeneration: 4}}}
 	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "namespace-uid"}}
 	supervisor := &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace",
@@ -367,6 +503,10 @@ func arbitrationIdentityFixtures(t *testing.T, scheme *runtime.Scheme, batches .
 	for _, batch := range batches {
 		name := batch.Name + "-tenant"
 		batch.Spec.Namespaces = []string{name}
+		if batch.Status == nil {
+			batch.Status = &api.NamespaceNetworkTransitionStatus{}
+		}
+		batch.Annotations = namespacePinAnnotation(t, name, name+"-uid", name+"-supervisor-uid")
 		supervisor := &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace", "metadata": map[string]interface{}{"name": name, "uid": name + "-supervisor-uid"}}}
 		supervisor.SetGroupVersionKind(gvk)
 		objects = append(objects, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name + "-uid")}}, supervisor)
@@ -635,11 +775,9 @@ func TestNamespaceCommitCheckpointAndInfrastructureRecovery(t *testing.T) {
 	supervisorGVK := schema.GroupVersion{Group: "iaas.vmware.com", Version: "v1alpha2"}.WithKind("SupervisorNamespace")
 	scheme.AddKnownTypeWithName(supervisorGVK, &unstructured.Unstructured{})
 	scheme.AddKnownTypeWithName(supervisorGVK.GroupVersion().WithKind("SupervisorNamespaceList"), &unstructured.UnstructuredList{})
-	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 5},
-		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionCommit}, Namespaces: []string{"tenant"}},
-		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
-			LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 4, Phase: "Completed"},
-		}}
+	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 5, Annotations: namespacePinAnnotation(t, "tenant", "namespace-uid", "supervisor-uid")},
+		Spec:   api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionCommit}, Namespaces: []string{"tenant"}},
+		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 4, Phase: "Completed"}}}
 	checkpointFailure := errors.New("status write failed")
 	rejectCheckpoint := false
 	supervisor := &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace", "metadata": map[string]interface{}{"name": "tenant", "uid": "supervisor-uid"}}}
@@ -871,11 +1009,9 @@ func TestPendingFinalizeDoesNotStrandNamespaceExecution(t *testing.T) {
 	infra := &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 5},
 		Spec:   api.ControlPlaneNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionFinalize}},
 		Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 4, Phase: "InfraTransitionComplete", Conditions: []metav1.Condition{{Type: "InfraTransitionComplete", Status: metav1.ConditionTrue, ObservedGeneration: 4}}}}}
-	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 3},
-		Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}},
-		Status: &api.NamespaceNetworkTransitionStatus{
-			TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 3},
-		}}
+	batch := &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 3, Annotations: namespacePinAnnotation(t, "tenant", "namespace-uid", "supervisor-uid")},
+		Spec:   api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"tenant"}},
+		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ActionGeneration: 3}}}
 	supervisor := &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace", "metadata": map[string]interface{}{"name": "tenant", "uid": "supervisor-uid"}}}
 	supervisor.SetGroupVersionKind(supervisorGVK)
 	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "namespace-uid"}}
