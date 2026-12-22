@@ -79,10 +79,18 @@ func TestSubnetIPPoolsStorage_Destroy(t *testing.T) {
 func TestSubnetIPPoolsStorage_ListSelector(t *testing.T) {
 	r := newSubnetIPPoolsREST()
 	ctx := request.WithNamespace(context.Background(), "ns1")
-	_, err := r.List(ctx, nil)
-	require.True(t, k8serrors.IsBadRequest(err), "%v", err)
+	for _, opts := range []*metainternalversion.ListOptions{
+		nil,
+		{},
+		{FieldSelector: fields.Everything()},
+		{FieldSelector: fields.OneTermEqualSelector("subnetName", "")},
+	} {
+		_, err := r.List(ctx, opts)
+		require.True(t, k8serrors.IsNotFound(err), "%v", err)
+		require.EqualError(t, err, "subnetName field selector is required")
+	}
 
-	for _, selector := range []string{"", "name=sub1", "subnetName!=sub1", "subnetName=", "subnetName=sub1,name=pool"} {
+	for _, selector := range []string{"name=sub1", "subnetName!=sub1", "subnetName=sub1,name=pool"} {
 		t.Run(selector, func(t *testing.T) {
 			parsed, err := fields.ParseSelector(selector)
 			require.NoError(t, err)
@@ -92,8 +100,12 @@ func TestSubnetIPPoolsStorage_ListSelector(t *testing.T) {
 	}
 
 	// A valid selector reaches storage, which reports that the selected Subnet is absent.
-	_, err = r.List(ctx, &metainternalversion.ListOptions{
+	_, err := r.List(ctx, &metainternalversion.ListOptions{
 		FieldSelector: fields.OneTermEqualSelector("subnetName", "sub1"),
 	})
 	require.True(t, k8serrors.IsNotFound(err), "%v", err)
+	var statusErr *k8serrors.StatusError
+	require.ErrorAs(t, err, &statusErr)
+	require.NotNil(t, statusErr.ErrStatus.Details)
+	require.Equal(t, "sub1", statusErr.ErrStatus.Details.Name)
 }

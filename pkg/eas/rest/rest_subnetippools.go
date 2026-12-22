@@ -55,15 +55,22 @@ func (r *subnetIPPoolsStorage) Get(ctx context.Context, name string, _ *metav1.G
 
 func (r *subnetIPPoolsStorage) NewList() runtime.Object { return &easv1alpha1.SubnetIPPoolList{} }
 func (r *subnetIPPoolsStorage) List(ctx context.Context, opts *metainternalversion.ListOptions) (runtime.Object, error) {
-	if opts == nil || opts.FieldSelector == nil {
-		return nil, k8serrors.NewBadRequest("subnetName field selector is required")
+	var subnetName string
+	if opts != nil && opts.FieldSelector != nil && !opts.FieldSelector.Empty() {
+		reqs := opts.FieldSelector.Requirements()
+		if len(reqs) != 1 || reqs[0].Field != "subnetName" || (string(reqs[0].Operator) != "=" && string(reqs[0].Operator) != "==") {
+			return nil, k8serrors.NewBadRequest("exact subnetName field selector is required")
+		}
+		subnetName = reqs[0].Value
 	}
-	reqs := opts.FieldSelector.Requirements()
-	if len(reqs) != 1 || reqs[0].Field != "subnetName" || (string(reqs[0].Operator) != "=" && string(reqs[0].Operator) != "==") || reqs[0].Value == "" {
-		return nil, k8serrors.NewBadRequest("exact subnetName field selector is required")
+	// Pools are exposed only as a collection scoped to a specific Subnet.
+	if subnetName == "" {
+		err := k8serrors.NewNotFound(easv1alpha1.GroupVersion.WithResource("subnetippools").GroupResource(), "")
+		err.ErrStatus.Message = "subnetName field selector is required"
+		return nil, err
 	}
 	ns, _ := request.NamespaceFrom(ctx)
-	return r.store.List(ctx, ns, reqs[0].Value)
+	return r.store.List(ctx, ns, subnetName)
 }
 
 func (r *subnetIPPoolsStorage) ConvertToTable(_ context.Context, object runtime.Object, _ runtime.Object) (*metav1.Table, error) {
