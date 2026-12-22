@@ -23,10 +23,10 @@ type batchDVPG struct {
 	linkedPath string
 }
 
-func (c *Converter) reconcileGroup(ctx context.Context, scope types.UID, group []batchDVPG, results map[string]ConversionResult) error {
+func (c *Converter) reconcileGroup(ctx context.Context, scope types.UID, group []batchDVPG, results map[string]ConversionResult, checkpoint WorkflowCheckpoint) error {
 	if len(group) == 1 {
 		member := group[0]
-		result, err := c.reconcile(ctx, member.conversion, member.linkedPath)
+		result, err := c.reconcile(ctx, member.conversion, member.linkedPath, checkpoint)
 		results[*member.tag.Tag] = result
 		return err
 	}
@@ -67,7 +67,7 @@ func (c *Converter) reconcileGroup(ctx context.Context, scope types.UID, group [
 		if results[key].WorkflowID == id {
 			continue
 		}
-		result, err := c.reconcileSingle(ctx, member.conversion, member.linkedPath, member.tag, false)
+		result, err := c.reconcileSingle(ctx, member.conversion, member.linkedPath, member.tag, false, checkpoint)
 		results[key] = result
 		if errors.Is(err, errUnconvertedDVPG) {
 			if found {
@@ -93,6 +93,12 @@ func (c *Converter) reconcileGroup(ctx context.Context, scope types.UID, group [
 	for _, member := range selected {
 		request.DvpgSpec = append(request.DvpgSpec, member.conversion.Workflow.DvpgSpec[0])
 		results[*member.tag.Tag] = ConversionResult{WorkflowID: id}
+	}
+	if checkpoint != nil {
+		persisted, err := checkpoint(id)
+		if err != nil || !persisted {
+			return err
+		}
 	}
 	if !found {
 		return c.putPlan(ctx, request)

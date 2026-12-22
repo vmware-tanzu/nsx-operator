@@ -54,7 +54,7 @@ func TestStatusPersistence(t *testing.T) {
 				if err := RecordAction(s, api.ActionEvaluate, api.ActionStateRunning, 1); err != nil {
 					return err
 				}
-				if err := RecordWorkflow(s, api.NSXWorkflowStatus{VDNName: "vdn-a", WorkflowID: "workflow-a"}); err != nil {
+				if err := RecordWorkflow(s, api.NSXWorkflowStatus{VDNName: "vdn-a", WorkflowIDs: []string{"workflow-a"}}); err != nil {
 					return err
 				}
 				return Observe(s, 1, api.PhaseEvaluating, metav1.Condition{Type: api.ConditionReady, Status: metav1.ConditionFalse, Reason: "InProgress"})
@@ -74,17 +74,17 @@ func TestStatusPersistence(t *testing.T) {
 			// A concurrent reporter adds another workflow. Replacing the status list
 			// from the older snapshot must conflict, not lose that reporter's handle.
 			concurrent, err := tc.update(c, read, func(s *api.TransitionStatus) error {
-				return RecordWorkflow(s, api.NSXWorkflowStatus{VDNName: "vdn-b", WorkflowID: "workflow-b"})
+				return RecordWorkflow(s, api.NSXWorkflowStatus{VDNName: "vdn-b", WorkflowIDs: []string{"workflow-b"}})
 			})
 			require.NoError(t, err)
 			_, err = tc.update(c, read, func(s *api.TransitionStatus) error {
-				return RecordWorkflow(s, api.NSXWorkflowStatus{VDNName: "vdn-c", WorkflowID: "workflow-c"})
+				return RecordWorkflow(s, api.NSXWorkflowStatus{VDNName: "vdn-c", WorkflowIDs: []string{"workflow-c"}})
 			})
 			require.True(t, apierrors.IsConflict(err), "%v", err)
 			require.NoError(t, c.Get(ctx, key, concurrent))
 			require.Len(t, tc.status(concurrent).NSXWorkflows, 2)
 			retried, err := tc.update(c, concurrent, func(s *api.TransitionStatus) error {
-				return RecordWorkflow(s, api.NSXWorkflowStatus{VDNName: "vdn-c", WorkflowID: "workflow-c"})
+				return RecordWorkflow(s, api.NSXWorkflowStatus{VDNName: "vdn-c", WorkflowIDs: []string{"workflow-c"}})
 			})
 			require.NoError(t, err)
 			require.Len(t, tc.status(retried).NSXWorkflows, 3)

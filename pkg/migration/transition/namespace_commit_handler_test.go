@@ -19,31 +19,32 @@ import (
 
 type workflowDeleterFunc func(context.Context, string) error
 
+func verifiedWorkflowCommit(context.Context, *api.NamespaceNetworkTransition, []string) error {
+	return nil
+}
+
 func (f workflowDeleterFunc) DeleteWorkflow(ctx context.Context, id string) error {
 	return f(ctx, id)
 }
 
-func TestValidateCommitWorkflowIDs(t *testing.T) {
-	ids, err := validateCommitWorkflowIDs([]api.NSXWorkflowStatus{
+func TestVDNWorkflowIDs(t *testing.T) {
+	ids, err := vdnWorkflowIDs([]api.NSXWorkflowStatus{
 		{VDNName: "vdn-b", WorkflowID: "workflow-b"},
-		{VDNName: "vdn-a", WorkflowID: "workflow-a"},
+		{VDNName: "vdn-a", WorkflowIDs: []string{"workflow-c", "workflow-a"}},
+		{VDNName: "vdn-alias", WorkflowIDs: []string{"workflow-a"}},
 	})
 	require.NoError(t, err)
-	require.Equal(t, []string{"workflow-a", "workflow-b"}, ids)
+	require.Equal(t, []string{"workflow-a", "workflow-b", "workflow-c"}, ids)
 
 	tests := []struct {
 		name      string
 		workflows []api.NSXWorkflowStatus
 		wantError string
 	}{
-		{
-			name:      "no recorded workflows",
-			workflows: nil,
-			wantError: "no recorded NSX workflows",
-		},
+
 		{
 			name:      "missing VDN name",
-			workflows: []api.NSXWorkflowStatus{{WorkflowID: "workflow-a"}},
+			workflows: []api.NSXWorkflowStatus{{WorkflowIDs: []string{"workflow-a"}}},
 			wantError: "incomplete workflow identity",
 		},
 		{
@@ -52,21 +53,13 @@ func TestValidateCommitWorkflowIDs(t *testing.T) {
 			wantError: "incomplete workflow identity",
 		},
 		{
-			name: "duplicate workflow ID",
-			workflows: []api.NSXWorkflowStatus{
-				{VDNName: "vdn-a", WorkflowID: "workflow-a"},
-				{VDNName: "vdn-b", WorkflowID: "workflow-a"},
-			},
-			wantError: "duplicate workflow ID",
-		},
-		{
 			name: "too many workflows",
 			workflows: func() []api.NSXWorkflowStatus {
 				workflows := make([]api.NSXWorkflowStatus, 1001)
 				for i := range workflows {
 					workflows[i] = api.NSXWorkflowStatus{
-						VDNName:    "vdn-" + strconv.Itoa(i),
-						WorkflowID: "workflow-" + strconv.Itoa(i),
+						VDNName:     "vdn-" + strconv.Itoa(i),
+						WorkflowIDs: []string{"workflow-" + strconv.Itoa(i)},
 					}
 				}
 				return workflows
@@ -76,7 +69,7 @@ func TestValidateCommitWorkflowIDs(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := validateCommitWorkflowIDs(test.workflows)
+			_, err := vdnWorkflowIDs(test.workflows)
 			require.ErrorContains(t, err, test.wantError)
 		})
 	}
@@ -121,10 +114,10 @@ func TestNamespaceCommitCheckpointsBeforeDeletingRecordedWorkflows(t *testing.T)
 	}
 	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch).Build()
 	status := &api.TransitionStatus{
-		NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "vdn-b", WorkflowID: "workflow-b"}, {VDNName: "vdn-a", WorkflowID: "workflow-a"}},
+		NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "vdn-b", WorkflowIDs: []string{"workflow-b"}}, {VDNName: "vdn-a", WorkflowIDs: []string{"workflow-a"}}},
 	}
 	var deleted []string
-	handler := NamespaceCommitHandler{Reader: reader, Workflows: workflowDeleterFunc(func(_ context.Context, id string) error {
+	handler := NamespaceCommitHandler{Reader: reader, VerifyWorkflowCommit: verifiedWorkflowCommit, Workflows: workflowDeleterFunc(func(_ context.Context, id string) error {
 		deleted = append(deleted, id)
 		return nil
 	})}
@@ -141,6 +134,52 @@ func TestNamespaceCommitCheckpointsBeforeDeletingRecordedWorkflows(t *testing.T)
 	require.Equal(t, []string{"workflow-a", "workflow-b"}, deleted)
 }
 
+func TestNamespaceCommitRequiresLiveDependencyVerification(t *testing.T) {
+	ctx := t.Context()
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	batch := &api.NamespaceNetworkTransition{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch"},
+		Spec:       api.NamespaceNetworkTransitionSpec{Namespaces: []string{"tenant"}},
+		Status:     &api.NamespaceNetworkTransitionStatus{NamespaceStatuses: []api.NamespaceStatus{{Name: "tenant", Phase: "Completed"}}},
+	}
+	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch).Build()
+	deleted := 0
+	handler := NamespaceCommitHandler{Reader: reader, Workflows: workflowDeleterFunc(func(context.Context, string) error {
+		deleted++
+		return nil
+	})}
+	status := &api.TransitionStatus{NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "vdn", WorkflowIDs: []string{"workflow"}}}}
+	req := Request{Stage: Namespaces, Object: batch, Action: api.ActionCommit, Generation: 2, Status: status}
+	_, err := handler.Reconcile(ctx, req)
+	require.ErrorIs(t, err, errWorkflowCommitVerificationUnavailable)
+	require.ErrorAs(t, err, new(terminalFailure))
+	require.Empty(t, status.IrreversibleAction)
+	require.Zero(t, deleted)
+
+	dependent := errors.New("backing is still needed by another consumer")
+	handler.VerifyWorkflowCommit = func(context.Context, *api.NamespaceNetworkTransition, []string) error { return dependent }
+	_, err = handler.Reconcile(ctx, req)
+	require.ErrorIs(t, err, dependent)
+	require.Empty(t, status.IrreversibleAction)
+	require.Zero(t, deleted)
+
+	handler.VerifyWorkflowCommit = verifiedWorkflowCommit
+	result, err := handler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, OutcomeCheckpointIrreversible, result.Outcome)
+	status.IrreversibleAction = string(api.ActionCommit)
+	handler.VerifyWorkflowCommit = func(context.Context, *api.NamespaceNetworkTransition, []string) error { return dependent }
+	_, err = handler.Reconcile(ctx, req)
+	require.ErrorIs(t, err, dependent, "dependencies must be rechecked after the irreversible checkpoint")
+	require.Zero(t, deleted)
+	handler.VerifyWorkflowCommit = verifiedWorkflowCommit
+	result, err = handler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, OutcomeSucceeded, result.Outcome)
+	require.Equal(t, 1, deleted)
+}
+
 func TestNamespaceCommitFailureResumesWithSameWorkflowIdentities(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
@@ -155,13 +194,13 @@ func TestNamespaceCommitFailureResumesWithSameWorkflowIdentities(t *testing.T) {
 	}
 	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch).Build()
 	status := &api.TransitionStatus{
-		NSXWorkflows:       []api.NSXWorkflowStatus{{VDNName: "vdn-a", WorkflowID: "workflow-a"}, {VDNName: "vdn-b", WorkflowID: "workflow-b"}},
+		NSXWorkflows:       []api.NSXWorkflowStatus{{VDNName: "vdn-a", WorkflowIDs: []string{"workflow-a"}}, {VDNName: "vdn-b", WorkflowIDs: []string{"workflow-b"}}},
 		IrreversibleAction: string(api.ActionCommit),
 	}
 	failure := errors.New("NSX temporarily unavailable")
 	failSecond := true
 	var calls []string
-	handler := NamespaceCommitHandler{Reader: reader, Workflows: workflowDeleterFunc(func(_ context.Context, id string) error {
+	handler := NamespaceCommitHandler{Reader: reader, VerifyWorkflowCommit: verifiedWorkflowCommit, Workflows: workflowDeleterFunc(func(_ context.Context, id string) error {
 		calls = append(calls, id)
 		if id == "workflow-b" && failSecond {
 			return failure
@@ -196,20 +235,40 @@ func TestNamespaceCommitRejectsSharedWorkflowAndIncompleteBatch(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "other-batch"},
 		Spec:       api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{"other"}},
 		Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
-			NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "shared-vdn", WorkflowID: "workflow-a"}},
+			NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "shared-vdn", WorkflowIDs: []string{"workflow-a", "workflow-c"}}},
 		}},
 	}
 	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch, shared).Build()
 	deleted := 0
-	handler := NamespaceCommitHandler{Reader: reader, Workflows: workflowDeleterFunc(func(context.Context, string) error { deleted++; return nil })}
-	status := &api.TransitionStatus{NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "vdn-a", WorkflowID: "workflow-a"}}}
+	handler := NamespaceCommitHandler{Reader: reader, VerifyWorkflowCommit: verifiedWorkflowCommit, Workflows: workflowDeleterFunc(func(context.Context, string) error { deleted++; return nil })}
+	status := &api.TransitionStatus{NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "vdn-a", WorkflowIDs: []string{"workflow-a"}}}}
 	req := Request{Stage: Namespaces, Object: batch, Action: api.ActionCommit, Generation: 2, Status: status}
 	_, err := handler.Reconcile(ctx, req)
 	require.ErrorContains(t, err, "still referenced by namespace transition")
 	require.Empty(t, status.IrreversibleAction)
 	require.Zero(t, deleted)
 
-	require.NoError(t, reader.Delete(ctx, shared))
+	shared.Status.LastAction = api.ActionEvaluate
+	shared.Status.RollbackComplete = true
+	require.NoError(t, reader.Update(ctx, shared))
+	result, err := handler.Reconcile(ctx, req)
+	require.NoError(t, err, "a queued Execute must not retain a rolled-back workflow")
+	require.Equal(t, OutcomeCheckpointIrreversible, result.Outcome)
+
+	shared.Status.LastAction = api.ActionExecute
+	shared.Status.ActionGeneration = 3
+	shared.Status.RollbackComplete = false
+	shared.Status.NSXWorkflows = []api.NSXWorkflowStatus{{VDNName: "vdn-b", WorkflowIDs: []string{"workflow-b"}}}
+	require.NoError(t, reader.Update(ctx, shared))
+	result, err = handler.Reconcile(ctx, req)
+	require.NoError(t, err, "the current VDN workflow list contains no shared handle")
+	require.Equal(t, OutcomeCheckpointIrreversible, result.Outcome)
+
+	shared.Status.NSXWorkflows[0] = api.NSXWorkflowStatus{VDNName: "vdn-b", WorkflowID: "workflow-a"}
+	require.NoError(t, reader.Update(ctx, shared))
+	_, err = handler.Reconcile(ctx, req)
+	require.ErrorContains(t, err, "still referenced by namespace transition", "a current shared handle must block Commit")
+
 	batch.Status.NamespaceStatuses[0].Phase = "Failed"
 	_, err = handler.Reconcile(ctx, req)
 	require.ErrorContains(t, err, "has not completed verified network execution")
@@ -239,7 +298,13 @@ func TestNamespaceBatchStillUsesWorkflow(t *testing.T) {
 	newExecute := completedRollback.DeepCopy()
 	newExecute.Spec.Action = api.ActionExecute
 	newExecute.Generation++
+	waitingExecute := completedRollback.DeepCopy()
+	waitingExecute.Spec.Action = api.ActionExecute
+	waitingExecute.Generation++
+	waitingExecute.Status.LastAction = api.ActionEvaluate
 	completedCommit := base.DeepCopy()
+	completedCommit.Spec.Action = api.ActionCommit
+	completedCommit.Status.LastAction = api.ActionCommit
 	completedCommit.Status.IrreversibleAction = string(api.ActionCommit)
 	completedCommit.Status.ActionState = api.ActionStateSucceeded
 	completedCommit.Status.Phase = api.PhaseCommitted
@@ -255,11 +320,66 @@ func TestNamespaceBatchStillUsesWorkflow(t *testing.T) {
 		{name: "verified rollback", batch: completedRollback, inUse: false},
 		{name: "evaluate after rollback", batch: evaluatingAfterRollback, inUse: false},
 		{name: "new execute after rollback", batch: newExecute, inUse: true},
+		{name: "queued Execute with only a post-rollback Evaluate checkpoint", batch: waitingExecute, inUse: false},
 		{name: "commit complete", batch: completedCommit, inUse: false},
 		{name: "commit checkpoint missing", batch: missingCommitCheckpoint, inUse: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.inUse, namespaceBatchStillUsesWorkflow(tc.batch))
+		})
+	}
+}
+
+func TestNamespaceCommitAcceptsVerifiedPlanCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	for _, tc := range []struct {
+		name       string
+		generation int64
+		verified   bool
+		wantIDs    []string
+		wantError  bool
+	}{
+		{name: "reused backing", generation: 4, verified: true},
+		{name: "grouped workflows", generation: 4, verified: true, wantIDs: []string{"group-a", "group-b"}},
+		{name: "unverified", generation: 4, wantError: true},
+		{name: "stale verification", generation: 2, verified: true, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			batch := &api.NamespaceNetworkTransition{
+				ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 5},
+				Spec:       api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionCommit}, Namespaces: []string{"tenant"}},
+				Status: &api.NamespaceNetworkTransitionStatus{
+					NamespaceStatuses: []api.NamespaceStatus{{Name: "tenant", Phase: "Completed"}},
+				},
+			}
+			setWorkflowPlanCheckpoint(&batch.Status.TransitionStatus, tc.generation, tc.verified)
+			if len(tc.wantIDs) != 0 {
+				batch.Status.NSXWorkflows = []api.NSXWorkflowStatus{{VDNName: "vdn", WorkflowIDs: tc.wantIDs}}
+			}
+			h := NamespaceCommitHandler{Reader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(batch).Build(), VerifyWorkflowCommit: verifiedWorkflowCommit}
+			var deleted []string
+			if len(tc.wantIDs) > 0 {
+				h.Workflows = workflowDeleterFunc(func(_ context.Context, id string) error {
+					deleted = append(deleted, id)
+					return nil
+				})
+			}
+			req := Request{Stage: Namespaces, Object: batch, Action: api.ActionCommit, Generation: batch.Generation, Status: &batch.Status.TransitionStatus}
+			result, err := h.Reconcile(ctx, req)
+			if tc.wantError {
+				require.ErrorContains(t, err, "requires workflow preparation from the preceding Execute")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, OutcomeCheckpointIrreversible, result.Outcome)
+			require.Empty(t, deleted)
+			req.Status.IrreversibleAction = string(api.ActionCommit)
+			result, err = h.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, OutcomeSucceeded, result.Outcome)
+			require.Equal(t, tc.wantIDs, deleted)
 		})
 	}
 }

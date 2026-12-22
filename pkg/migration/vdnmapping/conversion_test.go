@@ -47,7 +47,7 @@ func TestConverterHandlesValueNotFound(t *testing.T) {
 		if tagged {
 			linkedPath = settings.path
 		}
-		result, err := (&Converter{Workflows: workflows, PortSettings: settings}).reconcile(context.Background(), conversionRequest(), linkedPath)
+		result, err := (&Converter{Workflows: workflows, PortSettings: settings}).reconcile(context.Background(), conversionRequest(), linkedPath, nil)
 		require.NoError(t, err)
 		if tagged {
 			require.Equal(t, settings.path, result.PortSettingPath)
