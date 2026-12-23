@@ -98,9 +98,7 @@ func main() {
 	}
 
 	vpcProvider := eas.NewK8sVPCInfoProvider(client)
-	// Pass the kubeconfig file from ncp.ini [k8s].kubeconfig so the EAS server
-	// uses it for delegated auth/authz calls instead of reading the
-	// extension-apiserver-authentication ConfigMap from kube-system.
+	// Use the configured Kubernetes identity for front-proxy CA lookup and delegated reviews.
 	srv := server.NewEASServer(nsxClient, vpcProvider, client, cfg, cf.K8sConfig.KubeConfigFile, caCert)
 
 	// Run until SIGTERM or SIGINT.

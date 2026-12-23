@@ -58,11 +58,7 @@ type EASServer struct {
 	// nsxHealthChecker is added to the generic API server's /readyz endpoint
 	// so that the pod is removed from Service endpoints when NSX is unreachable.
 	nsxHealthChecker healthz.HealthChecker
-	// restConfig, when non-nil, is used to self-register the APIService object
-	// in kube-apiserver's aggregation layer on startup.  Its TLSClientConfig
-	// fields (CAFile / CAData) are also used to configure delegated
-	// authentication so the server does not need to read the
-	// extension-apiserver-authentication ConfigMap from kube-system.
+	// restConfig is used for APIService registration when non-nil.
 	restConfig *restclient.Config
 	// kubeConfigFile, when non-empty, is the path to the kubeconfig that the
 	// delegated auth/authz webhook should use when calling TokenReview and
@@ -145,34 +141,10 @@ func (s *EASServer) buildGenericAPIServer() (*genericapiserver.GenericAPIServer,
 	servingOpts.ServerCert.CertKey.KeyFile = keyFile
 	servingOpts.MinTLSVersion = "VersionTLS13"
 
-	// ── Delegated authentication ─────────────────────────────────────────────
-	// SkipInClusterLookup=true prevents the generic apiserver from starting a
-	// background reflector that watches kube-system/extension-apiserver-authentication.
-	// Instead, the k8s connection parameters already present in restConfig
-	// (CA file / CA data from ncp.ini [k8s].kubeconfig or the in-cluster
-	// service-account token) are used directly.
-	authnOpts := genericoptions.NewDelegatingAuthenticationOptions()
-	authnOpts.SkipInClusterLookup = true
-	if s.kubeConfigFile != "" {
-		// Explicit kubeconfig from ncp.ini: use it for TokenReview calls so
-		// the CA and server address are taken from the file rather than the
-		// in-cluster environment.
-		authnOpts.RemoteKubeConfigFile = s.kubeConfigFile
-	}
-	// ClientCert.ClientCA is intentionally NOT set.
-	// Setting it to the cluster CA (from the service-account token) would
-	// enable client-certificate authentication, but the kube-apiserver
-	// aggregation-layer proxy presents a certificate signed by a WCP/Tanzu
-	// CA that is different from the cluster CA.  Configuring the wrong CA
-	// produces "x509: certificate signed by unknown authority" errors for
-	// every proxied request.  Bearer-token authentication (the standard path
-	// for kubectl users) works without any client-CA configuration.
+	return s.newGenericAPIServer(servingOpts)
+}
 
-	// ── Authorization ────────────────────────────────────────────────────────
-	// Use the local easAuthorizer (pkg/eas/server/authorizer.go) instead of
-	// delegating back to kube-apiserver via SubjectAccessReview.
-	// See authorizer.go for the full rationale.
-
+func (s *EASServer) newGenericAPIServer(servingOpts *genericoptions.SecureServingOptionsWithLoopback) (*genericapiserver.GenericAPIServer, error) {
 	// ── Build server config ──────────────────────────────────────────────────
 	cfg := genericapiserver.NewRecommendedConfig(codecs)
 
@@ -210,10 +182,9 @@ func (s *EASServer) buildGenericAPIServer() (*genericapiserver.GenericAPIServer,
 	if err := servingOpts.ApplyTo(&cfg.Config.SecureServing, &cfg.Config.LoopbackClientConfig); err != nil {
 		return nil, fmt.Errorf("apply secure serving options: %w", err)
 	}
-	if err := authnOpts.ApplyTo(&cfg.Authentication, cfg.SecureServing, cfg.OpenAPIConfig); err != nil {
-		return nil, fmt.Errorf("apply authentication options: %w", err)
+	if err := s.applyDelegatedAuth(&cfg.Config); err != nil {
+		return nil, err
 	}
-	cfg.Config.Authorization.Authorizer = easAuthorizer{}
 
 	// ── Create server ────────────────────────────────────────────────────────
 	srv, err := cfg.Complete().New("nsx-eas", genericapiserver.NewEmptyDelegate())
