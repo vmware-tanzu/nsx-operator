@@ -79,6 +79,9 @@ type NSXServiceAccountStatus struct {
 	Reason string                 `json:"reason,omitempty"`
 	// Represents the realization status of a NSXServiceAccount's current state.
 	// Known .status.conditions.type is: "Realized"
+	// +optional
+	// +listType=map
+	// +listMapKey=type
 	Conditions       []metav1.Condition `json:"conditions,omitempty"`
 	VPCPath          string             `json:"vpcPath,omitempty"`
 	NSXManagers      []string           `json:"nsxManagers,omitempty"`

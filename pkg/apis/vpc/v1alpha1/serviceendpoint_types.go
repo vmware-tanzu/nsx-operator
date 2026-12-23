@@ -20,6 +20,8 @@ type ServiceEndpointSpec struct {
 type ServiceEndpointStatus struct {
 	// Conditions describes the current state of the ServiceEndpoint.
 	// +optional
+	// +listType=map
+	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
