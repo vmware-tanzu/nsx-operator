@@ -10,7 +10,6 @@ import (
 	netapi "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
@@ -22,12 +21,12 @@ func TestAggregateCutoversForTwoDVPGs(t *testing.T) {
 	a, b := subnet+"/port-settings/a", subnet+"/port-settings/b"
 	mapping := LinkMapping{SubnetPath: subnet, DVPGMappings: map[string]string{"dvpg-a": a, "dvpg-b": b}}
 	source := &netapi.VSphereDistributedNetwork{ObjectMeta: metav1.ObjectMeta{Name: "vdn", UID: "vdn-uid"}}
-	link := &unstructured.Unstructured{Object: map[string]interface{}{
-		"apiVersion": vdnSubnetLinkAPIVersion, "kind": vdnSubnetLinkKind,
-		"metadata": map[string]interface{}{"name": "link", "uid": "link-uid", "generation": int64(1), "ownerReferences": []interface{}{map[string]interface{}{"apiVersion": vdnSubnetLinkAPIVersion, "kind": "VSphereDistributedNetwork", "name": "vdn", "uid": "vdn-uid"}}},
-		"spec":     map[string]interface{}{"sourceVDN": map[string]interface{}{"name": "vdn"}, "subnetPath": subnet, "dvpgMappings": []interface{}{map[string]interface{}{"portGroupID": "dvpg-a", "portSettingPath": a}, map[string]interface{}{"portGroupID": "dvpg-b", "portSettingPath": b}}},
-		"status":   map[string]interface{}{"conditions": []interface{}{map[string]interface{}{"type": "Ready", "status": "True", "observedGeneration": int64(1)}}},
-	}}
+	link := &netapi.VDNSubnetLink{
+		TypeMeta:   metav1.TypeMeta{APIVersion: vdnSubnetLinkAPIVersion, Kind: vdnSubnetLinkKind},
+		ObjectMeta: metav1.ObjectMeta{Name: "link", UID: "link-uid", Generation: 1, OwnerReferences: []metav1.OwnerReference{{APIVersion: vdnSubnetLinkAPIVersion, Kind: "VSphereDistributedNetwork", Name: "vdn", UID: "vdn-uid"}}},
+		Spec:       netapi.VDNSubnetLinkSpec{SourceVDN: netapi.VSphereDistributedNetworkRef{Name: "vdn"}, SubnetPath: subnet, DVPGMappings: []netapi.VDNSubnetLinkDVPGMapping{{PortGroupID: "dvpg-a", PortSettingPath: a}, {PortGroupID: "dvpg-b", PortSettingPath: b}}},
+		Status:     &netapi.VDNSubnetLinkStatus{Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, ObservedGeneration: 1}}},
+	}
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "namespace"}}
 	var expected []Operation
 	var evidence []CutoverEvidence

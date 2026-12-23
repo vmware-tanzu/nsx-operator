@@ -6,14 +6,13 @@ package vdnmapping
 import (
 	"context"
 	"fmt"
+	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	"maps"
 	"reflect"
 	"slices"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/inspection"
@@ -224,16 +223,9 @@ func (p Preparer) publish(ctx context.Context, mapping Mapping) (bool, error) {
 	if err != nil || link == nil || link.GetGeneration() == 0 {
 		return false, err
 	}
-	status, _, err := unstructured.NestedMap(link.Object, "status")
-	if err != nil {
-		return false, err
+	if link.Status == nil {
+		return false, nil
 	}
-	var observed struct {
-		Conditions []metav1.Condition `json:"conditions"`
-	}
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(status, &observed); err != nil {
-		return false, err
-	}
-	condition := meta.FindStatusCondition(observed.Conditions, "Ready")
+	condition := meta.FindStatusCondition(link.Status.Conditions, netop.VDNSubnetLinkReady)
 	return condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == link.GetGeneration(), nil
 }

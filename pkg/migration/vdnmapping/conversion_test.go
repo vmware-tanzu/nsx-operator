@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -184,14 +185,12 @@ func TestPreparerWaitsForCurrentLinkReadiness(t *testing.T) {
 
 	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(link), link))
 	link.SetGeneration(2)
-	conditions := []any{map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(1)}}
-	require.NoError(t, unstructured.SetNestedSlice(link.Object, conditions, "status", "conditions"))
+	link.Status = &netop.VDNSubnetLinkStatus{Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, ObservedGeneration: 1}}}
 	require.NoError(t, kube.Update(ctx, link))
 	pending, err = preparer.Reconcile(ctx, plan)
 	require.NoError(t, err)
 	require.False(t, pending.Ready)
-	conditions[0].(map[string]any)["observedGeneration"] = int64(2)
-	require.NoError(t, unstructured.SetNestedSlice(link.Object, conditions, "status", "conditions"))
+	link.Status.Conditions[0].ObservedGeneration = 2
 	require.NoError(t, kube.Update(ctx, link))
 	ready, err := preparer.Reconcile(ctx, plan)
 	require.NoError(t, err)

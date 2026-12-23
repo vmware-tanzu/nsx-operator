@@ -109,6 +109,12 @@ func (inventory KubernetesInventory) Resolve(ctx context.Context, vdnName string
 		return resolvedSource, err
 	}
 	vdnSpec := vdnResource.Spec
+	if len(vdnSpec.PortGroupIDs) > 1 {
+		return resolvedSource, invalid("VDN %s has multiple backing port groups, which are not supported", vdnName)
+	}
+	if len(vdnSpec.PortGroupIDs) == 1 && vdnSpec.PortGroupIDs[0] != vdnSpec.PortGroupID {
+		return resolvedSource, invalid("VDN %s has inconsistent backing port group identities", vdnName)
+	}
 	portConfig := vdnResource.Status.DefaultPortConfig
 	if portConfig == nil || portConfig.Vlan == nil {
 		return resolvedSource, fmt.Errorf("VDN %s VLAN status has not been observed yet", vdnName)
