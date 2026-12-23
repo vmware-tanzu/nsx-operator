@@ -72,10 +72,7 @@ func (operatorConfig *NSXOperatorConfig) GetCACert() []byte {
 	ca := operatorConfig.configCache.nsxCA
 	if ca == nil {
 		ca = []byte{}
-		caFiles := operatorConfig.CaFile
-		if len(operatorConfig.LeafCertFile) > 0 {
-			caFiles = operatorConfig.LeafCertFile
-		}
+		caFiles := operatorConfig.CertificateFiles()
 		for _, caFile := range caFiles {
 			caCert, err := os.ReadFile(caFile)
 			if err != nil || len(caCert) == 0 {
@@ -428,6 +425,14 @@ func removeEmptyItem(source []string) []string {
 	return target
 }
 
+// CertificateFiles returns the preferred certificate inputs without changing the configuration.
+func (nsxConfig *NsxConfig) CertificateFiles() []string {
+	if len(nsxConfig.LeafCertFile) > 0 {
+		return nsxConfig.LeafCertFile
+	}
+	return nsxConfig.CaFile
+}
+
 func (nsxConfig *NsxConfig) validateCert() error {
 	if nsxConfig.Insecure {
 		return nil
@@ -437,13 +442,8 @@ func (nsxConfig *NsxConfig) validateCert() error {
 	nsxConfig.LeafCertFile = removeEmptyItem(nsxConfig.LeafCertFile)
 	mCount := len(nsxConfig.NsxApiManagers)
 	tpCount := len(nsxConfig.Thumbprint)
-	// Prefer LeafCertFile, otherwise fallback to CaFile
-	caCount := len(nsxConfig.CaFile)
-	ca := nsxConfig.CaFile
-	if len(nsxConfig.LeafCertFile) > 0 {
-		caCount = len(nsxConfig.LeafCertFile)
-		ca = nsxConfig.LeafCertFile
-	}
+	ca := nsxConfig.CertificateFiles()
+	caCount := len(ca)
 
 	// ca file has high priority than thumbprint
 	// ca file(thumbprint) == 1 or equal to manager count

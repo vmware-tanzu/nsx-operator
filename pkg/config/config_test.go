@@ -94,6 +94,19 @@ func TestConfig_NsxConfig(t *testing.T) {
 	assert.Equal(t, err, expect)
 }
 
+func TestValidateCertPreservesCAWhenLeafIsPreferred(t *testing.T) {
+	ca := t.TempDir() + "/ca.pem"
+	leaf := t.TempDir() + "/leaf.pem"
+	assert.NoError(t, os.WriteFile(ca, []byte("ca"), 0600))
+	assert.NoError(t, os.WriteFile(leaf, []byte("leaf"), 0600))
+	cfg := &NsxConfig{NsxApiManagers: []string{"manager"}, CaFile: []string{ca}, LeafCertFile: []string{leaf}}
+	assert.NoError(t, cfg.ValidateConfigFromCmd())
+	assert.Equal(t, []string{ca}, cfg.CaFile)
+	assert.Equal(t, []string{leaf}, cfg.CertificateFiles())
+	cfg.LeafCertFile = nil
+	assert.Equal(t, []string{ca}, cfg.CertificateFiles())
+}
+
 func TestConfig_NewNSXOperatorConfigFromFile(t *testing.T) {
 	// failed to open ini file
 	_, err := NewNSXOperatorConfigFromFile()
