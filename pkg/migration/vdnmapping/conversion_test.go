@@ -7,10 +7,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	vapierrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	corev1 "k8s.io/api/core/v1"

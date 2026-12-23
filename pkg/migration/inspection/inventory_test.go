@@ -123,6 +123,14 @@ func TestKubernetesInventory(t *testing.T) {
 	require.Equal(t, vlanID, *resolvedSource.VLANID)
 	require.Len(t, resolvedSource.Topologies, 1)
 	require.Equal(t, "dvportgroup-1", resolvedSource.Topologies[0].PortGroupID)
+	vdnResource.Spec.PortGroupID = ""
+	vdnResource.Spec.PortGroupIDs = []string{"dvportgroup-2"}
+	require.NoError(t, kubeClient.Update(ctx, vdnResource))
+	resolvedSource, err = inventory.Resolve(ctx, "a")
+	require.NoError(t, err)
+	require.Len(t, resolvedSource.Topologies, 1)
+	require.Equal(t, "dvportgroup-2", resolvedSource.Topologies[0].PortGroupID)
+	vdnResource.Spec.PortGroupID = "dvportgroup-1"
 	vdnResource.Spec.PortGroupIDs = []string{"dvportgroup-1", "dvportgroup-2"}
 	require.NoError(t, kubeClient.Update(ctx, vdnResource))
 	_, err = inventory.Resolve(ctx, "a")

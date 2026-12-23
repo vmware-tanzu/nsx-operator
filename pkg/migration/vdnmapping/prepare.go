@@ -6,11 +6,11 @@ package vdnmapping
 import (
 	"context"
 	"fmt"
-	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	"maps"
 	"reflect"
 	"slices"
 
+	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
