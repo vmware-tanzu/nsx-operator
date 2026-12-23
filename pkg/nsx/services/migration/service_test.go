@@ -48,10 +48,11 @@ func TestClientIsLazyAndSharedAcrossConcurrentHandlers(t *testing.T) {
 
 type workflowClientStub struct {
 	delete func(string) error
+	get    func(string) (*vapidata.StructValue, error)
 }
 
-func (s workflowClientStub) Delete(id string) error                  { return s.delete(id) }
-func (workflowClientStub) Get(string) (*vapidata.StructValue, error) { return nil, nil }
+func (s workflowClientStub) Delete(id string) error                       { return s.delete(id) }
+func (s workflowClientStub) Get(id string) (*vapidata.StructValue, error) { return s.get(id) }
 func (workflowClientStub) List(*string, *string, *int64, *bool, *string) (nsxmodel.PolicyWorkflowListResult, error) {
 	return nsxmodel.PolicyWorkflowListResult{}, nil
 }
@@ -74,6 +75,18 @@ func TestDeleteWorkflowIsIdempotentForRecordedMissingWorkflow(t *testing.T) {
 	require.NoError(t, s.DeleteWorkflow(context.Background(), "workflow-1"))
 	require.Equal(t, "workflow-1", deleted)
 	require.ErrorContains(t, s.DeleteWorkflow(context.Background(), ""), "workflow ID is required")
+}
+
+func TestWorkflowCleanupRecognizesSDKNotFoundValue(t *testing.T) {
+	notFound := *vapierrors.NewNotFound()
+	s := &Service{client: &nsx.Client{WorkflowsClient: workflowClientStub{
+		get:    func(string) (*vapidata.StructValue, error) { return nil, notFound },
+		delete: func(string) error { return notFound },
+	}}}
+	exists, err := s.CheckWorkflowForCommit(context.Background(), "workflow-1")
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.NoError(t, s.DeleteWorkflow(context.Background(), "workflow-1"))
 }
 
 func TestDeleteWorkflowRetriesUnexpectedErrors(t *testing.T) {

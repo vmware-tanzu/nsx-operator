@@ -151,7 +151,12 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 		for _, group := range rule.APIGroups {
 			if group == "netoperator.vmware.com" {
 				if slices.Contains(rule.Resources, "networksettings") {
-					require.Equal(t, []string{"default"}, rule.ResourceNames)
+					if slices.Contains(rule.Verbs, "get") {
+						require.Equal(t, []string{"default"}, rule.ResourceNames)
+					}
+					if slices.Contains(rule.Verbs, "list") {
+						require.Empty(t, rule.ResourceNames)
+					}
 				}
 				for _, resource := range rule.Resources {
 					if sourcePermissions[resource] == nil {
@@ -179,7 +184,7 @@ func TestMigrationRBACProvidesRequiredInventoryAccess(t *testing.T) {
 		"namespacenetworkconfigurations": {"get"},
 		"networks":                       {"get", "list"},
 		"networkinterfaces":              {"list"},
-		"networksettings":                {"get"},
+		"networksettings":                {"get", "list"},
 		"vdnsubnetlinks":                 {"create", "get", "list", "watch"},
 		"vspheredistributednetworks":     {"get", "list"},
 		"ippools":                        {"get", "list"},
