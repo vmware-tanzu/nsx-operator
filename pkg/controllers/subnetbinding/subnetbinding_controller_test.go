@@ -892,14 +892,7 @@ func TestValidateVpcSubnetsBySubnetSetCR(t *testing.T) {
 			UID:       "subnetset-uuid-1",
 		},
 	}
-	sharedSubnetCR := &v1alpha1.Subnet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "subnet-1",
-			Namespace: namespace,
-			UID:       "subnet-1-uuid",
-		},
-	}
-	sharedSubnetSetCR := &v1alpha1.SubnetSet{
+	preCreatedSubnetSetCR := &v1alpha1.SubnetSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: namespace,
@@ -951,17 +944,16 @@ func TestValidateVpcSubnetsBySubnetSetCR(t *testing.T) {
 			expErr:  "",
 			paths:   []string{"/subnet-1"},
 		}, {
-			name:    "SubnetSet CR with shared Subnet",
-			objects: []client.Object{sharedSubnetSetCR, sharedSubnetCR},
+			name:    "Pre-created SubnetSet CR is rejected",
+			objects: []client.Object{preCreatedSubnetSetCR},
 			patches: func(t *testing.T, r *Reconciler) *gomonkey.Patches {
-				patches := gomonkey.ApplyMethod(reflect.TypeOf(r.SubnetService.SubnetStore), "GetByIndex", func(_ *subnet.SubnetStore, key, value string) []*model.VpcSubnet {
-					return []*model.VpcSubnet{{Id: common.String("subnet-1"), Path: common.String("/subnet-1")}}
+				return gomonkey.ApplyMethod(reflect.TypeOf(r.SubnetService), "ListSubnetCreatedBySubnetSet", func(_ *subnet.SubnetService, _ string) []*model.VpcSubnet {
+					t.Fatal("pre-created SubnetSet must be rejected before looking up NSX subnets")
+					return nil
 				})
-				return patches
 			},
-			expMsg: "",
-			expErr: "",
-			paths:  []string{"/subnet-1"},
+			expMsg: "Target SubnetSet default/net1 is pre-created and cannot be used in a SubnetConnectionBindingMap",
+			expErr: "pre-created SubnetSet default/net1 cannot be used as targetSubnetSetName",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
