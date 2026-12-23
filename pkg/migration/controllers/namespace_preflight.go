@@ -461,7 +461,8 @@ func findActiveNamespaceBatchConflicts(ctx context.Context, c client.Reader, cur
 		if !hasUnresolvedMutation(other) {
 			continue
 		}
-		if arbitrateNamespaceMutations(current, other) == mutationProceed {
+		bothOwners := namespaceMutationState(current) == mutationOwner && namespaceMutationState(other) == mutationOwner
+		if arbitrateNamespaceMutations(current, other) == mutationProceed && !bothOwners {
 			continue
 		}
 		conflict := false
