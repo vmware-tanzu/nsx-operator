@@ -235,6 +235,10 @@ func startServiceController(mgr manager.Manager, nsxClient *nsx.Client) {
 			log.Error(err, "Failed to initialize SubnetConnectionBindingMap commonService")
 			os.Exit(1)
 		}
+		if err := subnetBindingService.RestoreBindingMapAssociations(context.Background(), mgr.GetAPIReader()); err != nil {
+			log.Error(err, "Failed to restore SubnetConnectionBindingMap associations")
+			os.Exit(1)
+		}
 		var inventoryService *inventoryservice.InventoryService
 		if cf.EnableInventory {
 			inventoryService, err = inventoryservice.InitializeService(commonService, false)
