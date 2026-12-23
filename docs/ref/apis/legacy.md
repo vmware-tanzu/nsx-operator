@@ -359,7 +359,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `protocol` _[Protocol](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.24/#protocol-v1-core)_ | Protocol(TCP, UDP) is the protocol to match traffic.<br />It is TCP by default. | TCP |  |
 | `port` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.24/#intorstring-intstr-util)_ | Port is the name or port number. |  |  |
-| `endPort` _integer_ | EndPort defines the end of port range. |  |  |
+| `endPort` _integer_ | EndPort defines the inclusive end of a port range.<br />When both fields are set, Port must be an integer no greater than EndPort.<br />An omitted Port is treated as zero for this comparison. |  |  |
 
 
 #### SecurityPolicyRule
