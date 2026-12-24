@@ -15,6 +15,7 @@ import (
 	stderrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	"github.com/vmware/vsphere-automation-sdk-go/runtime/data"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs"
 	project_infra "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/infra"
 	"go.uber.org/mock/gomock"
 	v1 "k8s.io/api/core/v1"
@@ -110,6 +111,20 @@ func createService(t *testing.T) (*VPCService, *gomock.Controller, *mocks.MockVp
 }
 
 type fakeVPCConnectivityProfilesClient struct{}
+
+type fakeProjectsClient struct {
+	orgs.ProjectsClient
+	project model.Project
+	err     error
+	calls   *int
+}
+
+func (c fakeProjectsClient) Get(_, _ string, _ *bool) (model.Project, error) {
+	if c.calls != nil {
+		(*c.calls)++
+	}
+	return c.project, c.err
+}
 
 func (c fakeVPCConnectivityProfilesClient) Delete(orgIdParam string, projectIdParam string, vpcConnectivityProfileIdParam string) error {
 	return nil
@@ -1533,6 +1548,7 @@ func TestValidateConnectionStatus(t *testing.T) {
 		t.Run(tt.name, func(*testing.T) {
 			service, _, _, _, _ := createService(t)
 			service.NSXClient.VPCConnectivityProfilesClient = &fakeVPCConnectivityProfilesClient{}
+			service.NSXClient.ProjectClient = fakeProjectsClient{}
 			service.NSXClient.TransitGatewayAttachmentClient = &fakeTransitGatewayAttachmentClient{}
 			if tt.prepareFunc != nil {
 				patches := tt.prepareFunc(t, service)
@@ -1543,6 +1559,56 @@ func TestValidateConnectionStatus(t *testing.T) {
 			assert.Equal(t, tt.expectedError, err)
 		})
 	}
+}
+
+func TestGetClusterPaths(t *testing.T) {
+	service, _, _, _, _ := createService(t)
+	const org, projectID = "default", "project-quality"
+	vnsPath := "/infra/sites/default/enforcement-points/default/virtual-network-service-clusters/vns-1"
+
+	t.Run("usesProjectVNSBindingWhenProfilePathIsEmpty", func(t *testing.T) {
+		calls := 0
+		service.NSXClient.ProjectClient = fakeProjectsClient{
+			calls: &calls,
+			project: model.Project{SiteInfos: []model.SiteInfo{{EdgeClusterPaths: []string{
+				"/infra/sites/default/enforcement-points/default/edge-clusters/edge-1", vnsPath,
+			}}}},
+		}
+		paths, err := service.getClusterPaths(org, projectID, &model.VpcConnectivityProfile{ServiceGateway: &model.VpcServiceGatewayConfig{Enable: common.Bool(true)}})
+		require.NoError(t, err)
+		assert.Equal(t, []string{vnsPath}, paths)
+		assert.Equal(t, 1, calls)
+	})
+
+	t.Run("profilePathTakesPrecedence", func(t *testing.T) {
+		calls := 0
+		service.NSXClient.ProjectClient = fakeProjectsClient{calls: &calls}
+		profilePath := "/infra/sites/default/enforcement-points/default/edge-clusters/profile-edge"
+		paths, err := service.getClusterPaths(org, projectID, &model.VpcConnectivityProfile{ServiceGateway: &model.VpcServiceGatewayConfig{
+			Enable: common.Bool(true), EdgeClusterPaths: []string{profilePath},
+		}})
+		require.NoError(t, err)
+		assert.Equal(t, []string{profilePath}, paths)
+		assert.Zero(t, calls)
+	})
+
+	t.Run("returnsProjectAPIError", func(t *testing.T) {
+		calls := 0
+		projectErr := errors.New("project API failed")
+		service.NSXClient.ProjectClient = fakeProjectsClient{calls: &calls, err: projectErr}
+		paths, err := service.getClusterPaths(org, projectID, &model.VpcConnectivityProfile{ServiceGateway: &model.VpcServiceGatewayConfig{Enable: common.Bool(true)}})
+		assert.Nil(t, paths)
+		assert.ErrorIs(t, err, projectErr)
+		assert.Equal(t, 1, calls)
+	})
+}
+
+func TestGetProjectVNSClusterPaths(t *testing.T) {
+	project := model.Project{SiteInfos: []model.SiteInfo{
+		{EdgeClusterPaths: []string{"/infra/sites/s1/enforcement-points/default/edge-clusters/edge-1"}},
+		{EdgeClusterPaths: []string{"/infra/sites/s2/enforcement-points/default/virtual-network-service-clusters/vns-1"}},
+	}}
+	assert.Equal(t, []string{"/infra/sites/s2/enforcement-points/default/virtual-network-service-clusters/vns-1"}, getProjectVNSClusterPaths(project))
 }
 
 func TestValidateConnectionStatusCache(t *testing.T) {
@@ -1621,6 +1687,56 @@ func TestValidateConnectionStatusDoesNotCacheErrors(t *testing.T) {
 	require.Error(t, err)
 	_, err = service.ValidateConnectionStatus(nc, profilePath, true)
 	require.NoError(t, err)
+}
+
+func TestValidateConnectionStatusScopesProjectLookupToDistributedGateways(t *testing.T) {
+	service, _, _, _, _ := createService(t)
+	service.NSXClient.VPCConnectivityProfilesClient = &fakeVPCConnectivityProfilesClient{}
+	service.NSXClient.TransitGatewayAttachmentClient = &fakeTransitGatewayAttachmentClient{}
+	profilePath := "/orgs/default/projects/project-quality/vpc-connectivity-profiles/system"
+	nc := &v1alpha1.VPCNetworkConfiguration{Spec: v1alpha1.VPCNetworkConfigurationSpec{
+		NSXProject: "/orgs/default/projects/project-quality",
+	}}
+	profile := model.VpcConnectivityProfile{
+		TransitGatewayPath: common.String("/orgs/default/projects/project-quality/transit-gateways/tgw"),
+		ServiceGateway:     &model.VpcServiceGatewayConfig{Enable: common.Bool(true)},
+	}
+	patches := gomonkey.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.VPCConnectivityProfilesClient), "Get", []gomonkey.OutputCell{{
+		Values: gomonkey.Params{profile, nil}, Times: 3,
+	}})
+	defer patches.Reset()
+	patches.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.TransitGatewayAttachmentClient), "List", []gomonkey.OutputCell{
+		{Values: gomonkey.Params{model.TransitGatewayAttachmentListResult{Results: []model.TransitGatewayAttachment{
+			{ConnectionPath: common.String("/infra/gateway-connections/connection")},
+		}}, nil}, Times: 1},
+		{Values: gomonkey.Params{model.TransitGatewayAttachmentListResult{Results: []model.TransitGatewayAttachment{
+			{ConnectionPath: common.String("/infra/distributed-vlan-connections/connection")},
+		}}, nil}, Times: 2},
+	})
+
+	calls := 0
+	projectErr := errors.New("transient Project API error")
+	service.NSXClient.ProjectClient = fakeProjectsClient{err: projectErr, calls: &calls}
+
+	ctgw, err := service.ValidateConnectionStatus(nc, profilePath, false)
+	require.NoError(t, err)
+	require.Equal(t, newVPCConnectionStatus(), ctgw)
+	require.Zero(t, calls)
+
+	first, err := service.ValidateConnectionStatus(nc, profilePath, true)
+	require.NoError(t, err)
+	require.True(t, first.DistributedConnectionReady)
+	require.False(t, first.GatewayConnectionReady)
+	require.False(t, first.ServiceClusterReady)
+	require.Zero(t, calls)
+	_, cached := service.distributedConnectionReadyCache.Load(profilePath)
+	require.True(t, cached)
+
+	strict, err := service.ValidateConnectionStatus(nc, profilePath, false)
+	require.ErrorIs(t, err, projectErr)
+	require.True(t, strict.DistributedConnectionReady)
+	require.False(t, strict.ServiceClusterReady)
+	require.Equal(t, 1, calls)
 }
 
 func TestValidateConnectionStatusDoesNotCacheServiceGatewayStatus(t *testing.T) {

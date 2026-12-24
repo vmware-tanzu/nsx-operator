@@ -1012,7 +1012,7 @@ func newVPCConnectionStatus() *common.VPCConnectionStatus {
 }
 
 func (s *VPCService) validateConnectionStatus(nc *v1alpha1.VPCNetworkConfiguration, profilePath string, allowWithoutServiceGateway bool) (*common.VPCConnectionStatus, error) {
-	org, project, err := common.NSXProjectPathToId(nc.Spec.NSXProject)
+	org, projectID, err := common.NSXProjectPathToId(nc.Spec.NSXProject)
 	if err != nil {
 		log.Error(err, "Failed to parse NSX project in NetworkConfig", "ProjectPath", nc.Spec.NSXProject)
 		return nil, err
@@ -1028,13 +1028,18 @@ func (s *VPCService) validateConnectionStatus(nc *v1alpha1.VPCNetworkConfigurati
 
 	// Gateway and service-cluster readiness retain the ServiceGateway requirement.
 	// Distributed connection readiness is checked independently for VLAN-backed AVI VPCs.
-	serviceGatewayReady := profile.ServiceGateway != nil && profile.ServiceGateway.Enable != nil &&
-		*profile.ServiceGateway.Enable && len(profile.ServiceGateway.EdgeClusterPaths) > 0
-	if !serviceGatewayReady && !allowWithoutServiceGateway {
+	serviceGatewayEnabled := IsServiceGatewayEnabled(profile)
+	profileHasClusterPaths := serviceGatewayEnabled && len(profile.ServiceGateway.EdgeClusterPaths) > 0
+	if !serviceGatewayEnabled && !allowWithoutServiceGateway {
 		return status, nil
 	}
 	if profile.TransitGatewayPath == nil || *profile.TransitGatewayPath == "" {
-		return status, fmt.Errorf("VPC connectivity profile has no TransitGatewayPath")
+		// An explicit cluster binding or a distributed-only check requires TGW attachments.
+		if profileHasClusterPaths || allowWithoutServiceGateway {
+			return status, fmt.Errorf("VPC connectivity profile has no TransitGatewayPath")
+		}
+		// Without a cluster binding or a TGW, readiness is still pending.
+		return status, nil
 	}
 	// For DTGW, distributed-vlan-connection will be set in TGW connection.
 	// For CTGW, gateway-connection will be set in TGW connection.
@@ -1042,11 +1047,12 @@ func (s *VPCService) validateConnectionStatus(nc *v1alpha1.VPCNetworkConfigurati
 	transitGatewayPath := *profile.TransitGatewayPath
 	parts := strings.Split(transitGatewayPath, "/")
 	transitGatewayId := parts[len(parts)-1]
-	res, err := s.NSXClient.TransitGatewayAttachmentClient.List(org, project, transitGatewayId, nil, nil, &markedForDelete, nil, nil, nil, nil)
+	res, err := s.NSXClient.TransitGatewayAttachmentClient.List(org, projectID, transitGatewayId, nil, nil, &markedForDelete, nil, nil, nil, nil)
 	err = nsxutil.TransNSXApiError(err)
 	if err != nil {
 		return status, err
 	}
+	hasGatewayConnection := false
 	for _, attachment := range res.Results {
 		if attachment.ConnectionPath == nil {
 			return status, fmt.Errorf("transit gateway attachment has no ConnectionPath")
@@ -1057,22 +1063,64 @@ func (s *VPCService) validateConnectionStatus(nc *v1alpha1.VPCNetworkConfigurati
 		}
 		switch connectionType {
 		case TypeGatewayConnection:
-			if serviceGatewayReady {
+			hasGatewayConnection = true
+			if profileHasClusterPaths {
 				status.GatewayConnectionReady = true
 				status.GatewayConnectionReason = ""
 			}
 		case TypeDistributedVlanConnection, TypeDistributedVXlanConnection:
 			status.DistributedConnectionReady = true
-			if serviceGatewayReady {
+			if profileHasClusterPaths {
 				status.ServiceClusterReady = true
 				status.ServiceClusterReason = ""
 			}
 		}
 	}
-	if allowWithoutServiceGateway && !serviceGatewayReady && status.DistributedConnectionReady {
+	// Project VNS bindings can back a distributed gateway. A centralized
+	// gateway requires an Edge cluster configured in its profile.
+	if !allowWithoutServiceGateway && serviceGatewayEnabled && !profileHasClusterPaths &&
+		status.DistributedConnectionReady && !hasGatewayConnection {
+		paths, err := s.getClusterPaths(org, projectID, profile)
+		if err != nil {
+			return status, err
+		}
+		if len(paths) > 0 {
+			status.ServiceClusterReady = true
+			status.ServiceClusterReason = ""
+		}
+	}
+	if allowWithoutServiceGateway && !profileHasClusterPaths && status.DistributedConnectionReady {
 		s.distributedConnectionReadyCache.Store(profilePath, true)
 	}
 	return status, nil
+}
+
+func (s *VPCService) getClusterPaths(org, projectID string, profile *model.VpcConnectivityProfile) ([]string, error) {
+	if profile == nil || !IsServiceGatewayEnabled(profile) {
+		return nil, nil
+	}
+	if len(profile.ServiceGateway.EdgeClusterPaths) > 0 {
+		return profile.ServiceGateway.EdgeClusterPaths, nil
+	}
+
+	project, err := s.NSXClient.ProjectClient.Get(org, projectID, nil)
+	if err != nil {
+		err = nsxutil.TransNSXApiError(err)
+		return nil, fmt.Errorf("failed to get NSX Project %s/%s for service cluster binding: %w", org, projectID, err)
+	}
+	return getProjectVNSClusterPaths(project), nil
+}
+
+func getProjectVNSClusterPaths(project model.Project) []string {
+	var paths []string
+	for _, siteInfo := range project.SiteInfos {
+		for _, path := range siteInfo.EdgeClusterPaths {
+			if strings.Contains(path, "/virtual-network-service-clusters/") {
+				paths = append(paths, path)
+			}
+		}
+	}
+	return paths
 }
 
 func (s *VPCService) ListVPCInfo(ns string) []common.VPCResourceInfo {
