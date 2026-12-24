@@ -4,36 +4,35 @@
 package server
 
 import (
-	"context"
+	"fmt"
 
-	"k8s.io/apiserver/pkg/authorization/authorizer"
+	genericapiserver "k8s.io/apiserver/pkg/server"
+	genericoptions "k8s.io/apiserver/pkg/server/options"
+
+	easv1alpha1 "github.com/vmware-tanzu/nsx-operator/pkg/apis/eas/v1alpha1"
 )
 
-// easAuthorizer is the authorization backend for the EAS server.
-//
-// # Authorization model
-//
-// EAS exposes read-only resources (VPCIPAddressUsage, IPBlockUsage,
-// SubnetIPPools, SubnetDHCPServerStats).  All write paths are absent by design.
-//
-// In the Kubernetes aggregated-API-server model, every request reaches the EAS
-// server only after the kube-apiserver has already:
-//  1. Authenticated the caller (TokenReview / bearer-token validation).
-//  2. Checked the caller's RBAC permissions against the nsx-eas-reader
-//     ClusterRole (or equivalent).
-//
-// Delegating authorization back to kube-apiserver via SubjectAccessReview
-// (the standard webhook.go path) would require the EAS service account to hold
-// "create subjectaccessreviews" — a privilege that is not available in all
-// WCP/Tanzu environments.  Since the upstream proxy has already performed an
-// equivalent check, a second SAR round-trip would be redundant.
-//
-// This authorizer therefore allows every request that arrives here, trusting
-// that the kube-apiserver aggregation layer has already enforced access control.
-type easAuthorizer struct{}
+// applyDelegatedAuth verifies the aggregation proxy using the request-header CA
+// from kube-system/extension-apiserver-authentication. The host-network listener
+// is also reachable directly, so resource access must be authorized here.
+func (s *EASServer) applyDelegatedAuth(cfg *genericapiserver.Config) error {
+	authn := genericoptions.NewDelegatingAuthenticationOptions()
+	authn.RemoteKubeConfigFile = s.kubeConfigFile
+	if err := authn.ApplyTo(&cfg.Authentication, cfg.SecureServing, cfg.OpenAPIConfig); err != nil {
+		return fmt.Errorf("configure EAS authentication: %w", err)
+	}
 
-// Authorize always returns DecisionAllow.  The upstream kube-apiserver
-// aggregation layer is the authoritative enforcement point for EAS resources.
-func (easAuthorizer) Authorize(_ context.Context, _ authorizer.Attributes) (authorizer.Decision, string, error) {
-	return authorizer.DecisionAllow, "", nil
+	// Stale discovery can block namespace finalization even after all content
+	// is gone. Keep discovery and OpenAPI independent of SubjectAccessReview.
+	// AlwaysAllowPaths only matches non-resource requests.
+	gv := easv1alpha1.GroupVersion
+	authz := genericoptions.NewDelegatingAuthorizationOptions().WithAlwaysAllowPaths(
+		"/apis", "/apis/"+gv.Group, "/apis/"+gv.String(),
+		"/openapi/v2", "/openapi/v3", "/openapi/v3/*",
+	)
+	authz.RemoteKubeConfigFile = s.kubeConfigFile
+	if err := authz.ApplyTo(&cfg.Authorization); err != nil {
+		return fmt.Errorf("configure EAS authorization: %w", err)
+	}
+	return nil
 }
