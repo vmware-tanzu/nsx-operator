@@ -8,9 +8,11 @@ import (
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/logger"
+	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
 	servicecommon "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/vlanpool"
 	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
@@ -60,6 +62,43 @@ func InitializeService(service servicecommon.Service) (*BindingService, error) {
 	}
 
 	return bindingService, nil
+}
+
+// RestoreBindingMapAssociations repairs the subnet indexes after loading NSX
+// objects at startup. The owning CR's association is immutable, so its UID
+// identifies the association even when NSX omits the field.
+func (s *BindingService) RestoreBindingMapAssociations(ctx context.Context, reader client.Reader) error {
+	var missingAssociation bool
+	for _, obj := range s.BindingStore.List() {
+		if obj.(*model.SubnetConnectionBindingMap).SubnetAssociation == nil {
+			missingAssociation = true
+			break
+		}
+	}
+	if !missingAssociation || !s.NSXClient.NSXCheckVersion(nsx.SubnetAssociation) {
+		return nil
+	}
+
+	var bindings v1alpha1.SubnetConnectionBindingMapList
+	if err := reader.List(ctx, &bindings); err != nil {
+		return fmt.Errorf("list SubnetConnectionBindingMaps to restore subnet associations: %w", err)
+	}
+	for _, binding := range bindings.Items {
+		if !binding.Spec.IsBranchAssociation() {
+			continue
+		}
+		for _, existing := range s.BindingStore.GetBindingsByBindingMapCRUID(string(binding.UID)) {
+			if existing.SubnetAssociation != nil {
+				continue
+			}
+			updated := *existing
+			updated.SubnetAssociation = String(model.SubnetConnectionBindingMap_SUBNET_ASSOCIATION_BRANCH)
+			if err := s.BindingStore.Update(&updated); err != nil {
+				return fmt.Errorf("restore subnet association for BindingMap %s/%s: %w", binding.Namespace, binding.Name, err)
+			}
+		}
+	}
+	return nil
 }
 
 // CreateOrUpdateSubnetConnectionBindingMap creates or updates the SubnetConnectionBindingMaps with the given
@@ -291,6 +330,12 @@ func (s *BindingService) Apply(subnetPath string, bindingMaps []*model.SubnetCon
 			bm := pendingBindingMaps[i]
 			nsxBindingMap, ok := nsxBindingMaps[*bm.Id]
 			if ok {
+				// Keep the requested role when the list response omits the field.
+				// A missing role would put a Branch binding in the Trunk indexes.
+				if nsxBindingMap.SubnetAssociation == nil && bm.SubnetAssociation != nil &&
+					*bm.SubnetAssociation == model.SubnetConnectionBindingMap_SUBNET_ASSOCIATION_BRANCH {
+					nsxBindingMap.SubnetAssociation = bm.SubnetAssociation
+				}
 				s.BindingStore.Apply(&nsxBindingMap)
 				continue
 			}

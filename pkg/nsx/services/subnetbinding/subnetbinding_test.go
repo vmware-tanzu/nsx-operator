@@ -14,7 +14,9 @@ import (
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"go.uber.org/mock/gomock"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/config"
@@ -164,6 +166,58 @@ func TestListSubnetConnectionBindingMapCRUIDsInStore(t *testing.T) {
 	crIDs = svc.ListSubnetConnectionBindingMapCRUIDsInStore()
 	require.Equal(t, 2, crIDs.Len())
 	assert.ElementsMatch(t, []string{"uuid-binding1", "uuid-binding2"}, crIDs.UnsortedList())
+}
+
+func TestBranchBindingMapWithoutAssociationInNSXResponse(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	orgRootClient := orgroot_mocks.NewMockOrgRootClient(ctrl)
+	bindingMapClient := bindingmap_mocks.NewMockSubnetConnectionBindingMapsClient(ctrl)
+	svc := mockService()
+	svc.NSXClient = &nsx.Client{
+		OrgRootClient:                     orgRootClient,
+		SubnetConnectionBindingMapsClient: bindingMapClient,
+	}
+	svc.BindingStore = SetupStore()
+	svc.builder, _ = common.PolicyPathVpcSubnetConnectionBindingMap.NewPolicyTreeBuilder()
+
+	binding := binding1.DeepCopy()
+	binding.Spec.SubnetAssociation = v1alpha1.SubnetAssociationBranch
+	binding.Spec.SubnetName = "trunk"
+	binding.Spec.TargetSubnetName = "branch"
+	binding.Spec.TargetSubnetSetName = ""
+	response := *createdBM1
+	requested := response
+	requested.SubnetAssociation = String(model.SubnetConnectionBindingMap_SUBNET_ASSOCIATION_BRANCH)
+	orgRootClient.EXPECT().Patch(gomock.Any(), &enforceRevisionCheckParam).Return(nil)
+	bindingMapClient.EXPECT().List("default", "default", "vpc1", "subnet1", nil, nil, nil, nil, nil, nil, nil).
+		Return(model.SubnetConnectionBindingMapListResult{Results: []model.SubnetConnectionBindingMap{response}}, nil)
+
+	assertBranchIndexes := func() {
+		t.Helper()
+		require.Len(t, svc.BindingStore.GetBindingsByParentSubnet(*response.ParentPath), 1)
+		require.Len(t, svc.BindingStore.GetBindingsByChildSubnet(*response.SubnetPath), 1)
+		require.Empty(t, svc.BindingStore.GetBindingsByChildSubnet(*response.ParentPath))
+	}
+	require.NoError(t, svc.Apply(*response.ParentPath, []*model.SubnetConnectionBindingMap{&requested}))
+	assertBranchIndexes()
+
+	// Simulate store initialization from NSX after a restart. A legacy Trunk
+	// also omits the field and must keep the default indexes.
+	patches := gomonkey.ApplyMethodFunc(&nsx.Client{}, "NSXCheckVersion", func(feature int) bool { return true })
+	defer patches.Reset()
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(binding).Build()
+	svc.BindingStore = SetupStore()
+	require.NoError(t, svc.BindingStore.Add(&response))
+	trunk := &model.SubnetConnectionBindingMap{
+		Id: String("legacy-trunk"), ParentPath: String(childSubnetPath2), SubnetPath: String(parentSubnetPath2),
+	}
+	require.NoError(t, svc.BindingStore.Add(trunk))
+	require.NoError(t, svc.RestoreBindingMapAssociations(context.Background(), reader))
+	assertBranchIndexes()
+	require.Equal(t, []*model.SubnetConnectionBindingMap{trunk}, svc.BindingStore.GetBindingsByChildSubnet(childSubnetPath2))
+	require.Nil(t, response.SubnetAssociation)
 }
 
 func TestInitializeService(t *testing.T) {
