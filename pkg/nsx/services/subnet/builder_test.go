@@ -1372,6 +1372,10 @@ func TestBuildSubnetTags(t *testing.T) {
 				ObjectMeta: v1.ObjectMeta{
 					Name:      "subnet-test",
 					Namespace: "ns-1",
+					Labels: map[string]string{
+						"app":         "subnet-test",
+						"ncp/project": "user-project",
+					},
 				},
 			}
 
@@ -1382,6 +1386,12 @@ func TestBuildSubnetTags(t *testing.T) {
 			}
 			assert.Nil(t, err)
 			assert.NotNil(t, resultTags)
+			var tagScopes []string
+			for _, tag := range resultTags {
+				tagScopes = append(tagScopes, *tag.Scope)
+			}
+			assert.Contains(t, tagScopes, "app")
+			assert.NotContains(t, tagScopes, "ncp/project")
 
 			found := false
 			for _, tag := range resultTags {

@@ -802,6 +802,38 @@ func TestBuildSubnetPort(t *testing.T) {
 			}
 		})
 	}
+
+	labelTags := map[string]string{
+		"app":         "test-pod",
+		"ncp/cluster": "user-cluster",
+		"ncp/project": "user-project",
+	}
+	observedPort, err := service.buildSubnetPort(
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			UID:       "2ccec3b9-7546-4fd2-812a-1e3a4afd7acc",
+			Name:      "test-pod",
+			Namespace: "fake_ns",
+		}},
+		&model.VpcSubnet{
+			SubnetDhcpConfig: &model.SubnetDhcpConfig{Mode: common.String("DHCP_SERVER")},
+			Path:             common.String("fake_path"),
+		},
+		"fake_context_id",
+		&labelTags,
+		false,
+		false,
+		v1alpha1.IPAddressTypeIPv4,
+	)
+	if !assert.NoError(t, err) || !assert.NotNil(t, observedPort) {
+		return
+	}
+	var portTagScopes []string
+	for _, tag := range observedPort.Tags {
+		portTagScopes = append(portTagScopes, *tag.Scope)
+	}
+	assert.Contains(t, portTagScopes, "app")
+	assert.NotContains(t, portTagScopes, "ncp/cluster")
+	assert.NotContains(t, portTagScopes, "ncp/project")
 }
 
 func TestGetAddressBindingBySubnetPort(t *testing.T) {

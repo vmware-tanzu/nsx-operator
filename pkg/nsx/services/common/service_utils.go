@@ -3,11 +3,17 @@ package common
 import (
 	"context"
 	"strconv"
+	"strings"
 
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
+
+// IsNCPReservedTagScope reports whether a scope belongs to the reserved NCP prefix.
+func IsNCPReservedTagScope(scope string) bool {
+	return strings.HasPrefix(scope, TagScopeNCPPrefix)
+}
 
 // IPPoolCount returns the exact count when present. Legacy integer fields
 // provide an exact fallback for IPv4 pools only.

@@ -92,6 +92,9 @@ func (service *SubnetService) buildSubnetTags(obj client.Object, tags []model.Ta
 		}
 		sort.Strings(labelKeys)
 		for _, k := range labelKeys {
+			if common.IsNCPReservedTagScope(k) {
+				continue
+			}
 			tags = append(tags, model.Tag{
 				Scope: common.String(k),
 				Tag:   common.String(labels[k]),

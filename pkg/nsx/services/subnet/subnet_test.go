@@ -65,7 +65,8 @@ func TestGenerateSubnetNSTags(t *testing.T) {
 			Name: "test-ns",
 			UID:  "namespace-uid",
 			Labels: map[string]string{
-				"env": "test",
+				"env":         "test",
+				"ncp/project": "user-project",
 			},
 		},
 	}
@@ -107,6 +108,11 @@ func TestGenerateSubnetNSTags(t *testing.T) {
 	assert.Equal(t, "test-ns", *tags[2].Tag)
 	assert.Equal(t, "test", *tags[3].Tag)
 	assert.Equal(t, "env", *tags[3].Scope)
+	var tagScopes []string
+	for _, tag := range tags {
+		tagScopes = append(tagScopes, *tag.Scope)
+	}
+	assert.NotContains(t, tagScopes, "ncp/project")
 
 	// Define the SubnetSet object
 	subnetSet := &v1alpha1.SubnetSet{

@@ -579,6 +579,9 @@ func (service *SubnetService) GenerateSubnetNSTags(obj client.Object) []model.Ta
 	}
 	sort.Strings(labelKeys)
 	for _, k := range labelKeys {
+		if common.IsNCPReservedTagScope(k) {
+			continue
+		}
 		tags = append(tags, model.Tag{Scope: common.String(k), Tag: common.String(namespace.Labels[k])})
 	}
 	return tags
