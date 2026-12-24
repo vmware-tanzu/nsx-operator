@@ -86,7 +86,7 @@ func TestSubnetIPPoolsStorage_ListSelector(t *testing.T) {
 		{FieldSelector: fields.OneTermEqualSelector("subnetName", "")},
 	} {
 		_, err := r.List(ctx, opts)
-		require.True(t, k8serrors.IsNotFound(err), "%v", err)
+		require.True(t, k8serrors.IsBadRequest(err), "%v", err)
 		require.EqualError(t, err, "subnetName field selector is required")
 	}
 
