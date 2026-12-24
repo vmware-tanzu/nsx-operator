@@ -241,6 +241,10 @@ func startServiceController(mgr manager.Manager, nsxClient *nsx.Client) {
 
 		// Create controllers which only supports VPC
 		subnetSetReconcile = subnetset.NewSubnetSetReconciler(reconcilerMgr, subnetService, subnetPortService, vpcService, subnetBindingService)
+		subnetPortReconcile := subnetport.NewSubnetPortReconciler(reconcilerMgr, subnetPortService, subnetService, vpcService, ipAddressAllocationService)
+		if restoreMode {
+			subnetPortReconcile.EnableRestoreMode()
+		}
 		reconcilerList = append(
 			reconcilerList,
 			networkinfocontroller.NewNetworkInfoReconciler(reconcilerMgr, vpcService, ipblocksInfoService),
@@ -251,7 +255,7 @@ func startServiceController(mgr manager.Manager, nsxClient *nsx.Client) {
 			staticroutecontroller.NewStaticRouteReconciler(reconcilerMgr, staticRouteService),
 			// SubnetPort may use IPAddressAllocation for AddressBinding, reconcile IPAddressAllocation first
 			ipaddressallocation.NewIPAddressAllocationReconciler(reconcilerMgr, ipAddressAllocationService, vpcService),
-			subnetport.NewSubnetPortReconciler(reconcilerMgr, subnetPortService, subnetService, vpcService, ipAddressAllocationService),
+			subnetPortReconcile,
 			pod.NewPodReconciler(reconcilerMgr, subnetPortService, subnetService, vpcService, nodeService),
 			networkpolicycontroller.NewNetworkPolicyReconciler(reconcilerMgr, commonService, vpcService),
 			subnetbindingcontroller.NewReconciler(reconcilerMgr, subnetService, subnetBindingService),
