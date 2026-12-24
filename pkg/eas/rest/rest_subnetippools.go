@@ -65,9 +65,7 @@ func (r *subnetIPPoolsStorage) List(ctx context.Context, opts *metainternalversi
 	}
 	// Pools are exposed only as a collection scoped to a specific Subnet.
 	if subnetName == "" {
-		err := k8serrors.NewNotFound(easv1alpha1.GroupVersion.WithResource("subnetippools").GroupResource(), "")
-		err.ErrStatus.Message = "subnetName field selector is required"
-		return nil, err
+		return nil, k8serrors.NewBadRequest("subnetName field selector is required")
 	}
 	ns, _ := request.NamespaceFrom(ctx)
 	return r.store.List(ctx, ns, subnetName)
