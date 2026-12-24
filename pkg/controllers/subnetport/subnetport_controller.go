@@ -335,7 +335,7 @@ func (r *SubnetPortReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 				return common.ResultRequeue, getVMErr
 			}
 			if vm != nil {
-				if r.restoreMode && !nsx.RestoreVifFeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig) {
+				if r.restoreMode && !nsx.RestoreVifFeatureEnabled(r.SubnetPortService.NSXClient) {
 					// In restore mode, admission webhooks on VirtualMachine (e.g. vmware-system-tkg-webhook-service)
 					// may fail if cpvm network is not yet restored. The webhook only targets cluster VMs
 					// with the 'cluster.x-k8s.io/cluster-name' label. Probe webhook readiness via dry-run
@@ -785,12 +785,12 @@ func (r *SubnetPortReconciler) handleVMAnnotationsIfInRestoreMode(
 ) (ctrl.Result, error) {
 	if r.restoreMode && pod != nil {
 		// Status updates log errors internally. Do not finish restore until the
-		// CR durably describes the port, including when restore_vif is enabled.
+		// CR durably describes the port, including when NSX restores the VIF.
 		if err := r.checkRestoreStatusPersisted(ctx, reader, req.NamespacedName, subnetPort.UID, &subnetPort.Status); err != nil {
 			return common.ResultNormal, err
 		}
 	}
-	if r.restoreMode && !nsx.RestoreVifFeatureEnabled(r.SubnetPortService.NSXClient, r.SubnetPortService.NSXConfig) {
+	if r.restoreMode && !nsx.RestoreVifFeatureEnabled(r.SubnetPortService.NSXClient) {
 		// UpdateSuccess may fail due to k8s connection or update conflicts.
 		// In restore mode, we need to ensure the SubnetPort attachment Id is updated to the new SubnetPort before adding the annotation
 		// Otherwise VM operator will fail to get the new attachment ID.

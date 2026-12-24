@@ -1117,7 +1117,7 @@ func TestSubnetPortReconciler_Reconcile(t *testing.T) {
 				return nil
 			})
 		defer patchesUpdateSubnetStatusOnSubnetPort.Reset()
-		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client, _ *config.NSXOperatorConfig) bool {
+		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client) bool {
 			return false
 		})
 		defer patchesRestoreVifFeatureEnabled.Reset()
@@ -1324,7 +1324,7 @@ func TestSubnetPortReconciler_Reconcile(t *testing.T) {
 		})
 		defer patchesGetAddressBindingBySubnetPort.Reset()
 
-		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client, _ *config.NSXOperatorConfig) bool {
+		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client) bool {
 			return false
 		})
 		defer patchesRestoreVifFeatureEnabled.Reset()
@@ -1384,7 +1384,7 @@ func TestSubnetPortReconciler_Reconcile(t *testing.T) {
 		defer patchesGetSubnetByIP.Reset()
 		k8sClient.EXPECT().Update(gomock.Any(), gomock.Any(), client.DryRunAll).Return(fmt.Errorf("webhook no route to host")).Times(retry.DefaultRetry.Steps)
 
-		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client, _ *config.NSXOperatorConfig) bool {
+		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client) bool {
 			return false
 		})
 		defer patchesRestoreVifFeatureEnabled.Reset()
@@ -1432,7 +1432,7 @@ func TestSubnetPortReconciler_Reconcile(t *testing.T) {
 		defer patchesGetSubnetByIP.Reset()
 		// Notice: Update(..., client.DryRunAll) is NOT called because it fails fast!
 
-		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client, _ *config.NSXOperatorConfig) bool {
+		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client) bool {
 			return false
 		})
 		defer patchesRestoreVifFeatureEnabled.Reset()
@@ -1516,7 +1516,7 @@ func TestSubnetPortReconciler_Reconcile(t *testing.T) {
 		})
 		defer patchesGetAddressBindingBySubnetPort.Reset()
 
-		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client, _ *config.NSXOperatorConfig) bool {
+		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client) bool {
 			return false
 		})
 		defer patchesRestoreVifFeatureEnabled.Reset()
@@ -1601,7 +1601,7 @@ func TestSubnetPortReconciler_Reconcile(t *testing.T) {
 			})
 		defer patchesUpdateSubnetStatusOnSubnetPort.Reset()
 
-		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client, _ *config.NSXOperatorConfig) bool {
+		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client) bool {
 			return false
 		})
 		defer patchesRestoreVifFeatureEnabled.Reset()

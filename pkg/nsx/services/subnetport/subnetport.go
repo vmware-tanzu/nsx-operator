@@ -258,7 +258,7 @@ func (service *SubnetPortService) CreateOrUpdateSubnetPort(obj interface{}, nsxS
 		}
 	}
 	// Reuse the saved attachment only when recreating a missing port.
-	if existingSubnetPort == nil && restoreMode && nsx.RestoreVifFeatureEnabled(service.NSXClient, service.NSXConfig) && attachmentID != "" {
+	if existingSubnetPort == nil && restoreMode && nsx.RestoreVifFeatureEnabled(service.NSXClient) && attachmentID != "" {
 		nsxSubnetPort.Attachment.Id = &attachmentID
 	}
 	subnetInfo, err := servicecommon.ParseVPCResourcePath(*nsxSubnet.Path)

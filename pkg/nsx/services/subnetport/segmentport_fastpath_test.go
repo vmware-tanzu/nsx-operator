@@ -102,7 +102,7 @@ func TestCreateOrUpdateSegmentPortAlreadyRealized(t *testing.T) {
 				}
 				return segmentClient.post(port)
 			})
-			patches.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client, _ *config.NSXOperatorConfig) bool { return true })
+			patches.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client) bool { return true })
 			var tags *map[string]string
 			if tt.updateTags {
 				tags = &map[string]string{"app": "updated"}

@@ -141,8 +141,6 @@ type NsxConfig struct {
 	// VpcWcpEnhance controls StatefulSet pod SubnetPort behavior together with NSX version.
 	// When omitted (nil), treated as false; only an explicit true enables the enhancement path.
 	VpcWcpEnhance *bool `ini:"vpc_wcp_enhance"`
-	// RestoreVif controls whether SubnetPort vif should be restored during restore mode.
-	RestoreVif *bool `ini:"restore_vif"`
 	// TnIdCheckInterval is the interval in seconds to check TN ID for node.
 	TnIdCheckInterval int `ini:"tn_id_check_interval"`
 }
@@ -508,15 +506,6 @@ func (k8sConfig *K8sConfig) PodV2Enabled() bool {
 		return false
 	}
 	return *k8sConfig.PodV2
-}
-
-// RestoreVifEnabled reports whether restoring SubnetPort vif is supported by config.
-// Missing or nil key defaults to false; only an explicit true enables.
-func (nsxConfig *NsxConfig) RestoreVifEnabled() bool {
-	if nsxConfig == nil || nsxConfig.RestoreVif == nil {
-		return false
-	}
-	return *nsxConfig.RestoreVif
 }
 
 func (nsxConfig *NsxConfig) validate(enableVPC bool) error {

@@ -223,16 +223,6 @@ func TestK8sConfig_PodV2Enabled(t *testing.T) {
 	assert.False(t, (&K8sConfig{PodV2: &f}).PodV2Enabled())
 }
 
-func TestNsxConfig_RestoreVifEnabled(t *testing.T) {
-	f := false
-	tr := true
-	assert.False(t, (*NsxConfig)(nil).RestoreVifEnabled())
-	assert.False(t, (&NsxConfig{}).RestoreVifEnabled())
-	assert.False(t, (&NsxConfig{RestoreVif: nil}).RestoreVifEnabled())
-	assert.True(t, (&NsxConfig{RestoreVif: &tr}).RestoreVifEnabled())
-	assert.False(t, (&NsxConfig{RestoreVif: &f}).RestoreVifEnabled())
-}
-
 func TestNsxConfig_GetServiceSize(t *testing.T) {
 	type fields struct {
 		ServiceSize string
