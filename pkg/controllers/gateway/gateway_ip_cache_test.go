@@ -115,3 +115,21 @@ func TestSortAdmissionRowsForCompare(t *testing.T) {
 	assert.Equal(t, "sec1", string(sorted[4].Section))
 	assert.Equal(t, "b.com", sorted[4].Filter)
 }
+
+func TestGatewayDNSCacheEntryDetectsListenerPortAndProtocolChanges(t *testing.T) {
+	base := &gatewayDNSCacheEntry{AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Section: "web", Port: 80, Protocol: gatewayv1.HTTPProtocolType, Filter: "example.com"}}}
+	port := &gatewayDNSCacheEntry{AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Section: "web", Port: 8080, Protocol: gatewayv1.HTTPProtocolType, Filter: "example.com"}}}
+	protocol := &gatewayDNSCacheEntry{AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Section: "web", Port: 80, Protocol: gatewayv1.TLSProtocolType, Filter: "example.com"}}}
+	assert.False(t, gatewayDNSCacheEntryEqual(base, port))
+	assert.False(t, gatewayDNSCacheEntryEqual(base, protocol))
+	allow := gatewayv1.NamespacesFromAll
+	changedAllowedRoutes := &gatewayDNSCacheEntry{AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Section: "web", Port: 80, Protocol: gatewayv1.HTTPProtocolType, Filter: "example.com", AllowedRoutes: &gatewayv1.AllowedRoutes{Namespaces: &gatewayv1.RouteNamespaces{From: &allow}}}}}
+	assert.False(t, gatewayDNSCacheEntryEqual(base, changedAllowedRoutes))
+}
+
+func TestGatewayDNSCacheEntryEqualNilAndEmptyAdmissionRows(t *testing.T) {
+	withoutRows := &gatewayDNSCacheEntry{}
+	emptyRows := &gatewayDNSCacheEntry{AdmissionRows: []extdnssrc.AdmissionHostCacheRow{}}
+	assert.True(t, gatewayDNSCacheEntryEqual(withoutRows, emptyRows))
+	assert.True(t, gatewayDNSCacheEntryEqual(emptyRows, withoutRows))
+}

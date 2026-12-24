@@ -131,6 +131,9 @@ func getRouteParentKey(routeNamespace string, parentRef gatewayv1.ParentReferenc
 	if parentRef.SectionName != nil {
 		key += fmt.Sprintf(":%s", string(*parentRef.SectionName))
 	}
+	if parentRef.Port != nil {
+		key += fmt.Sprintf(":port=%d", *parentRef.Port)
+	}
 	return key
 }
 
@@ -325,8 +328,19 @@ var predicateFuncsGateway = predicate.Funcs{
 	},
 }
 
-// predicateNetworkInfoAllowedDNSRecordDomainsChanged triggers when NetworkInfo.AllowedDNSRecordDomains changes on update, or on create when domains are non-empty.
-// Requeue the K8s Gateway resources to ensure the latest allowed DNS domains are used to validate the FQDNs claimed in the Gateway resources.
+// predicateNamespaceLabelsChanged requeues Routes when namespace selectors may change.
+func predicateNamespaceLabelsChanged() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return e.ObjectOld != nil && e.ObjectNew != nil && !maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels())
+		},
+	}
+}
+
+// predicateNetworkInfoAllowedDNSRecordDomainsChanged triggers when allowed DNS domains change.
 func predicateNetworkInfoAllowedDNSRecordDomainsChanged() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
