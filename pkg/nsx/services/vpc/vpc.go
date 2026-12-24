@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"path"
 	"strings"
 	"sync"
@@ -521,6 +522,60 @@ func (s *VPCService) GetNSXLBSNATIP(vpc model.Vpc, interfaceID string, tepLess b
 	}
 	log.Info("Getting VPC NSX LB SNAT IPs", "VPC", *vpc.Id, "SNATIPs", lbIPs)
 	return lbIPs, nil
+}
+
+// GetVNSLBSNATIPs reads the VNS service port addresses from VPC state.
+func (s *VPCService) GetVNSLBSNATIPs(vpc model.Vpc) ([]string, error) {
+	if vpc.Path == nil {
+		return nil, fmt.Errorf("VPC path is nil")
+	}
+	vpcInfo, err := common.ParseVPCResourcePath(*vpc.Path)
+	if err != nil {
+		return nil, err
+	}
+	state, err := s.NSXClient.VPCStateClient.Get(vpcInfo.OrgID, vpcInfo.ProjectID, vpcInfo.VPCID, nil, nil)
+	err = nsxutil.TransNSXApiError(err)
+	if err != nil {
+		return nil, err
+	}
+
+	var ips []string
+	seenIPs := make(map[string]struct{})
+	for _, cluster := range state.VnsServiceClusterStatus {
+		if !containsString(cluster.ConfiguredServices, "LOAD_BALANCER") {
+			continue
+		}
+		for _, node := range cluster.PerNodeStatus {
+			for _, port := range node.ServicePorts {
+				for _, cidr := range port.PortIps {
+					address, _, err := net.ParseCIDR(cidr)
+					if err != nil {
+						return nil, fmt.Errorf("invalid VNS service port IP %q for VPC %s: %w", cidr, vpcInfo.VPCID, err)
+					}
+					ip := address.String()
+					if _, seen := seenIPs[ip]; seen {
+						continue
+					}
+					seenIPs[ip] = struct{}{}
+					ips = append(ips, ip)
+				}
+			}
+		}
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("VNS LB service port IPs not found for VPC %s", vpcInfo.VPCID)
+	}
+	log.Info("Got VNS LB service port IPs", "VPC", vpcInfo.VPCID, "IPs", ips)
+	return ips, nil
+}
+
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *VPCService) GetVpcConnectivityProfile(nc *v1alpha1.VPCNetworkConfiguration, vpcConnectivityProfilePath string) (*model.VpcConnectivityProfile, error) {

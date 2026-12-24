@@ -396,6 +396,11 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		} else {
 			ipFamily := r.Service.NSXConfig.K8sConfig.GetIPAddressType()
 			isVNA, vnaErr := vpc.IsVNAMode(earlyProfile)
+			// VNS uses project-level cluster paths rather than profile paths.
+			// ServiceClusterReady confirms that the project has a usable cluster.
+			if vnaErr != nil && isReadyVNSProfile(earlyProfile, serviceClusterReady) {
+				vnaErr = nil
+			}
 			if vnaErr != nil {
 				log.Info("Requeue NetworkInfo CR because VPC connectivity profile ServiceGateway/EdgeClusterPaths not available", "req", req)
 				if !retryWithSystemVPC {
@@ -564,7 +569,7 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	} else if lbProvider == vpc.NSXLB && len(nsxLBSPath) > 0 && len(vpcConnectivityProfilePath) > 0 {
 		// Only check SNat IP when LB capability is ready and vpcConnectivityProfile exists.
 		var nsxLBSNATIPs []string
-		nsxLBSNATIPs, err = r.getNSXLBSNATIP(nc, createdVpc, vpcConnectivityProfilePath, gatewayConnectionReady, serviceClusterReady, networkStack == v1alpha1.VLANBackedVPC)
+		nsxLBSNATIPs, err = r.getNSXLBSNATIP(nc, createdVpc, vpcConnectivityProfilePath, vpcConnectivityProfile, gatewayConnectionReady, serviceClusterReady, networkStack == v1alpha1.VLANBackedVPC)
 		if err != nil {
 			log.Error(err, "Failed to read NSX LB SNAT IP", "VPC", createdVpc.Id)
 			state := &v1alpha1.VPCState{
@@ -638,7 +643,11 @@ func (r *NetworkInfoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	return common.ResultNormal, nil
 }
 
-func (r *NetworkInfoReconciler) getNSXLBSNATIP(nc *v1alpha1.VPCNetworkConfiguration, createdVpc *model.Vpc, vpcConnectivityProfilePath string, gatewayConnectionReady, serviceClusterReady bool, tepLess bool) ([]string, error) {
+func isReadyVNSProfile(profile *model.VpcConnectivityProfile, serviceClusterReady bool) bool {
+	return serviceClusterReady && profile != nil && vpc.IsServiceGatewayEnabled(profile) && len(profile.ServiceGateway.EdgeClusterPaths) == 0
+}
+
+func (r *NetworkInfoReconciler) getNSXLBSNATIP(nc *v1alpha1.VPCNetworkConfiguration, createdVpc *model.Vpc, vpcConnectivityProfilePath string, profile *model.VpcConnectivityProfile, gatewayConnectionReady, serviceClusterReady bool, tepLess bool) ([]string, error) {
 	checkGatewayConnection := gatewayConnectionReady
 	checkServiceCluster := serviceClusterReady
 	// Precreated VPC uses different connectivity profile from system VPC
@@ -650,6 +659,10 @@ func (r *NetworkInfoReconciler) getNSXLBSNATIP(nc *v1alpha1.VPCNetworkConfigurat
 		}
 		checkGatewayConnection = connectionStatus.GatewayConnectionReady
 		checkServiceCluster = connectionStatus.ServiceClusterReady
+	}
+	// A ready distributed gateway with an empty profile cluster list uses VNS.
+	if !tepLess && !checkGatewayConnection && isReadyVNSProfile(profile, checkServiceCluster) {
+		return r.Service.GetVNSLBSNATIPs(*createdVpc)
 	}
 	if checkGatewayConnection {
 		// CTGW is used for NSX LB

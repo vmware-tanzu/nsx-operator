@@ -52,6 +52,18 @@ import (
 
 type fakeVPCConnectivityProfilesClient struct{}
 
+func TestIsReadyVNSProfile(t *testing.T) {
+	profile := &model.VpcConnectivityProfile{ServiceGateway: &model.VpcServiceGatewayConfig{Enable: servicecommon.Bool(true)}}
+	assert.True(t, isReadyVNSProfile(profile, true))
+	assert.False(t, isReadyVNSProfile(profile, false))
+	assert.False(t, isReadyVNSProfile(nil, true))
+	profile.ServiceGateway.Enable = servicecommon.Bool(false)
+	assert.False(t, isReadyVNSProfile(profile, true))
+	profile.ServiceGateway.Enable = servicecommon.Bool(true)
+	profile.ServiceGateway.EdgeClusterPaths = []string{"/infra/sites/default/enforcement-points/default/virtual-network-appliance-clusters/vna"}
+	assert.False(t, isReadyVNSProfile(profile, true))
+}
+
 func (c *fakeVPCConnectivityProfilesClient) Get(orgIdParam string, projectIdParam string, vpcConnectivityProfileIdParam string) (model.VpcConnectivityProfile, error) {
 	return model.VpcConnectivityProfile{}, nil
 }
