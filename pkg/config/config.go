@@ -4,6 +4,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"go.uber.org/zap"
@@ -52,7 +54,7 @@ type NSXOperatorConfig struct {
 	*K8sConfig
 	*VCConfig
 	*HAConfig
-	configCache      configCache
+	configCache      *configCache
 	LibMode          bool
 	CleanupStateFile string `ini:"-"`
 }
@@ -69,28 +71,75 @@ func (operatorConfig *NSXOperatorConfig) HAEnabled() bool {
 	return false
 }
 
-func (operatorConfig *NSXOperatorConfig) GetCACert() []byte {
-	ca := operatorConfig.configCache.nsxCA
-	if ca == nil {
-		ca = []byte{}
-		caFiles := operatorConfig.CertificateFiles()
-		for _, caFile := range caFiles {
-			caCert, err := os.ReadFile(caFile)
-			if err != nil || len(caCert) == 0 {
-				configLog.Errorf("Failed to read CA file %s, err=%v, skip", caFile, err)
-				continue
-			}
-			ca = append(ca, caCert...)
-			ca = append(ca, []byte("\n")...)
-		}
-		operatorConfig.configCache.nsxCA = ca
-	}
-	return ca
+// Keep the lock and bundle together when a caller copies the operator config.
+type configCache struct {
+	mu    sync.Mutex
+	nsxCA []byte
 }
 
-type configCache struct {
-	// nsxCA stores all file contents of NsxConfig.CaFile in a byte slice
-	nsxCA []byte
+// CachedCACert retries an unsuccessful initial load on the next call.
+func (operatorConfig *NSXOperatorConfig) CachedCACert() ([]byte, error) {
+	return operatorConfig.loadCACert(false)
+}
+
+// ReloadCACert publishes a new bundle only after every configured source is valid.
+func (operatorConfig *NSXOperatorConfig) ReloadCACert() ([]byte, error) {
+	return operatorConfig.loadCACert(true)
+}
+
+func (operatorConfig *NSXOperatorConfig) loadCACert(reload bool) ([]byte, error) {
+	cache := operatorConfig.configCache
+	if cache == nil {
+		return nil, fmt.Errorf("initialize the NSX CA cache with NewNSXOpertorConfig")
+	}
+
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if !reload && cache.nsxCA != nil {
+		return cache.nsxCA, nil
+	}
+	sources := operatorConfig.CertificateFiles()
+	bundle := []byte{}
+	for i, source := range sources {
+		data := []byte(source)
+		if !strings.HasPrefix(strings.TrimSpace(source), "-----BEGIN CERTIFICATE-----") {
+			var err error
+			data, err = os.ReadFile(source)
+			if err != nil {
+				return cache.nsxCA, err
+			}
+		}
+		if !validCertificateBundle(data) {
+			return cache.nsxCA, fmt.Errorf("invalid NSX certificate bundle at source %d", i+1)
+		}
+		bundle = append(bundle, data...)
+		bundle = append(bundle, '\n')
+	}
+	cache.nsxCA = bundle
+	return bundle, nil
+}
+
+func validCertificateBundle(data []byte) bool {
+	for {
+		// pem.Decode searches ahead for a decodable block. Reject any skipped
+		// input, including a malformed certificate before a valid one.
+		const begin = "-----BEGIN CERTIFICATE-----"
+		if !bytes.HasPrefix(bytes.TrimSpace(data), []byte(begin)) {
+			return false
+		}
+		block, rest := pem.Decode(data)
+		if block == nil || block.Type != "CERTIFICATE" ||
+			bytes.Count(data[:len(data)-len(rest)], []byte("-----BEGIN ")) != 1 {
+			return false
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return false
+		}
+		if len(bytes.TrimSpace(rest)) == 0 {
+			return true
+		}
+		data = rest
+	}
 }
 
 type DefaultConfig struct {
@@ -302,9 +351,10 @@ func NewNSXOpertorConfig() *NSXOperatorConfig {
 			InventoryBatchSize:   50,
 			TnIdCheckInterval:    300,
 		},
-		K8sConfig: &K8sConfig{},
-		VCConfig:  &VCConfig{},
-		HAConfig:  &HAConfig{},
+		K8sConfig:   &K8sConfig{},
+		VCConfig:    &VCConfig{},
+		HAConfig:    &HAConfig{},
+		configCache: &configCache{},
 	}
 	return defaultNSXOperatorConfig
 }

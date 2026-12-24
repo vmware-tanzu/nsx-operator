@@ -4,6 +4,7 @@
 package nsxserviceaccount
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	apimachineryruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -24,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
@@ -38,7 +41,10 @@ import (
 	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
 )
 
-const proxyLabelKey = "mgmt-proxy.antrea-nsx.vmware.com"
+const (
+	proxyLabelKey     = "mgmt-proxy.antrea-nsx.vmware.com"
+	caRefreshInterval = 30 * time.Second
+)
 
 var (
 	proxyServicePred = predicate.Funcs{
@@ -111,8 +117,6 @@ var (
 	ResultRequeue           = common.ResultRequeue
 	ResultRequeueAfter5mins = common.ResultRequeueAfter5mins
 	MetricResType           = common.MetricResTypeNSXServiceAccount
-	count                   = uint16(0)
-	ca                      []byte
 )
 
 // NSXServiceAccountReconciler reconciles a NSXServiceAccount object.
@@ -126,15 +130,16 @@ var (
 //
 // # GarbageCollector will clean up stale NSX resources and Secret on every GCInterval
 //
-// GarbageCollector will check and make all Secrets' CA up-to-date on first GC run
+// The CA refresh loop reloads the trust bundle independently of garbage collection.
 //
 // GarbageCollector will check and rotate client cert if needed on every GCValidationInterval*GCInterval since NSXT 4.1.3
 type NSXServiceAccountReconciler struct {
 	client.Client
-	Scheme        *apimachineryruntime.Scheme
-	Service       *nsxsasvc.NSXServiceAccountService
-	Recorder      record.EventRecorder
-	StatusUpdater common.StatusUpdater
+	Scheme          *apimachineryruntime.Scheme
+	Service         *nsxsasvc.NSXServiceAccountService
+	Recorder        record.EventRecorder
+	StatusUpdater   common.StatusUpdater
+	validationCount uint16
 }
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
@@ -176,6 +181,12 @@ func (r *NSXServiceAccountReconciler) reconcile(ctx context.Context, req ctrl.Re
 	if err := r.Client.Get(ctx, req.NamespacedName, obj); err != nil {
 		log.Error(err, "unable to fetch NSXServiceAccount CR", "req", req.NamespacedName)
 		return ResultNormal, client.IgnoreNotFound(err)
+	}
+
+	if obj.DeletionTimestamp.IsZero() && nsxsasvc.IsNSXServiceAccountRealized(&obj.Status) {
+		if err := r.Service.RefreshServiceAccountCA(ctx, obj); err != nil {
+			return ResultNormal, fmt.Errorf("refresh CA for NSXServiceAccount %s: %w", req.NamespacedName, err)
+		}
 	}
 
 	if !r.Service.NSXClient.NSXCheckVersion(nsx.ServiceAccount) {
@@ -330,7 +341,6 @@ func (r *NSXServiceAccountReconciler) Start(mgr ctrl.Manager) error {
 // it implements the interface GarbageCollector method.
 func (r *NSXServiceAccountReconciler) CollectGarbage(ctx context.Context) error {
 	log.Info("nsx service account garbage collector started")
-	ca = r.Service.NSXConfig.GetCACert()
 	nsxServiceAccountList := &nsxvmwarecomv1alpha1.NSXServiceAccountList{}
 	var gcSuccessCount, gcErrorCount uint32
 	var err error
@@ -345,10 +355,48 @@ func (r *NSXServiceAccountReconciler) CollectGarbage(ctx context.Context) error 
 	}
 	gcSuccessCount, gcErrorCount = r.garbageCollector(nsxServiceAccountUIDSet, nsxServiceAccountList)
 	log.Debug("gc collects NSXServiceAccount CR", "success", gcSuccessCount, "error", gcErrorCount)
-	count, ca = r.validateRealized(count, ca, nsxServiceAccountList)
+	r.validationCount = r.validateRealized(r.validationCount, nsxServiceAccountList)
 	if gcErrorCount > 0 {
 		return fmt.Errorf("errors found in NSXServiceAccount garbage collection: %d", gcErrorCount)
 	}
+	return nil
+}
+
+func (r *NSXServiceAccountReconciler) refreshAccountCAs(ctx context.Context, syncedCA []byte) ([]byte, error) {
+	ca, err := r.Service.NSXConfig.ReloadCACert()
+	if err != nil || len(ca) == 0 || bytes.Equal(ca, syncedCA) {
+		return syncedCA, err
+	}
+	accounts := &nsxvmwarecomv1alpha1.NSXServiceAccountList{}
+	if err := r.Client.List(ctx, accounts); err != nil {
+		return syncedCA, err
+	}
+	var refreshErr error
+	for i := range accounts.Items {
+		account := &accounts.Items[i]
+		if !account.DeletionTimestamp.IsZero() || !nsxsasvc.IsNSXServiceAccountRealized(&account.Status) {
+			continue
+		}
+		if err := r.Service.RefreshServiceAccountCA(ctx, account); err != nil {
+			refreshErr = errors.Join(refreshErr, fmt.Errorf("refresh CA for NSXServiceAccount %s: %w", client.ObjectKeyFromObject(account), err))
+		}
+	}
+	if refreshErr != nil {
+		// A partial write means no bundle is known to be shared by every account.
+		return nil, refreshErr
+	}
+	return ca, nil
+}
+
+func (r *NSXServiceAccountReconciler) runCARefresh(ctx context.Context) error {
+	var syncedCA []byte
+	wait.UntilWithContext(ctx, func(ctx context.Context) {
+		var err error
+		syncedCA, err = r.refreshAccountCAs(ctx, syncedCA)
+		if err != nil && ctx.Err() == nil {
+			log.Error(err, "Failed to refresh NSXServiceAccount CAs")
+		}
+	}, caRefreshInterval)
 	return nil
 }
 
@@ -394,6 +442,9 @@ func (r *NSXServiceAccountReconciler) StartController(mgr ctrl.Manager, _ webhoo
 		log.Error(err, "Failed to create controller", "controller", "NSXServiceAccount")
 		return err
 	}
+	if err := mgr.Add(manager.RunnableFunc(r.runCARefresh)); err != nil {
+		return fmt.Errorf("register NSXServiceAccount CA refresh: %w", err)
+	}
 	go common.GenericGarbageCollector(make(chan bool), servicecommon.GCInterval, r.CollectGarbage)
 	return nil
 }
@@ -415,8 +466,7 @@ func NewNSXServiceAccountReconciler(mgr ctrl.Manager, commonService servicecommo
 	return nsxServiceAccountReconcile
 }
 
-func (r *NSXServiceAccountReconciler) validateRealized(count uint16, ca []byte, nsxServiceAccountList *nsxvmwarecomv1alpha1.NSXServiceAccountList) (uint16, []byte) {
-	// Validate ca at first time
+func (r *NSXServiceAccountReconciler) validateRealized(count uint16, nsxServiceAccountList *nsxvmwarecomv1alpha1.NSXServiceAccountList) uint16 {
 	// Validate client cert every GCValidationInterval
 	setCountToZero := false
 	if count == 0 {
@@ -432,19 +482,18 @@ func (r *NSXServiceAccountReconciler) validateRealized(count uint16, ca []byte, 
 		for _, account := range nsxServiceAccountList.Items {
 			nsxServiceAccount := account
 			if nsxsasvc.IsNSXServiceAccountRealized(&nsxServiceAccount.Status) {
-				if err := r.Service.ValidateAndUpdateRealizedNSXServiceAccount(context.TODO(), &nsxServiceAccount, ca, nsxRestoreStatus); err != nil {
+				if err := r.Service.ValidateAndUpdateRealizedNSXServiceAccount(context.TODO(), &nsxServiceAccount, nsxRestoreStatus); err != nil {
 					log.Error(err, "Failed to update realized NSXServiceAccount", "namespace", nsxServiceAccount.Namespace, "name", nsxServiceAccount.Name)
 					setCountToZero = true
 				}
 			}
 		}
-		ca = nil
 	}
 	count++
 	if count == servicecommon.GCValidationInterval || setCountToZero {
 		count = 0
 	}
-	return count, ca
+	return count
 }
 
 func (r *NSXServiceAccountReconciler) garbageCollector(nsxServiceAccountUIDSet sets.Set[string], nsxServiceAccountList *nsxvmwarecomv1alpha1.NSXServiceAccountList) (gcSuccessCount, gcErrorCount uint32) {
