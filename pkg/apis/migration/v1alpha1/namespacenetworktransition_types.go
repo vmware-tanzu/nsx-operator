@@ -6,12 +6,14 @@ package v1alpha1
 import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 // NamespaceNetworkTransitionSpec requests a batch of Supervisor Namespace transitions.
-// +kubebuilder:validation:XValidation:rule="self.namespaces == oldSelf.namespaces",message="Namespaces is immutable"
 // +kubebuilder:validation:XValidation:rule="self.action in ['Evaluate', 'Execute', 'Commit', 'Rollback']",message="namespace action must be Evaluate, Execute, Commit, or Rollback"
 // +kubebuilder:validation:XValidation:rule="self.action != 'Finalize'",message="Finalize is an infrastructure operation"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.namespaces) || [oldSelf.namespaces.transformMapEntry(i, name, {name: true})].all(names, self.namespaces.all(name, name in names))",message="Namespace batch membership can only be reduced"
 type NamespaceNetworkTransitionSpec struct {
 	TransitionSpec `json:",inline"`
-	// Namespaces identifies the immutable set of target Namespaces.
+	// Namespaces identifies the target Namespace batch. Members can only be removed
+	// after an unsuccessful Evaluate or after verified whole-batch Rollback when a
+	// new Evaluate is requested. Membership is frozen after successful Evaluate.
 	// +required
 	// +listType=set
 	// +kubebuilder:validation:MinItems=1
@@ -97,7 +99,8 @@ type NamespaceNetworkTransitionStatus struct {
 	// +optional
 	RollbackComplete bool `json:"rollbackComplete,omitempty"`
 	// NamespaceStatuses records progress without creating separate status resources.
-	// Entries must belong to spec.namespaces; missing entries and empty phases are Pending.
+	// Current entries belong to spec.namespaces; removed members' historical entries
+	// are pruned after an allowed membership edit. Missing entries and empty phases are Pending.
 	// Clients derive aggregate counts with NamespacePhaseCounts; counters are not persisted.
 	// +optional
 	// +listType=map
@@ -107,8 +110,8 @@ type NamespaceNetworkTransitionStatus struct {
 }
 
 // NamespaceNetworkTransition requests Stage 2 migration of an explicit Namespace batch.
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.spec.namespaces) || (self.spec.namespaces.size() == oldSelf.spec.namespaces.size() && [oldSelf.spec.namespaces.transformMapEntry(i, name, {name: true})].all(names, self.spec.namespaces.all(name, name in names))) || (self.spec.action == 'Evaluate' && ((has(oldSelf.status) && has(oldSelf.status.lastAction) && oldSelf.status.lastAction == 'Evaluate' && has(oldSelf.status.actionGeneration) && has(oldSelf.status.observedGeneration) && oldSelf.status.actionGeneration == oldSelf.status.observedGeneration && has(oldSelf.status.phase) && (oldSelf.status.phase in ['NeedsInput', 'Blocked'] || (oldSelf.status.phase == 'EvaluationFailed' && has(oldSelf.status.actionState) && oldSelf.status.actionState != 'Running')) && !has(oldSelf.status.irreversibleAction)) || (has(oldSelf.status) && has(oldSelf.status.lastAction) && oldSelf.status.lastAction == 'Rollback' && has(oldSelf.status.actionState) && oldSelf.status.actionState == 'Succeeded' && has(oldSelf.status.actionGeneration) && has(oldSelf.status.observedGeneration) && oldSelf.status.actionGeneration == oldSelf.status.observedGeneration && has(oldSelf.status.phase) && oldSelf.status.phase == 'RolledBack' && has(oldSelf.status.rollbackComplete) && oldSelf.status.rollbackComplete && !has(oldSelf.status.irreversibleAction))))",message="Namespace batch membership can change only after an unsuccessful Evaluate or when requesting Evaluate after verified Rollback"
 // +kubebuilder:validation:XValidation:rule="!has(self.status) || !has(self.status.lastAction) || self.status.lastAction in ['Evaluate', 'Execute', 'Rollback', 'Commit'] || (has(oldSelf.status) && has(oldSelf.status.lastAction) && self.status.lastAction == oldSelf.status.lastAction && has(self.status.actionState) == has(oldSelf.status.actionState) && (!has(self.status.actionState) || self.status.actionState == oldSelf.status.actionState) && has(self.status.actionGeneration) == has(oldSelf.status.actionGeneration) && (!has(self.status.actionGeneration) || self.status.actionGeneration == oldSelf.status.actionGeneration))",message="namespace lastAction must be Evaluate, Execute, Rollback, or Commit unless an existing checkpoint is unchanged"
-// +kubebuilder:validation:XValidation:rule="!has(self.status) || !has(self.status.namespaceStatuses) || [self.spec.namespaces.transformMapEntry(i, name, {name: true})].all(names, self.status.namespaceStatuses.all(ns, ns.name in names))",message="namespaceStatuses entries must belong to spec.namespaces"
 // +kubebuilder:validation:XValidation:rule="self.spec.action == 'Evaluate' || (has(self.spec.networkConfiguration) == has(oldSelf.spec.networkConfiguration) && (!has(oldSelf.spec.networkConfiguration) || self.spec.networkConfiguration == oldSelf.spec.networkConfiguration))",message="networkConfiguration may only change with Evaluate"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.lastAction) || !(oldSelf.status.lastAction in ['Execute', 'Rollback', 'Commit', 'Finalize']) || (self.spec.action == 'Evaluate' && oldSelf.status.lastAction == 'Rollback' && has(oldSelf.status.actionState) && oldSelf.status.actionState == 'Succeeded' && has(oldSelf.status.actionGeneration) && has(oldSelf.status.observedGeneration) && oldSelf.status.actionGeneration == oldSelf.status.observedGeneration && has(oldSelf.status.phase) && oldSelf.status.phase == 'RolledBack' && has(oldSelf.status.rollbackComplete) && oldSelf.status.rollbackComplete && !has(oldSelf.status.irreversibleAction)) || (has(self.spec.networkConfiguration) == has(oldSelf.spec.networkConfiguration) && (!has(oldSelf.spec.networkConfiguration) || self.spec.networkConfiguration == oldSelf.spec.networkConfiguration))",message="networkConfiguration cannot change after execution starts unless Evaluate follows a current, verified successful Rollback without an irreversible checkpoint"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.irreversibleAction) || (has(self.status) && has(self.status.irreversibleAction) && self.status.irreversibleAction == oldSelf.status.irreversibleAction && self.spec.action == oldSelf.status.irreversibleAction)",message="an irreversible checkpoint cannot change or be cleared; only its action may be resumed"

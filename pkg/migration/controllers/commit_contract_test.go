@@ -42,7 +42,7 @@ func TestIrreversibleRecoveryAcrossStatusFailures(t *testing.T) {
 			}
 			workflows := []api.NSXWorkflowStatus{{VDNName: "network-a", WorkflowID: "workflow-a"}, {VDNName: "network-b", WorkflowID: "workflow-b"}}
 			initial := api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded, ActionGeneration: 4, NSXWorkflows: workflows}
-			var obj client.Object = &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 5}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: action}, Namespaces: []string{"tenant"}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: initial}}
+			var obj client.Object = &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 5, Annotations: namespacePinAnnotation(t, "tenant", "namespace-uid", "supervisor-uid")}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: action}, Namespaces: []string{"tenant"}}, Status: &api.NamespaceNetworkTransitionStatus{TransitionStatus: initial}}
 			if stage == transition.Infrastructure {
 				obj = &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 5}, Spec: api.ControlPlaneNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: action}}, Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: initial}}
 			}

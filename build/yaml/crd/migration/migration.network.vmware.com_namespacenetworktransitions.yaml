@@ -62,7 +62,10 @@ spec:
                 - Finalize
                 type: string
               namespaces:
-                description: Namespaces identifies the immutable set of target Namespaces.
+                description: |-
+                  Namespaces identifies the target Namespace batch. Members can only be removed
+                  after an unsuccessful Evaluate or after verified whole-batch Rollback when a
+                  new Evaluate is requested. Membership is frozen after successful Evaluate.
                 items:
                   maxLength: 63
                   minLength: 1
@@ -245,12 +248,14 @@ spec:
             - targetMode
             type: object
             x-kubernetes-validations:
-            - message: Namespaces is immutable
-              rule: self.namespaces == oldSelf.namespaces
             - message: namespace action must be Evaluate, Execute, Commit, or Rollback
               rule: self.action in ['Evaluate', 'Execute', 'Commit', 'Rollback']
             - message: Finalize is an infrastructure operation
               rule: self.action != 'Finalize'
+            - message: Namespace batch membership can only be reduced
+              rule: '!has(oldSelf.namespaces) || [oldSelf.namespaces.transformMapEntry(i,
+                name, {name: true})].all(names, self.namespaces.all(name, name in
+                names))'
           status:
             description: Status reports observed aggregate and per-Namespace progress.
             properties:
@@ -353,7 +358,8 @@ spec:
               namespaceStatuses:
                 description: |-
                   NamespaceStatuses records progress without creating separate status resources.
-                  Entries must belong to spec.namespaces; missing entries and empty phases are Pending.
+                  Current entries belong to spec.namespaces; removed members' historical entries
+                  are pruned after an allowed membership edit. Missing entries and empty phases are Pending.
                   Clients derive aggregate counts with NamespacePhaseCounts; counters are not persisted.
                 items:
                   description: NamespaceStatus reports progress for one target Namespace.
@@ -506,6 +512,25 @@ spec:
         - spec
         type: object
         x-kubernetes-validations:
+        - message: Namespace batch membership can change only after an unsuccessful
+            Evaluate or when requesting Evaluate after verified Rollback
+          rule: '!has(oldSelf.spec.namespaces) || (self.spec.namespaces.size() ==
+            oldSelf.spec.namespaces.size() && [oldSelf.spec.namespaces.transformMapEntry(i,
+            name, {name: true})].all(names, self.spec.namespaces.all(name, name in
+            names))) || (self.spec.action == ''Evaluate'' && ((has(oldSelf.status)
+            && has(oldSelf.status.lastAction) && oldSelf.status.lastAction == ''Evaluate''
+            && has(oldSelf.status.actionGeneration) && has(oldSelf.status.observedGeneration)
+            && oldSelf.status.actionGeneration == oldSelf.status.observedGeneration
+            && has(oldSelf.status.phase) && (oldSelf.status.phase in [''NeedsInput'',
+            ''Blocked''] || (oldSelf.status.phase == ''EvaluationFailed'' && has(oldSelf.status.actionState)
+            && oldSelf.status.actionState != ''Running'')) && !has(oldSelf.status.irreversibleAction))
+            || (has(oldSelf.status) && has(oldSelf.status.lastAction) && oldSelf.status.lastAction
+            == ''Rollback'' && has(oldSelf.status.actionState) && oldSelf.status.actionState
+            == ''Succeeded'' && has(oldSelf.status.actionGeneration) && has(oldSelf.status.observedGeneration)
+            && oldSelf.status.actionGeneration == oldSelf.status.observedGeneration
+            && has(oldSelf.status.phase) && oldSelf.status.phase == ''RolledBack''
+            && has(oldSelf.status.rollbackComplete) && oldSelf.status.rollbackComplete
+            && !has(oldSelf.status.irreversibleAction))))'
         - message: namespace lastAction must be Evaluate, Execute, Rollback, or Commit
             unless an existing checkpoint is unchanged
           rule: '!has(self.status) || !has(self.status.lastAction) || self.status.lastAction
@@ -516,10 +541,6 @@ spec:
             && has(self.status.actionGeneration) == has(oldSelf.status.actionGeneration)
             && (!has(self.status.actionGeneration) || self.status.actionGeneration
             == oldSelf.status.actionGeneration))'
-        - message: namespaceStatuses entries must belong to spec.namespaces
-          rule: '!has(self.status) || !has(self.status.namespaceStatuses) || [self.spec.namespaces.transformMapEntry(i,
-            name, {name: true})].all(names, self.status.namespaceStatuses.all(ns,
-            ns.name in names))'
         - message: networkConfiguration may only change with Evaluate
           rule: self.spec.action == 'Evaluate' || (has(self.spec.networkConfiguration)
             == has(oldSelf.spec.networkConfiguration) && (!has(oldSelf.spec.networkConfiguration)

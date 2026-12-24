@@ -324,9 +324,17 @@ func TestInputAdmission(t *testing.T) {
 			}
 
 			if stage == "namespaces" {
-				check("namespace status outside batch", nil, func(o map[string]any) {
-					o["status"] = map[string]any{"namespaceStatuses": []any{map[string]any{"name": "outside-batch", "phase": "Completed"}}}
-				}, false)
+				staleMember := runtime.DeepCopyJSON(example)
+				spec(staleMember)["action"] = "Evaluate"
+				spec(staleMember)["namespaces"] = []any{"tenant", "removed-member"}
+				staleMember["status"] = map[string]any{
+					"lastAction": "Evaluate", "actionState": "Failed", "actionGeneration": int64(1),
+					"observedGeneration": int64(1), "phase": "EvaluationFailed",
+					"namespaceStatuses": []any{map[string]any{"name": "removed-member", "phase": "Completed"}},
+				}
+				check("historical status for a removed member awaits controller cleanup", staleMember, func(o map[string]any) {
+					spec(o)["namespaces"] = []any{"tenant"}
+				}, true)
 				check("partial namespace status", nil, func(o map[string]any) {
 					name := spec(o)["namespaces"].([]any)[0]
 					o["status"] = map[string]any{"namespaceStatuses": []any{map[string]any{"name": name, "phase": "Failed", "reason": "RebindFailed", "message": "VM timeout"}}}

@@ -187,6 +187,24 @@ func TestNamespaceStatusUpdateAndCounts(t *testing.T) {
 	require.Equal(t, before, result)
 }
 
+func TestNamespaceStatusUpdateDropsRemovedMembersFromHistoricalStatus(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	obj := &api.NamespaceNetworkTransition{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch", UID: "batch-uid", ResourceVersion: "1", Generation: 2},
+		Spec:       api.NamespaceNetworkTransitionSpec{Namespaces: []string{"one"}},
+		Status: &api.NamespaceNetworkTransitionStatus{NamespaceStatuses: []api.NamespaceStatus{
+			{Name: "one", Phase: api.PhaseEvaluationFailed},
+			{Name: "removed", Phase: api.PhaseEvaluationFailed},
+		}},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(obj).WithObjects(obj).Build()
+	result, err := UpdateNamespace(ctx, c, obj, func(*api.NamespaceNetworkTransitionStatus) error { return nil })
+	require.NoError(t, err)
+	require.Equal(t, []api.NamespaceStatus{{Name: "one", Phase: api.PhaseEvaluationFailed}}, result.Status.NamespaceStatuses)
+}
+
 func TestInvalidStatusSnapshots(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()

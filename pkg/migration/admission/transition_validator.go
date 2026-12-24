@@ -29,17 +29,24 @@ const TransitionValidationPath = "/validate-migration-transition"
 // supplied by the API server. Reader is used to find conflicting Execute requests
 // across both transition kinds before the new action is persisted.
 type TransitionValidator struct {
-	Reader client.Reader
+	Reader         client.Reader
+	ControllerUser string
 }
 
 func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) admission.Response {
-	// The action edge belongs to the main resource. Status writes and other
-	// operations must not be gated by the previous Evaluate checkpoint.
-	if (req.Operation != admissionv1.Update && req.Operation != admissionv1.Create && req.Operation != admissionv1.Delete) || req.SubResource != "" {
-		return admission.Allowed("not an action update")
-	}
 	if req.Resource.Group != api.GroupVersion.Group || req.Resource.Version != api.GroupVersion.Version {
 		return admission.Errored(http.StatusBadRequest, fmt.Errorf("unexpected migration API resource %s", req.Resource.String()))
+	}
+	if req.SubResource == "status" {
+		if req.Operation != admissionv1.Update || req.Resource.Resource != "namespacenetworktransitions" {
+			return admission.Allowed("status update is outside namespace batch validation")
+		}
+		return validateNamespaceStatusUpdate(req)
+	}
+	// The action edge belongs to the main resource. Status writes and other
+	// operations must not be gated by the previous Evaluate checkpoint.
+	if req.Operation != admissionv1.Update && req.Operation != admissionv1.Create && req.Operation != admissionv1.Delete {
+		return admission.Allowed("not an action update")
 	}
 	var oldAction, newAction api.Action
 	var oldGeneration int64
@@ -49,6 +56,7 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 	hasAcceptedSNATAllocation := false
 	rollbackComplete := false
 	var namespaceNames []string
+	var previousNamespaceNames []string
 	switch req.Resource.Resource {
 	case "controlplanenetworktransitions":
 		var oldObj, newObj api.ControlPlaneNetworkTransition
@@ -68,6 +76,13 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 		}
 		oldAction, newAction, oldGeneration, currentUID = oldObj.Spec.Action, newObj.Spec.Action, oldObj.Generation, oldObj.UID
 		namespaceNames = newObj.Spec.Namespaces
+		previousNamespaceNames = oldObj.Spec.Namespaces
+		if response := validateIdentityAnnotation(oldObj.Annotations, newObj.Annotations, req.Operation, req.UserInfo.Username, v.ControllerUser); response != nil {
+			return *response
+		}
+		if response := validateNamespaceStatusMembership(oldObj.Status, newObj.Status, namespaceNames); response != nil {
+			return *response
+		}
 		if oldObj.Status != nil {
 			status = &oldObj.Status.TransitionStatus
 			rollbackComplete = oldObj.Status.RollbackComplete
@@ -129,6 +144,11 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 			}
 		}
 		return admission.Allowed("new transition starts with Evaluate")
+	}
+	if isNamespace && !sameNamespaceMembers(previousNamespaceNames, namespaceNames) {
+		if response := validateNamespaceMembershipChange(oldAction, newAction, oldGeneration, status, rollbackComplete, previousNamespaceNames, namespaceNames); response != nil {
+			return *response
+		}
 	}
 	// Status-only updates and unchanged actions must remain recoverable even
 	// when the stored request is blocked or has a historical checkpoint.
@@ -208,6 +228,145 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 		return admission.Denied("Complete and verify whole-batch Rollback, including rollbackComplete, before requesting Evaluate")
 	}
 	return admission.Denied(fmt.Sprintf("Illegal action change from %s to %s", oldAction, newAction))
+}
+
+// Status records for removed members may remain briefly after a spec edit so
+// the controller can prune them. Updates may retain those exact old records,
+// but cannot introduce a new record outside the current batch.
+func validateNamespaceStatusUpdate(req admission.Request) admission.Response {
+	var oldObj, newObj api.NamespaceNetworkTransition
+	if err := decodeObjects(req, &oldObj, &newObj); err != nil {
+		return admission.Errored(http.StatusBadRequest, err)
+	}
+	if response := validateNamespaceStatusMembership(oldObj.Status, newObj.Status, newObj.Spec.Namespaces); response != nil {
+		return *response
+	}
+	return admission.Allowed("namespace status records match batch membership or are unchanged historical records")
+}
+
+func validateNamespaceStatusMembership(oldStatus, newStatus *api.NamespaceNetworkTransitionStatus, members []string) *admission.Response {
+	if newStatus == nil {
+		return nil
+	}
+	memberSet := make(map[string]struct{}, len(members))
+	for _, name := range members {
+		memberSet[name] = struct{}{}
+	}
+	oldStatuses := make(map[string]api.NamespaceStatus)
+	if oldStatus != nil {
+		for _, entry := range oldStatus.NamespaceStatuses {
+			oldStatuses[entry.Name] = entry
+		}
+	}
+	for _, entry := range newStatus.NamespaceStatuses {
+		if _, member := memberSet[entry.Name]; member {
+			continue
+		}
+		if old, existed := oldStatuses[entry.Name]; !existed || old != entry {
+			response := admission.Denied(fmt.Sprintf("status for Namespace %q is outside the batch and is not an unchanged historical record", entry.Name))
+			return &response
+		}
+	}
+	return nil
+}
+
+func validateIdentityAnnotation(oldAnnotations, newAnnotations map[string]string, operation admissionv1.Operation, username, controllerUser string) *admission.Response {
+	oldValue := oldAnnotations[namespaces.IdentityAnnotation]
+	newValue := newAnnotations[namespaces.IdentityAnnotation]
+	if operation == admissionv1.Create {
+		if newValue == "" {
+			return nil
+		}
+		response := admission.Denied("namespace identity annotation is controller-managed")
+		return &response
+	}
+	if operation == admissionv1.Delete || oldValue == newValue {
+		return nil
+	}
+	if oldValue == "" && newValue != "" && controllerUser != "" && username == controllerUser {
+		return nil
+	}
+	response := admission.Denied("namespace identity annotation is controller-managed and cannot be changed")
+	return &response
+}
+
+func validateNamespaceMembershipChange(oldAction, newAction api.Action, generation int64, status *api.TransitionStatus, rollbackComplete bool, oldMembers, newMembers []string) *admission.Response {
+	deny := func(message string) *admission.Response {
+		response := admission.Denied(message)
+		return &response
+	}
+	if len(newMembers) == 0 {
+		return deny("A Namespace transition batch must contain at least one Namespace")
+	}
+	if !isStrictSubset(newMembers, oldMembers) {
+		return deny("Existing Namespace batch membership can only be reduced; members cannot be added")
+	}
+	if namespaceRemovalAllowed(oldAction, newAction, generation, status, rollbackComplete) {
+		return nil
+	}
+	return deny("Namespaces may be removed only after an unsuccessful Evaluate or when requesting Evaluate after verified whole-batch Rollback")
+}
+
+func isStrictSubset(next, previous []string) bool {
+	previousMembers := make(map[string]struct{}, len(previous))
+	for _, name := range previous {
+		previousMembers[name] = struct{}{}
+	}
+	if len(previousMembers) != len(previous) {
+		return false
+	}
+	nextMembers := make(map[string]struct{}, len(next))
+	for _, name := range next {
+		if _, found := previousMembers[name]; !found {
+			return false
+		}
+		if _, duplicate := nextMembers[name]; duplicate {
+			return false
+		}
+		nextMembers[name] = struct{}{}
+	}
+	return len(nextMembers) < len(previousMembers)
+}
+
+func namespaceRemovalAllowed(oldAction, newAction api.Action, generation int64, status *api.TransitionStatus, rollbackComplete bool) bool {
+	if newAction != api.ActionEvaluate || status == nil || status.IrreversibleAction != "" {
+		return false
+	}
+	if (oldAction == api.ActionRollback || oldAction == api.ActionEvaluate) && rollbackComplete &&
+		status.LastAction == api.ActionRollback && status.ActionState == api.ActionStateSucceeded &&
+		status.ActionGeneration == status.ObservedGeneration && status.Phase == api.PhaseRolledBack {
+		// The first Evaluate request increments the generation. Further membership
+		// edits are allowed until its controller begins the new evaluation.
+		return status.ActionGeneration <= generation
+	}
+	if oldAction != api.ActionEvaluate || status.ObservedGeneration != generation {
+		return false
+	}
+	switch status.Phase {
+	case api.PhaseNeedsInput, api.PhaseBlocked:
+		return true
+	case api.PhaseEvaluationFailed:
+		return status.ActionState != api.ActionStateRunning
+	default:
+		return false
+	}
+}
+
+func sameNamespaceMembers(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	counts := make(map[string]int, len(left))
+	for _, name := range left {
+		counts[name]++
+	}
+	for _, name := range right {
+		if counts[name] == 0 {
+			return false
+		}
+		counts[name]--
+	}
+	return true
 }
 
 func stageOneComplete(ctx context.Context, reader client.Reader) (bool, error) {

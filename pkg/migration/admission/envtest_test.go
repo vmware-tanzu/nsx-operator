@@ -24,6 +24,7 @@ import (
 	webhookadmission "sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
+	migrationstatus "github.com/vmware-tanzu/nsx-operator/pkg/migration/status"
 )
 
 // This test uses the actual CRDs and webhook configuration. Set
@@ -74,11 +75,18 @@ func TestTransitionValidatorOnAPIServer(t *testing.T) {
 	require.Eventually(t, func() bool { return server.StartedChecker()(nil) == nil }, 10*time.Second, 50*time.Millisecond)
 	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "test-ns"}}
 	require.NoError(t, c.Create(ctx, namespace))
+	otherNamespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "test-ns-2"}}
+	require.NoError(t, c.Create(ctx, otherNamespace))
 	supervisorNamespace := &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace",
 		"metadata": map[string]interface{}{"name": "test-ns"},
 	}}
 	require.NoError(t, c.Create(ctx, supervisorNamespace))
+	otherSupervisorNamespace := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace",
+		"metadata": map[string]interface{}{"name": "test-ns-2"},
+	}}
+	require.NoError(t, c.Create(ctx, otherSupervisorNamespace))
 	// The namespace action depends on the completed infrastructure transition
 	// created by the controlplane case below.
 	for _, stage := range []string{"controlplane", "namespaces"} {
@@ -87,7 +95,7 @@ func TestTransitionValidatorOnAPIServer(t *testing.T) {
 			if stage == "controlplane" {
 				obj = &api.ControlPlaneNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName}, Spec: api.ControlPlaneNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionEvaluate, SourceMode: "VSPHERE_VDS", TargetMode: "NSX_VPC"}}}
 			} else {
-				obj = &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "transition-batch"}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionEvaluate, SourceMode: "VSPHERE_VDS", TargetMode: "NSX_VPC"}, Namespaces: []string{"test-ns"}}}
+				obj = &api.NamespaceNetworkTransition{ObjectMeta: metav1.ObjectMeta{Name: "transition-batch"}, Spec: api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionEvaluate, SourceMode: "VSPHERE_VDS", TargetMode: "NSX_VPC"}, Namespaces: []string{"test-ns", "test-ns-2"}}}
 			}
 			// A client cannot create a transition that skips the first action.
 			initialExecute := obj.DeepCopyObject().(client.Object)
@@ -101,7 +109,80 @@ func TestTransitionValidatorOnAPIServer(t *testing.T) {
 			require.NoError(t, c.Create(ctx, obj))
 			if stage == "namespaces" {
 				require.ErrorContains(t, c.Delete(ctx, namespace), "remains uncommitted")
+				require.ErrorContains(t, c.Delete(ctx, otherNamespace), "remains uncommitted")
 				require.ErrorContains(t, c.Delete(ctx, supervisorNamespace), "remains uncommitted")
+				require.ErrorContains(t, c.Delete(ctx, otherSupervisorNamespace), "remains uncommitted")
+
+				// A failed Evaluate can shrink a batch. The API server accepts the spec
+				// update, then the status writer removes historical records for the
+				// member that is no longer in scope.
+				failedBatch := &api.NamespaceNetworkTransition{
+					ObjectMeta: metav1.ObjectMeta{Name: "failed-evaluate-batch"},
+					Spec:       api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionEvaluate, SourceMode: "VSPHERE_VDS", TargetMode: "NSX_VPC"}, Namespaces: []string{"test-ns", "test-ns-2"}},
+				}
+				require.NoError(t, c.Create(ctx, failedBatch))
+				failedBatch = &api.NamespaceNetworkTransition{}
+				require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "failed-evaluate-batch"}, failedBatch))
+				failedBatch.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+					LastAction: api.ActionEvaluate, ActionState: api.ActionStateFailed,
+					ActionGeneration: failedBatch.Generation, ObservedGeneration: failedBatch.Generation,
+					Phase: api.PhaseEvaluationFailed,
+				}, NamespaceStatuses: []api.NamespaceStatus{{Name: "test-ns", Phase: api.PhaseEvaluationFailed}, {Name: "test-ns-2", Phase: api.PhaseEvaluationFailed}}}
+				require.NoError(t, c.Status().Update(ctx, failedBatch))
+				failedBatch = &api.NamespaceNetworkTransition{}
+				require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "failed-evaluate-batch"}, failedBatch))
+				failedBatch.Spec.Namespaces = []string{"test-ns"}
+				require.NoError(t, c.Update(ctx, failedBatch))
+				failedBatch = &api.NamespaceNetworkTransition{}
+				require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "failed-evaluate-batch"}, failedBatch))
+				_, err := migrationstatus.UpdateNamespace(ctx, c, failedBatch, func(*api.NamespaceNetworkTransitionStatus) error { return nil })
+				require.NoError(t, err)
+				failedBatch = &api.NamespaceNetworkTransition{}
+				require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "failed-evaluate-batch"}, failedBatch))
+				require.Equal(t, []api.NamespaceStatus{{Name: "test-ns", Phase: api.PhaseEvaluationFailed}}, failedBatch.Status.NamespaceStatuses)
+				failedBatch.Spec.Namespaces = []string{"test-ns", "test-ns-2"}
+				require.Error(t, c.Update(ctx, failedBatch), "an existing batch cannot add members")
+				failedBatch = &api.NamespaceNetworkTransition{}
+				require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "failed-evaluate-batch"}, failedBatch))
+				failedBatch.Spec.Namespaces = nil
+				require.Error(t, c.Update(ctx, failedBatch), "a batch cannot become empty")
+				for _, tc := range []struct {
+					name  string
+					phase string
+				}{
+					{name: "needs-input", phase: api.PhaseNeedsInput},
+					{name: "blocked", phase: api.PhaseBlocked},
+				} {
+					waitingBatch := &api.NamespaceNetworkTransition{
+						ObjectMeta: metav1.ObjectMeta{Name: "batch-" + tc.name},
+						Spec:       api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionEvaluate, SourceMode: "VSPHERE_VDS", TargetMode: "NSX_VPC"}, Namespaces: []string{"test-ns", "test-ns-2"}},
+					}
+					require.NoError(t, c.Create(ctx, waitingBatch))
+					waitingBatch = &api.NamespaceNetworkTransition{}
+					require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "batch-" + tc.name}, waitingBatch))
+					waitingBatch.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+						LastAction: api.ActionEvaluate, ActionState: api.ActionStateRunning,
+						ActionGeneration: waitingBatch.Generation, ObservedGeneration: waitingBatch.Generation, Phase: tc.phase,
+					}}
+					require.NoError(t, c.Status().Update(ctx, waitingBatch))
+					waitingBatch = &api.NamespaceNetworkTransition{}
+					require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "batch-" + tc.name}, waitingBatch))
+					waitingBatch.Spec.Namespaces = []string{"test-ns"}
+					require.NoError(t, c.Update(ctx, waitingBatch), "removal is allowed in %s", tc.phase)
+				}
+				failedBatch = &api.NamespaceNetworkTransition{}
+				require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "failed-evaluate-batch"}, failedBatch))
+				require.NoError(t, c.Delete(ctx, failedBatch))
+				for _, name := range []string{"batch-needs-input", "batch-blocked"} {
+					waitingBatch := &api.NamespaceNetworkTransition{}
+					require.NoError(t, c.Get(ctx, types.NamespacedName{Name: name}, waitingBatch))
+					waitingBatch.Status.TransitionStatus = api.TransitionStatus{
+						LastAction: api.ActionEvaluate, ActionState: api.ActionStateSucceeded,
+						ActionGeneration: waitingBatch.Generation, ObservedGeneration: waitingBatch.Generation, Phase: api.PhaseEvaluated,
+					}
+					require.NoError(t, c.Status().Update(ctx, waitingBatch))
+					require.NoError(t, c.Delete(ctx, waitingBatch))
+				}
 			}
 			snapshot := func() client.Object {
 				v := obj.DeepCopyObject().(client.Object)
@@ -364,8 +445,11 @@ func TestTransitionValidatorOnAPIServer(t *testing.T) {
 				require.NoError(t, c.Status().Update(ctx, namespace))
 				current = snapshot()
 				setAction(current, api.ActionEvaluate)
+				current.(*api.NamespaceNetworkTransition).Spec.Namespaces = []string{"test-ns"}
 				setInput(current, "")
 				require.NoError(t, c.Update(ctx, current), "verified Rollback permits input removal in a new Evaluate")
+				require.NoError(t, c.Delete(ctx, otherNamespace), "the removed Namespace is no longer protected after no batch references it")
+				require.NoError(t, c.Delete(ctx, otherSupervisorNamespace), "the removed SupervisorNamespace is no longer protected after no batch references it")
 				current = snapshot()
 				setAction(current, api.ActionExecute)
 				require.ErrorContains(t, c.Update(ctx, current), "Complete Evaluate successfully")
@@ -476,6 +560,153 @@ func TestTransitionValidatorOnAPIServer(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNamespaceMembershipLifecycleOnAPIServer(t *testing.T) {
+	assetsDir := os.Getenv("KUBEBUILDER_ASSETS")
+	if assetsDir == "" {
+		t.Skip("KUBEBUILDER_ASSETS with Kubernetes 1.33 is required")
+	}
+	assetRoot, err := os.OpenRoot(assetsDir)
+	if err != nil {
+		t.Skipf("KUBEBUILDER_ASSETS=%q is unavailable: %v", assetsDir, err)
+	}
+	t.Cleanup(func() { require.NoError(t, assetRoot.Close()) })
+	for _, binary := range []string{"etcd", "kube-apiserver"} {
+		if _, err := assetRoot.Stat(binary); err != nil {
+			t.Skipf("KUBEBUILDER_ASSETS=%q is missing %s: %v", assetsDir, binary, err)
+		}
+	}
+	abs := func(path string) string { p, err := filepath.Abs(path); require.NoError(t, err); return p }
+	env := &envtest.Environment{
+		BinaryAssetsDirectory: assetsDir,
+		CRDDirectoryPaths: []string{
+			abs("../../../build/yaml/crd/migration/migration.network.vmware.com_controlplanenetworktransitions.yaml"),
+			abs("../../../build/yaml/crd/migration/migration.network.vmware.com_namespacenetworktransitions.yaml"),
+			abs("testdata/supervisornamespace.yaml"),
+		},
+		WebhookInstallOptions: envtest.WebhookInstallOptions{Paths: []string{
+			abs("../../../build/yaml/migration/admission/webhook.yaml"),
+			abs("../../../build/yaml/migration/admission/namespace-webhook.yaml"),
+		}},
+	}
+	cfg, err := env.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, env.Stop()) })
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	require.NoError(t, err)
+	server := webhook.NewServer(webhook.Options{Host: env.WebhookInstallOptions.LocalServingHost, Port: env.WebhookInstallOptions.LocalServingPort, CertDir: env.WebhookInstallOptions.LocalServingCertDir})
+	server.Register(TransitionValidationPath, &webhookadmission.Webhook{Handler: TransitionValidator{Reader: c}})
+	server.Register(NamespaceValidationPath, &webhookadmission.Webhook{Handler: NamespaceLifecycleValidator{Reader: c}})
+	ctx, cancel := context.WithCancel(context.Background())
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Start(ctx) }()
+	t.Cleanup(func() { cancel(); require.NoError(t, <-serverDone) })
+	require.Eventually(t, func() bool { return server.StartedChecker()(nil) == nil }, 10*time.Second, 50*time.Millisecond)
+	for _, name := range []string{"member-one", "member-two"} {
+		require.NoError(t, c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}))
+		supervisor := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace",
+			"metadata": map[string]interface{}{"name": name},
+		}}
+		require.NoError(t, c.Create(ctx, supervisor))
+	}
+
+	newBatch := func(name string) *api.NamespaceNetworkTransition {
+		batch := &api.NamespaceNetworkTransition{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionEvaluate, SourceMode: "VSPHERE_VDS", TargetMode: "NSX_VPC"}, Namespaces: []string{"member-one", "member-two"}},
+		}
+		require.NoError(t, c.Create(ctx, batch))
+		return batch
+	}
+	readBatch := func(name string) *api.NamespaceNetworkTransition {
+		batch := &api.NamespaceNetworkTransition{}
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: name}, batch))
+		return batch
+	}
+	setStatus := func(name, phase string, state api.ActionState) {
+		batch := readBatch(name)
+		batch.Status = &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+			LastAction: api.ActionEvaluate, ActionState: state,
+			ActionGeneration: batch.Generation, ObservedGeneration: batch.Generation, Phase: phase,
+		}}
+		require.NoError(t, c.Status().Update(ctx, batch))
+	}
+
+	// A completed Evaluate freezes membership and continues to protect both
+	// Kubernetes resources until the batch closes or drops the member.
+	newBatch("successful-batch")
+	setStatus("successful-batch", api.PhaseEvaluated, api.ActionStateSucceeded)
+	current := readBatch("successful-batch")
+	current.Spec.Namespaces = []string{"member-one"}
+	require.ErrorContains(t, c.Update(ctx, current), "Namespace batch membership can change only")
+	require.ErrorContains(t, c.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "member-two"}}), "remains uncommitted")
+	require.NoError(t, c.Delete(ctx, readBatch("successful-batch")), "a current successful Evaluate batch can be deleted")
+
+	for _, tc := range []struct {
+		name, phase string
+		state       api.ActionState
+	}{
+		{name: "needs-input", phase: api.PhaseNeedsInput, state: api.ActionStateRunning},
+		{name: "blocked", phase: api.PhaseBlocked, state: api.ActionStateRunning},
+		{name: "failed", phase: api.PhaseEvaluationFailed, state: api.ActionStateFailed},
+	} {
+		newBatch(tc.name)
+		setStatus(tc.name, tc.phase, tc.state)
+		current = readBatch(tc.name)
+		if tc.name == "needs-input" {
+			current.Status.NamespaceStatuses = []api.NamespaceStatus{{Name: "member-one", Phase: api.PhaseNeedsInput}, {Name: "member-two", Phase: api.PhaseNeedsInput}}
+			require.NoError(t, c.Status().Update(ctx, current))
+			current = readBatch(tc.name)
+		}
+		current.Spec.Namespaces = []string{"member-one"}
+		require.NoError(t, c.Update(ctx, current), "membership can be reduced after %s", tc.phase)
+	}
+
+	// Historical Namespace status is pruned through the status subresource after
+	// a membership spec update. Identity pins stay in metadata for audit.
+	current = readBatch("needs-input")
+	_, err = migrationstatus.UpdateNamespace(ctx, c, current, func(*api.NamespaceNetworkTransitionStatus) error { return nil })
+	require.NoError(t, err)
+	current = readBatch("needs-input")
+	require.Equal(t, []api.NamespaceStatus{{Name: "member-one", Phase: api.PhaseNeedsInput}}, current.Status.NamespaceStatuses)
+
+	current.Spec.Namespaces = []string{"member-one", "member-two"}
+	require.Error(t, c.Update(ctx, current), "an existing batch cannot add members")
+	current = readBatch("needs-input")
+	current.Spec.Namespaces = nil
+	require.Error(t, c.Update(ctx, current), "a batch cannot become empty")
+
+	for _, name := range []string{"needs-input", "blocked"} {
+		setStatus(name, api.PhaseEvaluated, api.ActionStateSucceeded)
+	}
+	for _, name := range []string{"needs-input", "blocked", "failed"} {
+		require.NoError(t, c.Delete(ctx, readBatch(name)))
+	}
+
+	// Several batches can reference the same Namespace. All must release it
+	// before deletion is admitted.
+	newBatch("first-reference")
+	setStatus("first-reference", api.PhaseNeedsInput, api.ActionStateRunning)
+	newBatch("retained-reference")
+	setStatus("retained-reference", api.PhaseNeedsInput, api.ActionStateRunning)
+	require.ErrorContains(t, c.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "member-two"}}), "covered by multiple unresolved transitions")
+	current = readBatch("first-reference")
+	current.Spec.Namespaces = []string{"member-one"}
+	require.NoError(t, c.Update(ctx, current))
+	require.ErrorContains(t, c.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "member-two"}}), "remains uncommitted")
+	current = readBatch("retained-reference")
+	current.Spec.Namespaces = []string{"member-one"}
+	require.NoError(t, c.Update(ctx, current))
+	require.NoError(t, c.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "member-two"}}))
+	require.NoError(t, c.Delete(ctx, &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "iaas.vmware.com/v1alpha2", "kind": "SupervisorNamespace",
+		"metadata": map[string]any{"name": "member-two"},
+	}}))
 }
 
 // TestGeneratedSupervisorNamespaceNameIsPinned exercises the real API server

@@ -210,7 +210,10 @@ func startManager(ctx context.Context, opts *options, deps managerDependencies) 
 	}
 	if opts.admissionEnabled {
 		server := mgr.GetWebhookServer()
-		server.Register(migrationadmission.TransitionValidationPath, &webhookadmission.Webhook{Handler: migrationadmission.TransitionValidator{Reader: mgr.GetAPIReader()}})
+		server.Register(migrationadmission.TransitionValidationPath, &webhookadmission.Webhook{Handler: migrationadmission.TransitionValidator{
+			Reader:         mgr.GetAPIReader(),
+			ControllerUser: fmt.Sprintf("system:serviceaccount:%s:%s", opts.operatorNamespace, migrationadmission.MigrationControllerServiceAccount),
+		}})
 		server.Register(migrationadmission.NamespaceValidationPath, &webhookadmission.Webhook{Handler: migrationadmission.NamespaceLifecycleValidator{
 			Reader:         mgr.GetAPIReader(),
 			ControllerUser: fmt.Sprintf("system:serviceaccount:%s:%s", opts.operatorNamespace, migrationadmission.MigrationControllerServiceAccount),
