@@ -486,7 +486,16 @@ func (service *SubnetPortService) GetSubnetPortState(nsxSubnetPortID string, nsx
 		log.Error(err, "failed to get subnet port state", "nsxSubnetPortID", nsxSubnetPortID, "nsxSubnetPath", nsxSubnetPath)
 		return nil, err
 	}
-	return &nsxSubnetPortState, nil
+	return &model.SegmentPortState{
+		Attachment:             nsxSubnetPortState.Attachment,
+		DiscoveredBindings:     nsxSubnetPortState.DiscoveredBindings,
+		DuplicateBindings:      nsxSubnetPortState.DuplicateBindings,
+		ExternalAddressBinding: nsxSubnetPortState.ExternalAddressBinding,
+		IpAddressBindings:      nsxSubnetPortState.IpAddressBindings,
+		RealTimeEthConfigState: nsxSubnetPortState.RealTimeEthConfigState,
+		RealizedBindings:       nsxSubnetPortState.RealizedBindings,
+		TransportNodeIds:       nsxSubnetPortState.TransportNodeIds,
+	}, nil
 }
 
 func (service *SubnetPortService) ClearExternalAddressBinding(port *model.VpcSubnetPort) error {

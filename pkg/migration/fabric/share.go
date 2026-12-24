@@ -147,7 +147,7 @@ func ensureIPBlockShare(ctx context.Context, shares ipBlockShareAPI, resources s
 }
 
 func validOwnedSharedBlock(resource model.SharedResource, id, parent, block string) bool {
-	return value(resource.Id) == id && value(resource.Path) == parent+"/resources/"+id && (resource.MarkedForDelete == nil || !*resource.MarkedForDelete) && (resource.HasConflict == nil || !*resource.HasConflict) && value(resource.WithPermission) == model.SharedResource_WITH_PERMISSION_ASSOCIATION_ONLY && len(resource.ResourceObjects) == 1 && value(resource.ResourceObjects[0].ResourcePath) == block && (resource.ResourceObjects[0].IncludeChildren == nil || !*resource.ResourceObjects[0].IncludeChildren) && (len(resource.PermittedConsumerTypes) == 0 || containsAll(resource.PermittedConsumerTypes, []string{"VpcConnectivityProfile"}))
+	return value(resource.Id) == id && value(resource.Path) == parent+"/resources/"+id && (resource.MarkedForDelete == nil || !*resource.MarkedForDelete) && (resource.HasConflict == nil || !*resource.HasConflict) && value(resource.WithPermission) == model.SharedResource_WITH_PERMISSION_ASSOCIATION_ONLY && len(resource.ResourceObjects) == 1 && value(resource.ResourceObjects[0].ResourcePath) == block && (resource.ResourceObjects[0].IncludeChildren == nil || !*resource.ResourceObjects[0].IncludeChildren)
 }
 
 type existingIPBlockShare struct{ parent, child string }
@@ -210,7 +210,7 @@ func findExistingIPBlockShare(ctx context.Context, shares ipBlockShareAPI, resou
 				}
 				cid := value(child.Id)
 				permission := value(child.WithPermission)
-				if (parent.MarkedForDelete != nil && *parent.MarkedForDelete) || (parent.HasConflict != nil && *parent.HasConflict) || (child.MarkedForDelete != nil && *child.MarkedForDelete) || (child.HasConflict != nil && *child.HasConflict) || !validResourceID(cid) || value(child.Path) != value(parent.Path)+"/resources/"+cid || (permission != model.SharedResource_WITH_PERMISSION_ASSOCIATION_ONLY && permission != model.SharedResource_WITH_PERMISSION_READ_AND_ASSOCIATION) || (len(child.PermittedConsumerTypes) != 0 && !containsAll(child.PermittedConsumerTypes, []string{"VpcConnectivityProfile"})) {
+				if (parent.MarkedForDelete != nil && *parent.MarkedForDelete) || (parent.HasConflict != nil && *parent.HasConflict) || (child.MarkedForDelete != nil && *child.MarkedForDelete) || (child.HasConflict != nil && *child.HasConflict) || !validResourceID(cid) || value(child.Path) != value(parent.Path)+"/resources/"+cid || (permission != model.SharedResource_WITH_PERMISSION_ASSOCIATION_ONLY && permission != model.SharedResource_WITH_PERMISSION_READ_AND_ASSOCIATION) {
 					return nil, fmt.Errorf("incompatible existing IP block share %s", value(parent.Path))
 				}
 				candidate := &existingIPBlockShare{parent: value(parent.Path), child: value(child.Path)}
@@ -250,9 +250,6 @@ func findExistingIPBlockShare(ctx context.Context, shares ipBlockShareAPI, resou
 func sharedResourceAllowsBlock(resource model.SharedResource, block string) bool {
 	permission := value(resource.WithPermission)
 	if permission != model.SharedResource_WITH_PERMISSION_ASSOCIATION_ONLY && permission != model.SharedResource_WITH_PERMISSION_READ_AND_ASSOCIATION {
-		return false
-	}
-	if len(resource.PermittedConsumerTypes) != 0 && !containsAll(resource.PermittedConsumerTypes, []string{"VpcConnectivityProfile"}) {
 		return false
 	}
 	for _, item := range resource.ResourceObjects {
