@@ -109,6 +109,12 @@ func (inventory KubernetesInventory) Resolve(ctx context.Context, vdnName string
 		return resolvedSource, err
 	}
 	vdnSpec := vdnResource.Spec
+	if len(vdnSpec.PortGroupIDs) > 1 {
+		return resolvedSource, invalid("VDN %s has multiple backing port groups, which are not supported", vdnName)
+	}
+	if len(vdnSpec.PortGroupIDs) == 1 && vdnSpec.PortGroupID != "" && vdnSpec.PortGroupIDs[0] != vdnSpec.PortGroupID {
+		return resolvedSource, invalid("VDN %s has inconsistent backing port group identities", vdnName)
+	}
 	portConfig := vdnResource.Status.DefaultPortConfig
 	if portConfig == nil || portConfig.Vlan == nil {
 		return resolvedSource, fmt.Errorf("VDN %s VLAN status has not been observed yet", vdnName)
@@ -125,10 +131,11 @@ func (inventory KubernetesInventory) Resolve(ctx context.Context, vdnName string
 	}
 	id := *vlan.VlanID
 	resolvedSource.VLANID = &id
-	if vdnSpec.PortGroupID == "" || inventory.Topology == nil {
+	portGroupID := vdnSpec.EffectivePortGroupIDs()[0]
+	if portGroupID == "" || inventory.Topology == nil {
 		return resolvedSource, fmt.Errorf("port group and topology reader are required")
 	}
-	dvpgTopology, err := inventory.Topology.ResolvePortGroup(ctx, vdnSpec.PortGroupID)
+	dvpgTopology, err := inventory.Topology.ResolvePortGroup(ctx, portGroupID)
 	if err != nil {
 		return resolvedSource, err
 	}

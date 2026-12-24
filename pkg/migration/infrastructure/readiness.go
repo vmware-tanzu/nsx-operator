@@ -45,7 +45,7 @@ func (r *KubernetesReadiness) Check(ctx context.Context, resuming bool, projectP
 			continue
 		}
 		vpcProviders++
-		if provider.SystemConfiguration == nil {
+		if provider.SystemConfiguration == nil || provider.SystemConfiguration.VPCConfig == nil {
 			return issue("ProviderNotReady", "The registered VPC provider has no system configuration")
 		}
 		vpc := provider.SystemConfiguration.VPCConfig
