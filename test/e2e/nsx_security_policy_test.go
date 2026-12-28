@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
@@ -48,6 +49,7 @@ func TestSecurityPolicy(t *testing.T) {
 			NsSecurityPolicyNPWithPodClient,
 			NsSecurityPolicyNPWithPodWeb,
 			NsSecurityPolicyNativeInv,
+			NsSecurityPolicyVMNamedPort,
 			NsNetworkPolicyMultipleIn,
 			NsIPv6PolicyVC,
 		); err != nil {
@@ -89,6 +91,10 @@ func TestSecurityPolicy(t *testing.T) {
 		RunSubtest(t, "testSecurityPolicyNativeInventoryGroup", func(t *testing.T) {
 			t.Parallel()
 			testSecurityPolicyNativeInventoryGroup(t)
+		})
+		RunSubtest(t, "testSecurityPolicyVMNamedPort", func(t *testing.T) {
+			t.Parallel()
+			testSecurityPolicyVMNamedPort(t)
 		})
 		RunSubtest(t, "testNetworkPolicyMultipleIn", func(t *testing.T) {
 			t.Parallel()
@@ -517,6 +523,63 @@ func testSecurityPolicyNamedPorWithPod(t *testing.T) {
 	// Test traffic from clientA to pod1
 	require.True(t, checkTrafficByCurl(nsClient, clientA, clientA, namedPortPodIPs[1], podPort, true), "testSecurityPolicyNamedPort traffic should work")
 	log.Info("Verified traffic from client Pod to Pod1")
+}
+
+func testSecurityPolicyVMNamedPort(t *testing.T) {
+	ns := NsSecurityPolicyVMNamedPort
+	const policyName = "vm-named-port-policy"
+	const allowRule = "vm_named_port_allow"
+	const dropRule = "vm_named_port_drop"
+	ctx := context.Background()
+
+	podsPath, err := filepath.Abs("./manifest/testSecurityPolicy/vm-named-port-pods.yaml")
+	require.NoError(t, err)
+	require.NoError(t, applyYAML(podsPath, ns))
+	t.Cleanup(func() { _ = deleteYAML(podsPath, ns) })
+
+	serverIP, err := testData.podWaitForIPs(podStartupTimeout, "vm-port-server", ns)
+	require.NoError(t, err)
+	_, err = testData.podWaitForIPs(podStartupTimeout, "vm-port-client", ns)
+	require.NoError(t, err)
+	require.NoError(t, waitForHTTPEndpointReady(ns, "vm-port-server", "vm-port-server", serverIP.ipv4.String(), 80, defaultTimeout))
+	require.True(t, checkTrafficByCurl(ns, "vm-port-client", "vm-port-client", serverIP.ipv4.String(), 80, true))
+
+	actionAllow, actionDrop := v1alpha1.RuleActionAllow, v1alpha1.RuleActionDrop
+	direction := v1alpha1.RuleDirectionOut
+	label := func(key, value string) *v1.LabelSelector {
+		return &v1.LabelSelector{MatchLabels: map[string]string{key: value}}
+	}
+	policy := &v1alpha1.SecurityPolicy{
+		ObjectMeta: v1.ObjectMeta{Name: policyName, Namespace: ns},
+		Spec: v1alpha1.SecurityPolicySpec{
+			Priority:  10,
+			AppliedTo: []v1alpha1.SecurityPolicyTarget{{PodSelector: label("vm-port-test", "client")}},
+			Rules: []v1alpha1.SecurityPolicyRule{
+				{Name: allowRule, Action: &actionAllow, Direction: &direction,
+					To:    []v1alpha1.SecurityPolicyPeer{{NamespaceSelector: label("kubernetes.io/metadata.name", ns), PodSelector: label("vm-port-test", "server")}},
+					Ports: []v1alpha1.SecurityPolicyPort{{Protocol: corev1.ProtocolTCP, Port: intstr.FromString("web-port")}}},
+				{Name: dropRule, Action: &actionDrop, Direction: &direction},
+			},
+		},
+	}
+	policies := testData.crdClientset.CrdV1alpha1().SecurityPolicies(ns)
+	policy, err = policies.Create(ctx, policy, v1.CreateOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = policies.Delete(context.Background(), policyName, v1.DeleteOptions{}) })
+	assureSecurityPolicyReady(t, ns, policyName)
+	require.NoError(t, testData.waitForResourceExistOrNot(ns, common.ResourceTypeRule, allowRule, true))
+	require.NoError(t, testData.waitForResourceExistOrNot(ns, common.ResourceTypeRule, dropRule, true))
+	require.True(t, checkTrafficByCurl(ns, "vm-port-client", "vm-port-client", serverIP.ipv4.String(), 80, true))
+
+	// The Pod has the same labels as the VM selector, but it is not a VM.
+	policy, err = policies.Get(ctx, policyName, v1.GetOptions{})
+	require.NoError(t, err)
+	policy.Spec.Rules[0].To[0].PodSelector = nil
+	policy.Spec.Rules[0].To[0].VMSelector = label("nptcp1", "tcp1")
+	_, err = policies.Update(ctx, policy, v1.UpdateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, testData.waitForResourceExistOrNot(ns, common.ResourceTypeRule, allowRule, false))
+	require.True(t, checkTrafficByCurl(ns, "vm-port-client", "vm-port-client", serverIP.ipv4.String(), 80, false))
 }
 
 func assureSecurityPolicyReady(t *testing.T, ns, spName string) {

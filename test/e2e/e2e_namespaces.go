@@ -133,6 +133,7 @@ var (
 	NsSecurityPolicyNPWithPodClient = "e2e-sp-np-wpod-cli-" + getRandomString()
 	NsSecurityPolicyNPWithPodWeb    = "e2e-sp-np-wpod-web-" + getRandomString()
 	NsSecurityPolicyNativeInv       = "e2e-sp-native-inv-" + getRandomString()
+	NsSecurityPolicyVMNamedPort     = "e2e-sp-vm-port-" + getRandomString()
 	NsNetworkPolicyMultipleIn       = "e2e-np-multi-in-" + getRandomString()
 
 	// NsIPv6PolicyVC IPv6 policy test namespace (VC-based, isolated from other security policy tests).
@@ -206,6 +207,11 @@ var vcNamespaceTestSuites = []vcNamespaceTestSuite{
 		testName:    "TestSecurityPolicy",
 		subtestPath: []string{"ParallelTests", "testSecurityPolicyNativeInventoryGroup"},
 		namespaces:  []string{NsSecurityPolicyNativeInv},
+	},
+	{
+		testName:    "TestSecurityPolicy",
+		subtestPath: []string{"ParallelTests", "testSecurityPolicyVMNamedPort"},
+		namespaces:  []string{NsSecurityPolicyVMNamedPort},
 	},
 	{
 		testName:    "TestSecurityPolicy",
