@@ -353,7 +353,8 @@ func (service *SecurityPolicyService) getPodSelectors(obj *v1alpha1.SecurityPoli
 		outPeers := getRuleDestinationPeers(rule)
 		if len(outPeers) > 0 {
 			for _, target := range outPeers {
-				if target.PodSelector == nil && target.NamespaceSelector == nil {
+				// VM destinations must not be resolved against Pods in the selected namespaces.
+				if target.VMSelector != nil || (target.PodSelector == nil && target.NamespaceSelector == nil) {
 					continue
 				}
 				var namespaceSelectors []client.ListOptions // ResolveNamespace may return multiple namespaces
