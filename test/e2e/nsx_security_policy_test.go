@@ -563,7 +563,7 @@ func testSecurityPolicyVMNamedPort(t *testing.T) {
 		},
 	}
 	policies := testData.crdClientset.CrdV1alpha1().SecurityPolicies(ns)
-	policy, err = policies.Create(ctx, policy, v1.CreateOptions{})
+	_, err = policies.Create(ctx, policy, v1.CreateOptions{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = policies.Delete(context.Background(), policyName, v1.DeleteOptions{}) })
 	assureSecurityPolicyReady(t, ns, policyName)
