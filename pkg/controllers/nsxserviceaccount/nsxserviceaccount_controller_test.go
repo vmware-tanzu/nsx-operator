@@ -18,6 +18,7 @@ import (
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"go.uber.org/mock/gomock"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -610,16 +611,19 @@ func newCapacityTestReconciler() *NSXServiceAccountReconciler {
 
 func TestNSXServiceAccountReconciler_Reconcile_CapacityBackoff(t *testing.T) {
 	code := int64(nsxutil.CCPConnectionCapacityFullErrorCode)
+	capacityErr := nsxutil.NewNSXApiError(&model.ApiError{ErrorCode: &code}, vapierrors.ErrorType_INVALID_REQUEST)
 	for _, tt := range []struct {
 		name          string
 		realized      bool
+		createErr     error
 		restoreErr    error
 		connectionErr error
 	}{
 		{name: "PendingAccountDeferred"},
+		{name: "PendingAccountCapacityError", createErr: capacityErr},
 		{name: "RealizedAccountContinues", realized: true},
 		{name: "RealizedRestoreDeferred", realized: true, restoreErr: nsxsasvc.CCPBackoffError{RequeueAfter: 5 * time.Minute}},
-		{name: "RealizedRestoreCapacityError", realized: true, restoreErr: nsxutil.NewNSXApiError(&model.ApiError{ErrorCode: &code}, vapierrors.ErrorType_INVALID_REQUEST)},
+		{name: "RealizedRestoreCapacityError", realized: true, restoreErr: capacityErr},
 		{name: "ConnectionUpdateFailureDuringBackoff", realized: true, restoreErr: nsxsasvc.CCPBackoffError{RequeueAfter: time.Minute}, connectionErr: fmt.Errorf("status update failed")},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -635,11 +639,15 @@ func TestNSXServiceAccountReconciler_Reconcile_CapacityBackoff(t *testing.T) {
 			restoreCalls, connectionCalls := 0, 0
 			patches := gomonkey.ApplyMethod(&nsx.Client{}, "NSXCheckVersion", func(_ *nsx.Client, _ int) bool { return true })
 			patches.ApplyMethod(r.Service, "CreateOrUpdateNSXServiceAccount", func(_ *nsxsasvc.NSXServiceAccountService, _ context.Context, _ *nsxvmwarecomv1alpha1.NSXServiceAccount) error {
+				if tt.createErr != nil {
+					return tt.createErr
+				}
 				return nsxsasvc.CCPBackoffError{RequeueAfter: 5 * time.Minute}
 			})
+			restoreErr := tt.restoreErr
 			patches.ApplyMethod(r.Service, "RestoreRealizedNSXServiceAccount", func(_ *nsxsasvc.NSXServiceAccountService, _ context.Context, _ *nsxvmwarecomv1alpha1.NSXServiceAccount) error {
 				restoreCalls++
-				return tt.restoreErr
+				return restoreErr
 			})
 			patches.ApplyMethod(r.Service, "UpdateConnectionInfoIfNeeded", func(_ *nsxsasvc.NSXServiceAccountService, _ context.Context, _ *nsxvmwarecomv1alpha1.NSXServiceAccount) error {
 				connectionCalls++
@@ -663,8 +671,76 @@ func TestNSXServiceAccountReconciler_Reconcile_CapacityBackoff(t *testing.T) {
 			assert.Equal(t, tt.realized, restoreCalls == 1)
 			require.NoError(t, r.Client.Get(ctx, client.ObjectKeyFromObject(obj), obj))
 			assert.Equal(t, tt.realized, nsxsasvc.IsNSXServiceAccountRealized(&obj.Status))
+			switch {
+			case tt.createErr != nil:
+				assert.Equal(t, nsxvmwarecomv1alpha1.NSXServiceAccountPhaseFailed, obj.Status.Phase)
+				assert.Contains(t, obj.Status.Reason, "610139")
+				condition := meta.FindStatusCondition(obj.Status.Conditions, nsxvmwarecomv1alpha1.ConditionTypeRealized)
+				require.NotNil(t, condition)
+				assert.Equal(t, metav1.ConditionFalse, condition.Status)
+			case tt.restoreErr == capacityErr:
+				condition := meta.FindStatusCondition(obj.Status.Conditions, nsxvmwarecomv1alpha1.ConditionTypeCCPRestoreBlocked)
+				require.NotNil(t, condition)
+				assert.Equal(t, metav1.ConditionTrue, condition.Status)
+				assert.Contains(t, condition.Message, "610139")
+
+				req := controllerruntime.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
+				base := r.Client
+				statusErr := fmt.Errorf("status update failed")
+				var writes int
+				var failWrite bool
+				r.Client = interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
+					SubResourceUpdate: func(ctx context.Context, c client.Client, subresource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+						require.Equal(t, "status", subresource)
+						writes++
+						if failWrite {
+							return statusErr
+						}
+						return c.SubResource(subresource).Update(ctx, obj, opts...)
+					},
+				})
+				// The same NSX response must not trigger a redundant status write.
+				_, err := r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.Zero(t, writes)
+
+				restoreErr = nsxsasvc.CCPBackoffError{RequeueAfter: time.Minute}
+				_, err = r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.NoError(t, r.Client.Get(ctx, req.NamespacedName, obj))
+				assert.Equal(t, condition, meta.FindStatusCondition(obj.Status.Conditions, nsxvmwarecomv1alpha1.ConditionTypeCCPRestoreBlocked))
+
+				restoreErr, failWrite = nil, true
+				_, err = r.Reconcile(ctx, req)
+				require.ErrorIs(t, err, statusErr)
+				require.NoError(t, r.Client.Get(ctx, req.NamespacedName, obj))
+				require.NotNil(t, meta.FindStatusCondition(obj.Status.Conditions, nsxvmwarecomv1alpha1.ConditionTypeCCPRestoreBlocked))
+
+				failWrite = false
+				_, err = r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.NoError(t, r.Client.Get(ctx, req.NamespacedName, obj))
+				require.Nil(t, meta.FindStatusCondition(obj.Status.Conditions, nsxvmwarecomv1alpha1.ConditionTypeCCPRestoreBlocked))
+
+				// A failed status write must preserve the capacity backoff.
+				restoreErr, failWrite = capacityErr, true
+				result, err := r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.Positive(t, result.RequeueAfter)
+				require.NoError(t, r.Client.Get(ctx, req.NamespacedName, obj))
+				require.Nil(t, meta.FindStatusCondition(obj.Status.Conditions, nsxvmwarecomv1alpha1.ConditionTypeCCPRestoreBlocked))
+			default:
+				assert.Empty(t, obj.Status.Reason)
+				assert.Empty(t, obj.Status.Conditions)
+			}
 		})
 	}
+}
+
+func TestSetCCPRestoreBlockedAccountDisappeared(t *testing.T) {
+	r := newCapacityTestReconciler()
+	obj := &nsxvmwarecomv1alpha1.NSXServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "account", Namespace: "ns1"}}
+	require.True(t, errors.IsNotFound(r.setCCPRestoreBlocked(context.Background(), obj, nil)))
 }
 
 func TestRestoreReconcileContinuesAfterCapacityDeferral(t *testing.T) {

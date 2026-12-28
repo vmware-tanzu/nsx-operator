@@ -258,7 +258,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `phase` _[NSXServiceAccountPhase](#nsxserviceaccountphase)_ |  |  |  |
 | `reason` _string_ |  |  |  |
-| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.24/#condition-v1-meta) array_ | Represents the realization status of a NSXServiceAccount's current state.<br />Known .status.conditions.type is: "Realized" |  |  |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.24/#condition-v1-meta) array_ | Reports realization and whether CCP capacity is blocking a restore.<br />Known .status.conditions types are "Realized" and "CCPRestoreBlocked". |  |  |
 | `vpcPath` _string_ |  |  |  |
 | `nsxManagers` _string array_ |  |  |  |
 | `proxyEndpoints` _[NSXProxyEndpoint](#nsxproxyendpoint)_ |  |  |  |

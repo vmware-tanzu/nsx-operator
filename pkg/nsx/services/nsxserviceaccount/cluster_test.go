@@ -4787,6 +4787,18 @@ func TestNSXServiceAccountRecoversAfterCapacityReturns(t *testing.T) {
 	defer patches.Reset()
 
 	require.True(t, nsxutil.IsCCPConnectionCapacityFullError(s.CreateOrUpdateNSXServiceAccount(ctx, obj)))
+	// The reconciler records the failed registration. A previous failed restore
+	// can also have left a capacity condition on the same account.
+	obj.Status.Phase = v1alpha1.NSXServiceAccountPhaseFailed
+	obj.Status.Reason = capacityErr.Error()
+	obj.Status.Conditions = GenerateNSXServiceAccountConditions(
+		[]metav1.Condition{{
+			Type:    v1alpha1.ConditionTypeCCPRestoreBlocked,
+			Status:  metav1.ConditionTrue,
+			Reason:  "CCPConnectionCapacityFull",
+			Message: capacityErr.Error(),
+		}}, obj.Generation, metav1.ConditionFalse, v1alpha1.ConditionReasonRealizationError, capacityErr.Error())
+	require.NoError(t, s.Client.Status().Update(ctx, obj))
 	secretKey := types.NamespacedName{Name: obj.Name + SecretSuffix, Namespace: obj.Namespace}
 	original := &v1.Secret{}
 	require.NoError(t, s.Client.Get(ctx, secretKey, original))
@@ -4809,8 +4821,15 @@ func TestNSXServiceAccountRecoversAfterCapacityReturns(t *testing.T) {
 	assert.Equal(t, string(original.Data[SecretCertName]), captured.pi)
 	assert.Equal(t, captured.pi, captured.ccp)
 	assert.Equal(t, 2, requests)
+	require.NoError(t, s.Client.Get(ctx, client.ObjectKeyFromObject(obj), retried))
 	assert.Equal(t, nodeID, retried.Status.ClusterID)
-	assert.True(t, IsNSXServiceAccountRealized(&retried.Status))
+	assert.Equal(t, v1alpha1.NSXServiceAccountPhaseRealized, retried.Status.Phase)
+	assert.Equal(t, "Success", retried.Status.Reason)
+	require.Len(t, retried.Status.Conditions, 1)
+	assert.Equal(t, v1alpha1.ConditionTypeRealized, retried.Status.Conditions[0].Type)
+	assert.Equal(t, metav1.ConditionTrue, retried.Status.Conditions[0].Status)
+	assert.Equal(t, v1alpha1.ConditionReasonRealizationSuccess, retried.Status.Conditions[0].Reason)
+	assert.Equal(t, "Success.", retried.Status.Conditions[0].Message)
 }
 
 func TestRestoreRealizedNSXServiceAccountRetriesPartialRestore(t *testing.T) {

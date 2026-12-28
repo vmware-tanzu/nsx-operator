@@ -69,6 +69,7 @@ const (
 	NSXServiceAccountPhaseFailed     NSXServiceAccountPhase = "failed"
 
 	ConditionTypeRealized             string = "Realized"
+	ConditionTypeCCPRestoreBlocked    string = "CCPRestoreBlocked"
 	ConditionReasonRealizationSuccess string = "RealizationSuccess"
 	ConditionReasonRealizationError   string = "RealizationError"
 )
@@ -77,8 +78,8 @@ const (
 type NSXServiceAccountStatus struct {
 	Phase  NSXServiceAccountPhase `json:"phase,omitempty"`
 	Reason string                 `json:"reason,omitempty"`
-	// Represents the realization status of a NSXServiceAccount's current state.
-	// Known .status.conditions.type is: "Realized"
+	// Reports realization and whether CCP capacity is blocking a restore.
+	// Known .status.conditions types are "Realized" and "CCPRestoreBlocked".
 	// +optional
 	// +listType=map
 	// +listMapKey=type
