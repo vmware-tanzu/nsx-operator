@@ -95,9 +95,7 @@ func TestNativeSelectorLongKeyConsistency(t *testing.T) {
 					require.NoError(t, err)
 					assert.Equal(t, wantScope, strings.SplitN(value, "|", 2)[0])
 					if operator == v1.LabelSelectorOpDoesNotExist {
-						tagOperator, err := conditions[0].StringField("operator")
-						require.NoError(t, err)
-						assert.Equal(t, "EQUALS", tagOperator)
+						assert.NotContains(t, conditions[0].Fields(), "operator")
 						scopeOperator, err := conditions[0].StringField("scope_operator")
 						require.NoError(t, err)
 						assert.Equal(t, "NOTEQUALS", scopeOperator)
