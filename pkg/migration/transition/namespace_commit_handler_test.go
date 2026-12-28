@@ -13,9 +13,11 @@ import (
 	"github.com/stretchr/testify/require"
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -139,6 +141,38 @@ func TestNamespaceCommitResumesEmptyWorkflowList(t *testing.T) {
 	result, err := f.reconcile(ctx)
 	require.NoError(t, err)
 	require.Equal(t, OutcomeSucceeded, result.Outcome)
+}
+
+func TestNamespaceCommitRejectsInvalidReconcileRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mutate    func(*commitFixture, *Request)
+		wantError string
+	}{
+		{name: "wrong stage", mutate: func(_ *commitFixture, req *Request) { req.Stage = Stage("unknown") }, wantError: "handler received"},
+		{name: "wrong action", mutate: func(_ *commitFixture, req *Request) { req.Action = api.ActionExecute }, wantError: "handler received"},
+		{name: "wrong object", mutate: func(_ *commitFixture, req *Request) { req.Object = &corev1.Namespace{} }, wantError: "requires a NamespaceNetworkTransition and status"},
+		{name: "missing status", mutate: func(_ *commitFixture, req *Request) { req.Status = nil }, wantError: "requires a NamespaceNetworkTransition and status"},
+		{name: "missing namespace status", mutate: func(f *commitFixture, _ *Request) { f.batch.Status = nil }, wantError: "requires per-Namespace execution status"},
+		{name: "missing live reader", mutate: func(f *commitFixture, _ *Request) { f.handler.Reader = nil }, wantError: "requires a live reader"},
+		{name: "missing workflow cleanup service", mutate: func(f *commitFixture, _ *Request) {
+			f.handler.Workflows = nil
+			f.batch.Status.NSXWorkflows = []api.NSXWorkflowStatus{{VDNName: "vdn", WorkflowID: "workflow"}}
+		}, wantError: "NSX workflow deletion is unavailable"},
+		{name: "unsupported irreversible action", mutate: func(f *commitFixture, req *Request) {
+			f.batch.Status.IrreversibleAction = string(api.ActionExecute)
+			req.Status.IrreversibleAction = string(api.ActionExecute)
+		}, wantError: "cannot resume irreversible action"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCommitFixture(t, nil)
+			f.batch.Status.NSXWorkflows = nil
+			req := Request{Stage: Namespaces, Object: f.batch, Action: api.ActionCommit, Generation: f.batch.Generation, Status: &f.batch.Status.TransitionStatus}
+			tc.mutate(&f, &req)
+			_, err := f.handler.Reconcile(context.Background(), req)
+			require.ErrorContains(t, err, tc.wantError)
+		})
+	}
 }
 
 type commitFixture struct {
@@ -395,6 +429,75 @@ func TestWorkflowConsumersWaitingExecute(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+func TestIndependentBatchCanBeCheckedRejectsUnverifiableState(t *testing.T) {
+	owner := &api.NamespaceNetworkTransition{
+		Spec: api.NamespaceNetworkTransitionSpec{Namespaces: []string{"owner-ns"}},
+	}
+	base := &api.NamespaceNetworkTransition{
+		ObjectMeta: metav1.ObjectMeta{Name: "peer", Generation: 1},
+		Spec: api.NamespaceNetworkTransitionSpec{
+			TransitionSpec: api.TransitionSpec{Action: api.ActionExecute},
+			Namespaces:     []string{"peer-ns"},
+		},
+		Status: &api.NamespaceNetworkTransitionStatus{
+			TransitionStatus: api.TransitionStatus{
+				LastAction: api.ActionExecute, ActionState: api.ActionStateSucceeded,
+				ActionGeneration: 1, ObservedGeneration: 1, Phase: api.PhaseCompleted,
+				NSXWorkflows: []api.NSXWorkflowStatus{{VDNName: "peer-vdn", WorkflowID: "peer-workflow"}},
+			},
+			NamespaceStatuses: []api.NamespaceStatus{{Name: "peer-ns", Phase: api.PhaseCompleted}},
+		},
+	}
+	ownerVDNs := map[string]struct{}{"owner-vdn": {}}
+	require.True(t, independentBatchCanBeChecked(owner, base, ownerVDNs), "a verified disjoint peer remains eligible for a live backing check")
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*api.NamespaceNetworkTransition)
+	}{
+		{name: "missing status", mutate: func(peer *api.NamespaceNetworkTransition) { peer.Status = nil }},
+		{name: "stale generation", mutate: func(peer *api.NamespaceNetworkTransition) { peer.Generation++ }},
+		{name: "execute not successful", mutate: func(peer *api.NamespaceNetworkTransition) { peer.Status.ActionState = api.ActionStateRunning }},
+		{name: "execute phase incomplete", mutate: func(peer *api.NamespaceNetworkTransition) { peer.Status.Phase = api.PhaseExecuting }},
+		{name: "execute observed generation stale", mutate: func(peer *api.NamespaceNetworkTransition) { peer.Status.ObservedGeneration = 0 }},
+		{name: "commit has wrong phase", mutate: func(peer *api.NamespaceNetworkTransition) {
+			peer.Spec.Action = api.ActionCommit
+			peer.Generation = 2
+			peer.Status.ActionGeneration = 1
+			peer.Status.ObservedGeneration = 2
+			peer.Status.Phase = api.PhaseCommitting
+		}},
+		{name: "rollback irreversible", mutate: func(peer *api.NamespaceNetworkTransition) {
+			peer.Spec.Action = api.ActionRollback
+			peer.Status.LastAction = api.ActionRollback
+			peer.Status.ActionState = api.ActionStateRunning
+			peer.Status.Phase = api.PhaseRollingBack
+			peer.Status.ActionGeneration = 1
+			peer.Status.ObservedGeneration = 1
+			peer.Status.IrreversibleAction = string(api.ActionCommit)
+		}},
+		{name: "empty namespace scope", mutate: func(peer *api.NamespaceNetworkTransition) { peer.Spec.Namespaces = nil }},
+		{name: "unverified namespace", mutate: func(peer *api.NamespaceNetworkTransition) {
+			peer.Status.NamespaceStatuses[0].Phase = api.PhaseExecuting
+		}},
+		{name: "overlapping namespace", mutate: func(peer *api.NamespaceNetworkTransition) { peer.Spec.Namespaces = []string{"owner-ns"} }},
+		{name: "incomplete workflow identity", mutate: func(peer *api.NamespaceNetworkTransition) { peer.Status.NSXWorkflows[0].WorkflowID = "" }},
+		{name: "shared vdn", mutate: func(peer *api.NamespaceNetworkTransition) { peer.Status.NSXWorkflows[0].VDNName = "owner-vdn" }},
+		{name: "shared dhcp network", mutate: func(peer *api.NamespaceNetworkTransition) {
+			peer.Spec.NetworkConfiguration = &api.NamespaceNetworkConfiguration{NamespaceDHCPNetworks: []api.DHCPNetworkConfiguration{{VDNName: "owner-vdn"}}}
+		}},
+		{name: "shared requested resource", mutate: func(peer *api.NamespaceNetworkTransition) {
+			peer.Spec.NetworkConfiguration = &api.NamespaceNetworkConfiguration{ResourceNaming: &api.NamespaceResourceNaming{Networks: []api.VDNResourceNaming{{VDNName: "owner-vdn"}}}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer := base.DeepCopy()
+			tc.mutate(peer)
+			require.False(t, independentBatchCanBeChecked(owner, peer, ownerVDNs))
 		})
 	}
 }
@@ -792,6 +895,41 @@ func TestNamespaceCommitRequiresLiveMigratedNamespaceBeforeCheckpoint(t *testing
 			require.Empty(t, f.batch.Status.IrreversibleAction)
 		})
 	}
+}
+
+type supervisorVersionFallbackReader struct {
+	client.Reader
+	versions []string
+}
+
+func (r *supervisorVersionFallbackReader) Get(_ context.Context, key client.ObjectKey, object client.Object, _ ...client.GetOption) error {
+	if supervisor, ok := object.(*unstructured.Unstructured); ok && supervisor.GetKind() == "SupervisorNamespace" {
+		r.versions = append(r.versions, supervisor.GetAPIVersion())
+		if supervisor.GetAPIVersion() == "iaas.vmware.com/v1alpha2" {
+			return &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "iaas.vmware.com", Kind: "SupervisorNamespace"}, SearchedVersions: []string{"v1alpha2"}}
+		}
+		supervisor.Object = map[string]interface{}{
+			"apiVersion": "iaas.vmware.com/v1alpha1", "kind": "SupervisorNamespace",
+			"metadata": map[string]interface{}{"name": key.Name, "uid": "supervisor-uid"},
+		}
+		return nil
+	}
+	if namespace, ok := object.(*corev1.Namespace); ok {
+		namespace.Name = key.Name
+		namespace.UID = "namespace-uid"
+		return nil
+	}
+	return fmt.Errorf("unexpected object %T", object)
+}
+
+func TestReadCommitNamespaceFallsBackToOlderSupervisorVersion(t *testing.T) {
+	reader := &supervisorVersionFallbackReader{}
+	handler := NamespaceCommitHandler{Reader: reader}
+
+	identity, err := handler.readCommitNamespace(context.Background(), "tenant")
+	require.NoError(t, err)
+	require.Equal(t, commitNamespaceIdentity{supervisor: "supervisor-uid", namespace: "namespace-uid"}, identity)
+	require.Equal(t, []string{"iaas.vmware.com/v1alpha2", "iaas.vmware.com/v1alpha1"}, reader.versions)
 }
 
 func TestNamespaceCommitResumesLegacyPONRWithoutProgressStatus(t *testing.T) {
