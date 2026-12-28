@@ -261,6 +261,7 @@ func setupMockManager(ctrlMock *gomock.Controller, c client.Client) *mockmanager
 	if c != nil {
 		mgr.EXPECT().GetClient().Return(c).AnyTimes()
 	}
+	mgr.EXPECT().GetAPIReader().Return(c).AnyTimes()
 	s := apimachineryruntime.NewScheme()
 	_ = gatewayv1.Install(s)
 	mgr.EXPECT().GetScheme().Return(s).AnyTimes()

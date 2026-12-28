@@ -753,6 +753,14 @@ func TestGenericRouteReconciler_Reconcile(t *testing.T) {
 		},
 
 		{
+			name: "not found with no remaining records",
+			setupMock: func(c *mockclient.MockClient, d *mockdns.MockDNSRecordProvider, s *mockgateway.MockStatusUpdater, ipCache *gatewayIPCache, sub *genericRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute]) {
+				c.EXPECT().Get(gomock.Any(), req.NamespacedName, gomock.Any()).Return(apierrors.NewNotFound(schema.GroupResource{}, "r1")).Times(1)
+				d.EXPECT().DeleteRecordByOwnerNN(gomock.Any(), "HTTPRoute", "default", "r1").Return(false, nil).Times(1)
+			},
+			wantRes: ctrl.Result{},
+		},
+		{
 			name: "not found delete error",
 			setupMock: func(c *mockclient.MockClient, d *mockdns.MockDNSRecordProvider, s *mockgateway.MockStatusUpdater, ipCache *gatewayIPCache, sub *genericRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute]) {
 				c.EXPECT().Get(gomock.Any(), req.NamespacedName, gomock.Any()).Return(apierrors.NewNotFound(schema.GroupResource{}, "")).Times(1)

@@ -234,12 +234,8 @@ func parentRefKeys(routeNamespace string, refs []gatewayv1.ParentReference) []st
 func (r *genericRouteReconciler[PT, T, PI]) predicateFuncsRouteDNS() predicate.Funcs {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
-			route, ok := r.convertToRouteObject(e.Object)
-			if !ok {
-				return false
-			}
-			h := r.getRouteHostnames(route)
-			return len(h) > 0
+			_, ok := r.convertToRouteObject(e.Object)
+			return ok
 		},
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			oldRoute, oldOk := r.convertToRouteObject(e.ObjectOld)

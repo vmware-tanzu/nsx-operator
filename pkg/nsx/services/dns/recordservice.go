@@ -682,6 +682,15 @@ func (s *DNSRecordService) DeleteRecordByOwnerNN(ctx context.Context, kind, name
 // DeleteRecordByOwnerNNIf checks shouldDelete while holding the owner lock so
 // garbage collection cannot delete a record reconciled after an earlier CR list.
 func (s *DNSRecordService) DeleteRecordByOwnerNNIf(ctx context.Context, kind, namespace, name string, shouldDelete func(context.Context) (bool, error)) (bool, error) {
+	return s.deleteRecordByOwnerNNIf(ctx, kind, namespace, name, shouldDelete, false)
+}
+
+// DeleteContributionsByOwnerNN removes only contributor references, leaving primary ownership intact.
+func (s *DNSRecordService) DeleteContributionsByOwnerNN(ctx context.Context, kind, namespace, name string) (bool, error) {
+	return s.deleteRecordByOwnerNNIf(ctx, kind, namespace, name, nil, true)
+}
+
+func (s *DNSRecordService) deleteRecordByOwnerNNIf(ctx context.Context, kind, namespace, name string, shouldDelete func(context.Context) (bool, error), contributionsOnly bool) (bool, error) {
 	ownerKey := "owner/" + kind + "/" + namespace + "/" + name
 	recordArbitrator.lock(ownerKey)
 	defer recordArbitrator.unlock(ownerKey)
@@ -706,7 +715,24 @@ func (s *DNSRecordService) DeleteRecordByOwnerNNIf(ctx context.Context, kind, na
 		}
 	}()
 
-	toUpdate, toDelete, err := s.calculateRecordsForDeletion(kind, namespace, name)
+	var toUpdate, toDelete []*model.DnsRecord
+	var err error
+	if contributionsOnly {
+		key := dnsRecordOwnerKey(resourceKindToCreatedFor(kind), dnsRecordOwnerNamespacedNameKey(namespace, name))
+		for _, rec := range s.DNSRecordStore.ListRecordsReferencingContributingOwner(key) {
+			var updated *model.DnsRecord
+			var changed bool
+			updated, changed, err = recordAfterContributingRemoval(rec, key)
+			if err != nil {
+				break
+			}
+			if changed {
+				toUpdate = append(toUpdate, updated)
+			}
+		}
+	} else {
+		toUpdate, toDelete, err = s.calculateRecordsForDeletion(kind, namespace, name)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -815,6 +841,10 @@ func dedupeRecordsByPath(recs []*model.DnsRecord) []*model.DnsRecord {
 // ListRecordOwnerResource returns owner namespaced names grouped by ResourceRef.Kind from the in-memory DNS record store.
 func (s *DNSRecordService) ListRecordOwnerResource() map[string]sets.Set[types.NamespacedName] {
 	return s.DNSRecordStore.GroupRecordsByResourceKind()
+}
+
+func (s *DNSRecordService) ListRecordContributors() map[string]sets.Set[types.NamespacedName] {
+	return s.DNSRecordStore.groupOwnersByResourceKind(indexKeyDNSRecordContributingOwner)
 }
 
 // ListReferredGatewayNN returns Gateway NNs referenced by store index.

@@ -77,7 +77,11 @@ func ownerCreatedForAndNNFromDNSRecord(record *model.DnsRecord) (createdFor, ns,
 
 // GroupRecordsByResourceKind groups owner NNs by ResourceRef.Kind (skips unknown dns_for).
 func (s *RecordStore) GroupRecordsByResourceKind() map[string]sets.Set[types.NamespacedName] {
-	ownerKindKeys := s.ListIndexFuncValues(indexKeyDNSRecordOwnerTypeNN)
+	return s.groupOwnersByResourceKind(indexKeyDNSRecordOwnerTypeNN)
+}
+
+func (s *RecordStore) groupOwnersByResourceKind(index string) map[string]sets.Set[types.NamespacedName] {
+	ownerKindKeys := s.ListIndexFuncValues(index)
 	ownersByKind := make(map[string]sets.Set[types.NamespacedName])
 	for key := range ownerKindKeys {
 		p := strings.Split(key, "/")
