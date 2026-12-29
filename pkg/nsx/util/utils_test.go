@@ -537,7 +537,7 @@ Lcw=
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			config, err := GetTLSConfigForCert(tt.pem)
+			config, err := GetTLSConfigForCert(tt.pem, false)
 			if tt.wantErr {
 				assert.Error(t, err, "GetTLSConfigForCert expected err returned")
 				return
@@ -1659,6 +1659,8 @@ func TestFindTag(t *testing.T) {
 		{
 			name: "TagFound",
 			tags: []model.Tag{
+				{Tag: Ptr("unscoped")},
+				{Scope: Ptr("scope1")},
 				{Scope: Ptr("scope1"), Tag: Ptr("tag1")},
 				{Scope: Ptr("scope2"), Tag: Ptr("tag2")},
 			},

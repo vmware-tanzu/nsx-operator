@@ -117,6 +117,14 @@ func (inventory KubernetesInventory) Resolve(ctx context.Context, vdnName string
 	if vlan.Type != netop.VLANTypeStandard {
 		return resolvedSource, invalid("VDN %s has unsupported VLAN type %q", vdnName, vlan.Type)
 	}
+	if vlan.VlanID == nil {
+		return resolvedSource, fmt.Errorf("VDN %s VLAN ID has not been observed yet", vdnName)
+	}
+	if *vlan.VlanID < 0 || *vlan.VlanID > 4094 {
+		return resolvedSource, invalid("VDN %s has invalid VLAN ID %d", vdnName, *vlan.VlanID)
+	}
+	id := *vlan.VlanID
+	resolvedSource.VLANID = &id
 	if vdnSpec.PortGroupID == "" || inventory.Topology == nil {
 		return resolvedSource, fmt.Errorf("port group and topology reader are required")
 	}

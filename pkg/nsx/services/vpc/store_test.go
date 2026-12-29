@@ -68,7 +68,7 @@ func Test_filterTag(t *testing.T) {
 }
 
 func Test_InitializeVPCStore(t *testing.T) {
-	config2 := nsx.NewConfig("localhost", "1", "1", []string{}, 10, 3, 20, 20, true, true, true, ratelimiter.AIMD, nil, nil, []string{})
+	config2 := nsx.NewConfig("localhost", "1", "1", []string{}, false, 10, 3, 20, 20, true, true, true, ratelimiter.AIMD, nil, nil, []string{})
 	cluster, _ := nsx.NewCluster(config2)
 	rc := cluster.NewRestConnector()
 	vpcCacheIndexer := cache.NewIndexer(keyFunc, cache.Indexers{})
@@ -98,7 +98,7 @@ func Test_InitializeVPCStore(t *testing.T) {
 	}
 
 	wg := sync.WaitGroup{}
-	fatalErrors := make(chan error)
+	fatalErrors := make(chan error, 3)
 	wg.Add(3)
 
 	var tc *bindings.TypeConverter

@@ -1,10 +1,10 @@
 package node
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/sites/enforcement_points"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"k8s.io/client-go/tools/cache"
@@ -105,29 +105,13 @@ func TestNodeService_GetNodeByName(t *testing.T) {
 	assert.Equal(t, nodeName, *nodesUpper[0].NodeDeploymentInfo.Fqdn)
 }
 
-func TestNodeService_SyncNodeStore(t *testing.T) {
-	logf.SetLogger(logger.ZapCustomLogger(false, 0).Logger)
+func TestNodeService_InvalidateHost(t *testing.T) {
 	service := createMockNodeService()
-	nodeName := "test-node"
-
-	// Test case: Node not found
-	err := service.SyncNodeStore("non-existent-node", false)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "node non-existent-node not found in NSX")
-
-	err = service.SyncNodeStore("TEST-NODE", false)
-	assert.NoError(t, err)
-
-	nodes := service.GetNodeByName(nodeName)
-	assert.Len(t, nodes, 1)
-	assert.Equal(t, nodeName, *nodes[0].NodeDeploymentInfo.Fqdn)
-
-	// Test case: Node deletion
-	err = service.SyncNodeStore(nodeName, true)
-	assert.NoError(t, err)
-
-	nodes = service.NodeStore.GetByIndex(servicecommon.IndexKeyNodeName, strings.ToLower(nodeName))
-	assert.Len(t, nodes, 0)
+	host, err := service.ResolveNodeByName("test-node")
+	require.NoError(t, err)
+	require.NotNil(t, host)
+	require.NoError(t, service.InvalidateHost("TEST-NODE"))
+	require.Empty(t, service.GetNodeByName("test-node"))
 }
 
 func TestNodeService_SyncAllNodes(t *testing.T) {
@@ -135,8 +119,8 @@ func TestNodeService_SyncAllNodes(t *testing.T) {
 	service := createMockNodeService()
 	nodeName := "test-node"
 
-	// First, add a node to the store (simulating K8s Node Add event)
-	err := service.SyncNodeStore(nodeName, false)
+	// Seed the cache through a workload lookup.
+	_, err := service.ResolveNodeByName(nodeName)
 	assert.NoError(t, err)
 
 	// Now run syncAllNodes

@@ -608,7 +608,10 @@ spec:
                           for traffic.
                         properties:
                           endPort:
-                            description: EndPort defines the end of port range.
+                            description: |-
+                              EndPort defines the inclusive end of a port range.
+                              When both fields are set, Port must be an integer no greater than EndPort.
+                              An omitted Port is treated as zero for this comparison.
                             type: integer
                           port:
                             anyOf:
@@ -624,9 +627,11 @@ spec:
                             type: string
                         type: object
                         x-kubernetes-validations:
-                        - message: endPort must be greater than or equal to port
-                          rule: '!has(self.endPort) || self.endPort >= (has(self.port)
-                            ? self.port : 0)'
+                        - message: endPort must be greater than or equal to the integer
+                            port (0 when omitted)
+                          rule: '!has(self.endPort) || (has(self.port) ? dyn(self).exists(field,
+                            field == ''port'' && type(self.port) == int && self.endPort
+                            >= self.port) : self.endPort >= 0)'
                       type: array
                     sources:
                       description: |-

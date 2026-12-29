@@ -15,6 +15,7 @@ import (
 	stderrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	"github.com/vmware/vsphere-automation-sdk-go/runtime/data"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs"
 	project_infra "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/infra"
 	"go.uber.org/mock/gomock"
 	v1 "k8s.io/api/core/v1"
@@ -57,7 +58,7 @@ var (
 )
 
 func createService(t *testing.T) (*VPCService, *gomock.Controller, *mocks.MockVpcsClient, *mock_client.MockClient, *mock_stateclient.MockStateClient) {
-	config2 := nsx.NewConfig("localhost", "1", "1", []string{}, 10, 3, 20, 20, true, true, true, ratelimiter.AIMD, nil, nil, []string{})
+	config2 := nsx.NewConfig("localhost", "1", "1", []string{}, false, 10, 3, 20, 20, true, true, true, ratelimiter.AIMD, nil, nil, []string{})
 
 	cluster, _ := nsx.NewCluster(config2)
 	rc := cluster.NewRestConnector()
@@ -110,6 +111,20 @@ func createService(t *testing.T) (*VPCService, *gomock.Controller, *mocks.MockVp
 }
 
 type fakeVPCConnectivityProfilesClient struct{}
+
+type fakeProjectsClient struct {
+	orgs.ProjectsClient
+	project model.Project
+	err     error
+	calls   *int
+}
+
+func (c fakeProjectsClient) Get(_, _ string, _ *bool) (model.Project, error) {
+	if c.calls != nil {
+		(*c.calls)++
+	}
+	return c.project, c.err
+}
 
 func (c fakeVPCConnectivityProfilesClient) Delete(orgIdParam string, projectIdParam string, vpcConnectivityProfileIdParam string) error {
 	return nil
@@ -177,7 +192,7 @@ func (c fakeVPCLBSClient) Update(orgIdParam string, projectIdParam string, vpcId
 
 type fakeStateClient struct{}
 
-func (c fakeStateClient) Get(orgIdParam string, projectIdParam string, vpcIdParam string, enforcementPointPathParam *string, sourceParam *string) (model.VpcState, error) {
+func (c fakeStateClient) Get(orgIdParam string, projectIdParam string, vpcIdParam string, enforcementPointPathParam, sourceParam *string) (model.VpcState, error) {
 	return model.VpcState{}, nil
 }
 
@@ -1251,20 +1266,38 @@ func TestGetGatewayConnectionTypeFromConnectionPath(t *testing.T) {
 
 func TestValidateConnectionStatus(t *testing.T) {
 	tests := []struct {
-		name             string
-		prepareFunc      func(*testing.T, *VPCService) *gomonkey.Patches
-		vpcNetworkConfig v1alpha1.VPCNetworkConfiguration
-		expectedStatus   *common.VPCConnectionStatus
-		expectedError    error
+		name                       string
+		allowWithoutServiceGateway bool
+		prepareFunc                func(*testing.T, *VPCService) *gomonkey.Patches
+		vpcNetworkConfig           v1alpha1.VPCNetworkConfiguration
+		expectedStatus             *common.VPCConnectionStatus
+		expectedError              error
 	}{
 		{
-			name: "ServiceGatewayDisabled",
+			name: "NoServiceGatewayKeepsWaitingWithoutTransitGatewayPath",
+			expectedStatus: &common.VPCConnectionStatus{
+				GatewayConnectionReason: common.ReasonGatewayConnectionNotSet,
+				ServiceClusterReason:    common.ReasonServiceClusterNotSet,
+			},
+			vpcNetworkConfig: v1alpha1.VPCNetworkConfiguration{Spec: v1alpha1.VPCNetworkConfigurationSpec{
+				NSXProject: "/orgs/default/projects/project-quality",
+			}},
+			prepareFunc: func(_ *testing.T, service *VPCService) *gomonkey.Patches {
+				return gomonkey.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.VPCConnectivityProfilesClient), "Get", []gomonkey.OutputCell{{
+					Values: gomonkey.Params{model.VpcConnectivityProfile{}, nil}, Times: 1,
+				}})
+			},
+		},
+		{
+			name:                       "TransitGatewayPathMissingWithoutServiceGateway",
+			allowWithoutServiceGateway: true,
 			expectedStatus: &common.VPCConnectionStatus{
 				GatewayConnectionReady:  false,
 				GatewayConnectionReason: common.ReasonGatewayConnectionNotSet,
 				ServiceClusterReady:     false,
 				ServiceClusterReason:    common.ReasonServiceClusterNotSet,
 			},
+			expectedError: fmt.Errorf("VPC connectivity profile has no TransitGatewayPath"),
 			vpcNetworkConfig: v1alpha1.VPCNetworkConfiguration{
 				Spec: v1alpha1.VPCNetworkConfigurationSpec{
 					NSXProject: "/orgs/default/projects/project-quality",
@@ -1282,11 +1315,112 @@ func TestValidateConnectionStatus(t *testing.T) {
 			},
 		},
 		{
+			name: "ServiceGatewayEnabledWithoutTransitGatewayPath",
+			expectedStatus: &common.VPCConnectionStatus{
+				GatewayConnectionReason: common.ReasonGatewayConnectionNotSet,
+				ServiceClusterReason:    common.ReasonServiceClusterNotSet,
+			},
+			expectedError: fmt.Errorf("VPC connectivity profile has no TransitGatewayPath"),
+			vpcNetworkConfig: v1alpha1.VPCNetworkConfiguration{Spec: v1alpha1.VPCNetworkConfigurationSpec{
+				NSXProject: "/orgs/default/projects/project-quality",
+			}},
+			prepareFunc: func(_ *testing.T, service *VPCService) (patches *gomonkey.Patches) {
+				return gomonkey.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.VPCConnectivityProfilesClient), "Get", []gomonkey.OutputCell{{
+					Values: gomonkey.Params{model.VpcConnectivityProfile{ServiceGateway: &model.VpcServiceGatewayConfig{
+						Enable: common.Bool(true), EdgeClusterPaths: []string{"/service-cluster-path"},
+					}}, nil}, Times: 1,
+				}})
+			},
+		},
+		{
+			name:                       "EmptyTransitGatewayPath",
+			allowWithoutServiceGateway: true,
+			expectedStatus: &common.VPCConnectionStatus{
+				GatewayConnectionReason: common.ReasonGatewayConnectionNotSet,
+				ServiceClusterReason:    common.ReasonServiceClusterNotSet,
+			},
+			expectedError: fmt.Errorf("VPC connectivity profile has no TransitGatewayPath"),
+			vpcNetworkConfig: v1alpha1.VPCNetworkConfiguration{Spec: v1alpha1.VPCNetworkConfigurationSpec{
+				NSXProject: "/orgs/default/projects/project-quality",
+			}},
+			prepareFunc: func(_ *testing.T, service *VPCService) *gomonkey.Patches {
+				return gomonkey.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.VPCConnectivityProfilesClient), "Get", []gomonkey.OutputCell{{
+					Values: gomonkey.Params{model.VpcConnectivityProfile{TransitGatewayPath: common.String("")}, nil}, Times: 1,
+				}})
+			},
+		},
+		{
+			name:                       "DistributedConnectionWithoutServiceGateway",
+			allowWithoutServiceGateway: true,
+			expectedStatus: &common.VPCConnectionStatus{
+				GatewayConnectionReason:    common.ReasonGatewayConnectionNotSet,
+				ServiceClusterReason:       common.ReasonServiceClusterNotSet,
+				DistributedConnectionReady: true,
+			},
+			vpcNetworkConfig: v1alpha1.VPCNetworkConfiguration{Spec: v1alpha1.VPCNetworkConfigurationSpec{
+				NSXProject: "/orgs/default/projects/project-quality",
+			}},
+			prepareFunc: func(_ *testing.T, service *VPCService) (patches *gomonkey.Patches) {
+				patches = gomonkey.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.VPCConnectivityProfilesClient), "Get", []gomonkey.OutputCell{{
+					Values: gomonkey.Params{model.VpcConnectivityProfile{TransitGatewayPath: common.String("/transit-gateway")}, nil}, Times: 1,
+				}})
+				patches.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.TransitGatewayAttachmentClient), "List", []gomonkey.OutputCell{{
+					Values: gomonkey.Params{model.TransitGatewayAttachmentListResult{Results: []model.TransitGatewayAttachment{{ConnectionPath: common.String("/infra/distributed-vlan-connections/gateway-102")}}}, nil}, Times: 1,
+				}})
+				return patches
+			},
+		},
+		{
+			name:                       "GatewayConnectionWithoutServiceGatewayIsNotDistributed",
+			allowWithoutServiceGateway: true,
+			expectedStatus: &common.VPCConnectionStatus{
+				GatewayConnectionReason: common.ReasonGatewayConnectionNotSet,
+				ServiceClusterReason:    common.ReasonServiceClusterNotSet,
+			},
+			vpcNetworkConfig: v1alpha1.VPCNetworkConfiguration{Spec: v1alpha1.VPCNetworkConfigurationSpec{
+				NSXProject: "/orgs/default/projects/project-quality",
+			}},
+			prepareFunc: func(_ *testing.T, service *VPCService) (patches *gomonkey.Patches) {
+				patches = gomonkey.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.VPCConnectivityProfilesClient), "Get", []gomonkey.OutputCell{{
+					Values: gomonkey.Params{model.VpcConnectivityProfile{TransitGatewayPath: common.String("/transit-gateway")}, nil}, Times: 1,
+				}})
+				patches.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.TransitGatewayAttachmentClient), "List", []gomonkey.OutputCell{{
+					Values: gomonkey.Params{model.TransitGatewayAttachmentListResult{Results: []model.TransitGatewayAttachment{{ConnectionPath: common.String("/infra/gateway-connections/gateway-101")}}}, nil}, Times: 1,
+				}})
+				return patches
+			},
+		},
+		{
+			name:                       "DistributedConnectionWithoutEdgeClusterPaths",
+			allowWithoutServiceGateway: true,
+			expectedStatus: &common.VPCConnectionStatus{
+				GatewayConnectionReason:    common.ReasonGatewayConnectionNotSet,
+				ServiceClusterReason:       common.ReasonServiceClusterNotSet,
+				DistributedConnectionReady: true,
+			},
+			vpcNetworkConfig: v1alpha1.VPCNetworkConfiguration{Spec: v1alpha1.VPCNetworkConfigurationSpec{
+				NSXProject: "/orgs/default/projects/project-quality",
+			}},
+			prepareFunc: func(_ *testing.T, service *VPCService) (patches *gomonkey.Patches) {
+				patches = gomonkey.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.VPCConnectivityProfilesClient), "Get", []gomonkey.OutputCell{{
+					Values: gomonkey.Params{model.VpcConnectivityProfile{
+						ServiceGateway:     &model.VpcServiceGatewayConfig{Enable: common.Bool(true)},
+						TransitGatewayPath: common.String("/transit-gateway"),
+					}, nil}, Times: 1,
+				}})
+				patches.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.TransitGatewayAttachmentClient), "List", []gomonkey.OutputCell{{
+					Values: gomonkey.Params{model.TransitGatewayAttachmentListResult{Results: []model.TransitGatewayAttachment{{ConnectionPath: common.String("/infra/distributed-vlan-connections/gateway-102")}}}, nil}, Times: 1,
+				}})
+				return patches
+			},
+		},
+		{
 			name: "ServiceClusterReady",
 			expectedStatus: &common.VPCConnectionStatus{
-				GatewayConnectionReady:  false,
-				GatewayConnectionReason: common.ReasonGatewayConnectionNotSet,
-				ServiceClusterReady:     true,
+				GatewayConnectionReady:     false,
+				GatewayConnectionReason:    common.ReasonGatewayConnectionNotSet,
+				ServiceClusterReady:        true,
+				DistributedConnectionReady: true,
 			},
 			vpcNetworkConfig: v1alpha1.VPCNetworkConfiguration{
 				Spec: v1alpha1.VPCNetworkConfigurationSpec{
@@ -1326,9 +1460,10 @@ func TestValidateConnectionStatus(t *testing.T) {
 		{
 			name: "ServiceClusterReadyWithVXlanConnection",
 			expectedStatus: &common.VPCConnectionStatus{
-				GatewayConnectionReady:  false,
-				GatewayConnectionReason: common.ReasonGatewayConnectionNotSet,
-				ServiceClusterReady:     true,
+				GatewayConnectionReady:     false,
+				GatewayConnectionReason:    common.ReasonGatewayConnectionNotSet,
+				ServiceClusterReady:        true,
+				DistributedConnectionReady: true,
 			},
 			vpcNetworkConfig: v1alpha1.VPCNetworkConfiguration{
 				Spec: v1alpha1.VPCNetworkConfigurationSpec{
@@ -1409,20 +1544,231 @@ func TestValidateConnectionStatus(t *testing.T) {
 		},
 	}
 
-	service, _, _, _, _ := createService(t)
-	service.NSXClient.VPCConnectivityProfilesClient = &fakeVPCConnectivityProfilesClient{}
-	service.NSXClient.TransitGatewayAttachmentClient = &fakeTransitGatewayAttachmentClient{}
 	for _, tt := range tests {
 		t.Run(tt.name, func(*testing.T) {
+			service, _, _, _, _ := createService(t)
+			service.NSXClient.VPCConnectivityProfilesClient = &fakeVPCConnectivityProfilesClient{}
+			service.NSXClient.ProjectClient = fakeProjectsClient{}
+			service.NSXClient.TransitGatewayAttachmentClient = &fakeTransitGatewayAttachmentClient{}
 			if tt.prepareFunc != nil {
 				patches := tt.prepareFunc(t, service)
 				defer patches.Reset()
 			}
-			status, err := service.ValidateConnectionStatus(&tt.vpcNetworkConfig, tt.vpcNetworkConfig.Spec.VPCConnectivityProfile)
+			status, err := service.ValidateConnectionStatus(&tt.vpcNetworkConfig, tt.vpcNetworkConfig.Spec.VPCConnectivityProfile, tt.allowWithoutServiceGateway)
 			assert.Equal(t, tt.expectedStatus, status)
 			assert.Equal(t, tt.expectedError, err)
 		})
 	}
+}
+
+func TestGetClusterPaths(t *testing.T) {
+	service, _, _, _, _ := createService(t)
+	const org, projectID = "default", "project-quality"
+	vnsPath := "/infra/sites/default/enforcement-points/default/virtual-network-service-clusters/vns-1"
+
+	t.Run("usesProjectVNSBindingWhenProfilePathIsEmpty", func(t *testing.T) {
+		calls := 0
+		service.NSXClient.ProjectClient = fakeProjectsClient{
+			calls: &calls,
+			project: model.Project{SiteInfos: []model.SiteInfo{{EdgeClusterPaths: []string{
+				"/infra/sites/default/enforcement-points/default/edge-clusters/edge-1", vnsPath,
+			}}}},
+		}
+		paths, err := service.getClusterPaths(org, projectID, &model.VpcConnectivityProfile{ServiceGateway: &model.VpcServiceGatewayConfig{Enable: common.Bool(true)}})
+		require.NoError(t, err)
+		assert.Equal(t, []string{vnsPath}, paths)
+		assert.Equal(t, 1, calls)
+	})
+
+	t.Run("profilePathTakesPrecedence", func(t *testing.T) {
+		calls := 0
+		service.NSXClient.ProjectClient = fakeProjectsClient{calls: &calls}
+		profilePath := "/infra/sites/default/enforcement-points/default/edge-clusters/profile-edge"
+		paths, err := service.getClusterPaths(org, projectID, &model.VpcConnectivityProfile{ServiceGateway: &model.VpcServiceGatewayConfig{
+			Enable: common.Bool(true), EdgeClusterPaths: []string{profilePath},
+		}})
+		require.NoError(t, err)
+		assert.Equal(t, []string{profilePath}, paths)
+		assert.Zero(t, calls)
+	})
+
+	t.Run("returnsProjectAPIError", func(t *testing.T) {
+		calls := 0
+		projectErr := errors.New("project API failed")
+		service.NSXClient.ProjectClient = fakeProjectsClient{calls: &calls, err: projectErr}
+		paths, err := service.getClusterPaths(org, projectID, &model.VpcConnectivityProfile{ServiceGateway: &model.VpcServiceGatewayConfig{Enable: common.Bool(true)}})
+		assert.Nil(t, paths)
+		assert.ErrorIs(t, err, projectErr)
+		assert.Equal(t, 1, calls)
+	})
+}
+
+func TestGetProjectVNSClusterPaths(t *testing.T) {
+	project := model.Project{SiteInfos: []model.SiteInfo{
+		{EdgeClusterPaths: []string{"/infra/sites/s1/enforcement-points/default/edge-clusters/edge-1"}},
+		{EdgeClusterPaths: []string{"/infra/sites/s2/enforcement-points/default/virtual-network-service-clusters/vns-1"}},
+	}}
+	assert.Equal(t, []string{"/infra/sites/s2/enforcement-points/default/virtual-network-service-clusters/vns-1"}, getProjectVNSClusterPaths(project))
+}
+
+func TestValidateConnectionStatusCache(t *testing.T) {
+	service, _, _, _, _ := createService(t)
+	service.NSXClient.VPCConnectivityProfilesClient = &fakeVPCConnectivityProfilesClient{}
+	service.NSXClient.TransitGatewayAttachmentClient = &fakeTransitGatewayAttachmentClient{}
+	profilePath := "/orgs/default/projects/project-quality/vpc-connectivity-profiles/system"
+	nc := &v1alpha1.VPCNetworkConfiguration{Spec: v1alpha1.VPCNetworkConfigurationSpec{
+		NSXProject: "/orgs/default/projects/project-quality",
+	}}
+	profile := model.VpcConnectivityProfile{TransitGatewayPath: common.String("/orgs/default/projects/project-quality/transit-gateways/tgw")}
+	patches := gomonkey.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.VPCConnectivityProfilesClient), "Get", []gomonkey.OutputCell{
+		{Values: gomonkey.Params{profile, nil}, Times: 1},
+		{Values: gomonkey.Params{model.VpcConnectivityProfile{}, errors.New("cache miss")}, Times: 1},
+	})
+	defer patches.Reset()
+	patches.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.TransitGatewayAttachmentClient), "List", []gomonkey.OutputCell{{
+		Values: gomonkey.Params{model.TransitGatewayAttachmentListResult{Results: []model.TransitGatewayAttachment{{ConnectionPath: common.String("/infra/distributed-vlan-connections/connection")}}}, nil}, Times: 1,
+	}})
+
+	first, err := service.ValidateConnectionStatus(nc, profilePath, true)
+	require.NoError(t, err)
+	require.True(t, first.DistributedConnectionReady)
+	first.DistributedConnectionReady = false // A caller must not change the cached value.
+
+	second, err := service.ValidateConnectionStatus(nc, profilePath, true)
+	require.NoError(t, err)
+	require.True(t, second.DistributedConnectionReady)
+}
+
+func TestValidateConnectionStatusDoesNotCachePendingConnection(t *testing.T) {
+	service, _, _, _, _ := createService(t)
+	service.NSXClient.VPCConnectivityProfilesClient = &fakeVPCConnectivityProfilesClient{}
+	service.NSXClient.TransitGatewayAttachmentClient = &fakeTransitGatewayAttachmentClient{}
+	profilePath := "/orgs/default/projects/project-quality/vpc-connectivity-profiles/system"
+	nc := &v1alpha1.VPCNetworkConfiguration{Spec: v1alpha1.VPCNetworkConfigurationSpec{
+		NSXProject: "/orgs/default/projects/project-quality",
+	}}
+	profile := model.VpcConnectivityProfile{TransitGatewayPath: common.String("/orgs/default/projects/project-quality/transit-gateways/tgw")}
+	patches := gomonkey.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.VPCConnectivityProfilesClient), "Get", []gomonkey.OutputCell{{
+		Values: gomonkey.Params{profile, nil}, Times: 2,
+	}})
+	defer patches.Reset()
+	patches.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.TransitGatewayAttachmentClient), "List", []gomonkey.OutputCell{
+		{Values: gomonkey.Params{model.TransitGatewayAttachmentListResult{}, nil}, Times: 1},
+		{Values: gomonkey.Params{model.TransitGatewayAttachmentListResult{Results: []model.TransitGatewayAttachment{{ConnectionPath: common.String("/infra/distributed-vlan-connections/connection")}}}, nil}, Times: 1},
+	})
+
+	first, err := service.ValidateConnectionStatus(nc, profilePath, true)
+	require.NoError(t, err)
+	require.False(t, first.DistributedConnectionReady)
+	second, err := service.ValidateConnectionStatus(nc, profilePath, true)
+	require.NoError(t, err)
+	require.True(t, second.DistributedConnectionReady)
+}
+
+func TestValidateConnectionStatusDoesNotCacheErrors(t *testing.T) {
+	service, _, _, _, _ := createService(t)
+	service.NSXClient.VPCConnectivityProfilesClient = &fakeVPCConnectivityProfilesClient{}
+	service.NSXClient.TransitGatewayAttachmentClient = &fakeTransitGatewayAttachmentClient{}
+	profilePath := "/orgs/default/projects/project-quality/vpc-connectivity-profiles/system"
+	nc := &v1alpha1.VPCNetworkConfiguration{Spec: v1alpha1.VPCNetworkConfigurationSpec{
+		NSXProject: "/orgs/default/projects/project-quality",
+	}}
+	profile := model.VpcConnectivityProfile{TransitGatewayPath: common.String("/orgs/default/projects/project-quality/transit-gateways/tgw")}
+	patches := gomonkey.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.VPCConnectivityProfilesClient), "Get", []gomonkey.OutputCell{
+		{Values: gomonkey.Params{model.VpcConnectivityProfile{}, errors.New("transient NSX error")}, Times: 1},
+		{Values: gomonkey.Params{profile, nil}, Times: 1},
+	})
+	defer patches.Reset()
+	patches.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.TransitGatewayAttachmentClient), "List", []gomonkey.OutputCell{{
+		Values: gomonkey.Params{model.TransitGatewayAttachmentListResult{}, nil}, Times: 1,
+	}})
+
+	_, err := service.ValidateConnectionStatus(nc, profilePath, true)
+	require.Error(t, err)
+	_, err = service.ValidateConnectionStatus(nc, profilePath, true)
+	require.NoError(t, err)
+}
+
+func TestValidateConnectionStatusScopesProjectLookupToDistributedGateways(t *testing.T) {
+	service, _, _, _, _ := createService(t)
+	service.NSXClient.VPCConnectivityProfilesClient = &fakeVPCConnectivityProfilesClient{}
+	service.NSXClient.TransitGatewayAttachmentClient = &fakeTransitGatewayAttachmentClient{}
+	profilePath := "/orgs/default/projects/project-quality/vpc-connectivity-profiles/system"
+	nc := &v1alpha1.VPCNetworkConfiguration{Spec: v1alpha1.VPCNetworkConfigurationSpec{
+		NSXProject: "/orgs/default/projects/project-quality",
+	}}
+	profile := model.VpcConnectivityProfile{
+		TransitGatewayPath: common.String("/orgs/default/projects/project-quality/transit-gateways/tgw"),
+		ServiceGateway:     &model.VpcServiceGatewayConfig{Enable: common.Bool(true)},
+	}
+	patches := gomonkey.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.VPCConnectivityProfilesClient), "Get", []gomonkey.OutputCell{{
+		Values: gomonkey.Params{profile, nil}, Times: 3,
+	}})
+	defer patches.Reset()
+	patches.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.TransitGatewayAttachmentClient), "List", []gomonkey.OutputCell{
+		{Values: gomonkey.Params{model.TransitGatewayAttachmentListResult{Results: []model.TransitGatewayAttachment{
+			{ConnectionPath: common.String("/infra/gateway-connections/connection")},
+		}}, nil}, Times: 1},
+		{Values: gomonkey.Params{model.TransitGatewayAttachmentListResult{Results: []model.TransitGatewayAttachment{
+			{ConnectionPath: common.String("/infra/distributed-vlan-connections/connection")},
+		}}, nil}, Times: 2},
+	})
+
+	calls := 0
+	projectErr := errors.New("transient Project API error")
+	service.NSXClient.ProjectClient = fakeProjectsClient{err: projectErr, calls: &calls}
+
+	ctgw, err := service.ValidateConnectionStatus(nc, profilePath, false)
+	require.NoError(t, err)
+	require.Equal(t, newVPCConnectionStatus(), ctgw)
+	require.Zero(t, calls)
+
+	first, err := service.ValidateConnectionStatus(nc, profilePath, true)
+	require.NoError(t, err)
+	require.True(t, first.DistributedConnectionReady)
+	require.False(t, first.GatewayConnectionReady)
+	require.False(t, first.ServiceClusterReady)
+	require.Zero(t, calls)
+	_, cached := service.distributedConnectionReadyCache.Load(profilePath)
+	require.True(t, cached)
+
+	strict, err := service.ValidateConnectionStatus(nc, profilePath, false)
+	require.ErrorIs(t, err, projectErr)
+	require.True(t, strict.DistributedConnectionReady)
+	require.False(t, strict.ServiceClusterReady)
+	require.Equal(t, 1, calls)
+}
+
+func TestValidateConnectionStatusDoesNotCacheServiceGatewayStatus(t *testing.T) {
+	service, _, _, _, _ := createService(t)
+	service.NSXClient.VPCConnectivityProfilesClient = &fakeVPCConnectivityProfilesClient{}
+	service.NSXClient.TransitGatewayAttachmentClient = &fakeTransitGatewayAttachmentClient{}
+	profilePath := "/orgs/default/projects/project-quality/vpc-connectivity-profiles/system"
+	nc := &v1alpha1.VPCNetworkConfiguration{Spec: v1alpha1.VPCNetworkConfigurationSpec{
+		NSXProject: "/orgs/default/projects/project-quality",
+	}}
+	profile := model.VpcConnectivityProfile{
+		TransitGatewayPath: common.String("/orgs/default/projects/project-quality/transit-gateways/tgw"),
+		ServiceGateway: &model.VpcServiceGatewayConfig{
+			Enable:           common.Bool(true),
+			EdgeClusterPaths: []string{"/infra/sites/default/enforcement-points/default/edge-clusters/edge-cluster"},
+		},
+	}
+	patches := gomonkey.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.VPCConnectivityProfilesClient), "Get", []gomonkey.OutputCell{{
+		Values: gomonkey.Params{profile, nil}, Times: 2,
+	}})
+	defer patches.Reset()
+	patches.ApplyMethodSeq(reflect.TypeOf(service.NSXClient.TransitGatewayAttachmentClient), "List", []gomonkey.OutputCell{
+		{Values: gomonkey.Params{model.TransitGatewayAttachmentListResult{Results: []model.TransitGatewayAttachment{{ConnectionPath: common.String("/infra/distributed-vlan-connections/connection")}}}, nil}, Times: 1},
+		{Values: gomonkey.Params{model.TransitGatewayAttachmentListResult{}, nil}, Times: 1},
+	})
+
+	first, err := service.ValidateConnectionStatus(nc, profilePath, true)
+	require.NoError(t, err)
+	require.True(t, first.DistributedConnectionReady)
+	second, err := service.ValidateConnectionStatus(nc, profilePath, true)
+	require.NoError(t, err)
+	require.False(t, second.DistributedConnectionReady)
 }
 
 func TestIsLBProviderChanged(t *testing.T) {
@@ -1544,9 +1890,9 @@ func TestGetNetworkStackFromTGW(t *testing.T) {
 			mockExpectations: func(client *mock_stateclient.MockStateClient) {
 				// Use EXPECT() to set up the method call and return value
 				client.EXPECT().
-					Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()). // Expect a call to the 'Get' method
-					Return(model.TransitGatewayState{NetworkStack: &full}, nil).               // Return a mock response model and no error
-					Times(1)                                                                   // Expect this call exactly once
+					Get(gomock.Any(), gomock.Any(), gomock.Any(), nil, nil).     // Expect a call to the 'Get' method
+					Return(model.TransitGatewayState{NetworkStack: &full}, nil). // Return a mock response model and no error
+					Times(1)                                                     // Expect this call exactly once
 			},
 			expectStack: v1alpha1.FullStackVPC,
 			profile: &model.VpcConnectivityProfile{
@@ -1559,9 +1905,9 @@ func TestGetNetworkStackFromTGW(t *testing.T) {
 			mockExpectations: func(client *mock_stateclient.MockStateClient) {
 				// Use EXPECT() to set up the method call and return value
 				client.EXPECT().
-					Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()). // Expect a call to the 'Get' method
-					Return(model.TransitGatewayState{NetworkStack: &vlan}, nil).               // Return a mock response model and no error
-					Times(1)                                                                   // Expect this call exactly once
+					Get(gomock.Any(), gomock.Any(), gomock.Any(), nil, nil).     // Expect a call to the 'Get' method
+					Return(model.TransitGatewayState{NetworkStack: &vlan}, nil). // Return a mock response model and no error
+					Times(1)                                                     // Expect this call exactly once
 			},
 			expectStack: v1alpha1.VLANBackedVPC,
 			profile: &model.VpcConnectivityProfile{
@@ -1574,9 +1920,9 @@ func TestGetNetworkStackFromTGW(t *testing.T) {
 			mockExpectations: func(client *mock_stateclient.MockStateClient) {
 				// Use EXPECT() to set up the method call and return value
 				client.EXPECT().
-					Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()). // Expect a call to the 'Get' method
-					Return(model.TransitGatewayState{}, fmt.Errorf("backend failure")).        // Return a mock response model and no error
-					Times(1)                                                                   // Expect this call exactly once
+					Get(gomock.Any(), gomock.Any(), gomock.Any(), nil, nil).            // Expect a call to the 'Get' method
+					Return(model.TransitGatewayState{}, fmt.Errorf("backend failure")). // Return a mock response model and no error
+					Times(1)                                                            // Expect this call exactly once
 			},
 			expectErrLike: "backend failure",
 			profile: &model.VpcConnectivityProfile{
@@ -1961,102 +2307,47 @@ func TestGetVPCNetworkConfigByNamespace(t *testing.T) {
 	}
 }
 
-func TestGetNamespaceVPCPath(t *testing.T) {
-	service, _, _, _, _ := createService(t)
-	validPath := "/orgs/org/projects/project/vpcs/vpc"
-	tests := []struct {
-		name          string
-		networkConfig *v1alpha1.VPCNetworkConfiguration
-		configErr     error
-		vpc           *model.Vpc
-		vpcErr        error
-		currentVPCs   []*model.Vpc
-		wantPath      string
-		wantErr       string
-	}{
-		{
-			name:      "network config lookup error",
-			configErr: errors.New("config lookup failed"),
-			wantErr:   "config lookup failed",
-		},
-		{
-			name:    "network config unavailable",
-			wantErr: "not available",
-		},
-		{
-			name: "pre-created VPC",
-			networkConfig: &v1alpha1.VPCNetworkConfiguration{
-				Spec: v1alpha1.VPCNetworkConfigurationSpec{VPC: validPath},
-			},
-			vpc:      &model.Vpc{Path: common.String(validPath)},
-			wantPath: validPath,
-		},
-		{
-			name: "pre-created VPC lookup error",
-			networkConfig: &v1alpha1.VPCNetworkConfiguration{
-				Spec: v1alpha1.VPCNetworkConfigurationSpec{VPC: validPath},
-			},
-			vpcErr:  errors.New("NSX lookup failed"),
-			wantErr: "NSX lookup failed",
-		},
-		{
-			name: "pre-created VPC has no resolved path",
-			networkConfig: &v1alpha1.VPCNetworkConfiguration{
-				Spec: v1alpha1.VPCNetworkConfigurationSpec{VPC: validPath},
-			},
-			vpc:     &model.Vpc{},
-			wantErr: "not available",
-		},
-		{
-			name: "automatically created VPC unavailable",
-			networkConfig: &v1alpha1.VPCNetworkConfiguration{
-				Spec: v1alpha1.VPCNetworkConfigurationSpec{},
-			},
-			wantErr: "expected one VPC",
-		},
-		{
-			name: "automatically created VPC resolved",
-			networkConfig: &v1alpha1.VPCNetworkConfiguration{
-				Spec: v1alpha1.VPCNetworkConfigurationSpec{},
-			},
-			currentVPCs: []*model.Vpc{{Path: common.String(validPath)}},
-			wantPath:    validPath,
-		},
-		{
-			name: "multiple automatically created VPCs are ambiguous",
-			networkConfig: &v1alpha1.VPCNetworkConfiguration{
-				Spec: v1alpha1.VPCNetworkConfigurationSpec{},
-			},
-			currentVPCs: []*model.Vpc{{Path: common.String(validPath)}, {Path: common.String(validPath + "-other")}},
-			wantErr:     "expected one VPC",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			patches := gomonkey.ApplyMethod(reflect.TypeOf(service), "GetVPCNetworkConfigByNamespace",
-				func(_ *VPCService, _ string) (*v1alpha1.VPCNetworkConfiguration, error) {
-					return tt.networkConfig, tt.configErr
-				})
-			patches.ApplyMethod(reflect.TypeOf(service), "GetVPCFromNSXByPath",
-				func(_ *VPCService, _ string) (*model.Vpc, error) {
-					return tt.vpc, tt.vpcErr
-				})
-			patches.ApplyMethod(reflect.TypeOf(service), "GetCurrentVPCsByNamespace",
-				func(_ *VPCService, _ context.Context, _ string) []*model.Vpc {
-					return tt.currentVPCs
-				})
-			defer patches.Reset()
-
-			path, err := service.GetNamespaceVPCPath(t.Context(), "test-namespace")
-			if tt.wantErr != "" {
-				require.ErrorContains(t, err, tt.wantErr)
-				assert.Empty(t, path)
-				return
+func TestSharedNamespaceNetworkConfiguration(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		for _, tc := range []struct {
+			name     string
+			shared   string
+			explicit string
+			want     string
+			wantErr  bool
+		}{
+			{name: "inherit system config", shared: "kube-system", want: "system"},
+			{name: "explicit config retained", shared: "kube-system", explicit: "custom", want: "custom"},
+			{name: "missing owner fails", shared: "missing", wantErr: true},
+			{name: "ordinary namespace uses default", want: "default"},
+			{name: "self reference uses default", shared: "vmware-system-net-staging", want: "default"},
+		} {
+			if !enabled && tc.explicit == "" {
+				tc.want, tc.wantErr = "default", false
 			}
-			require.NoError(t, err)
-			assert.Equal(t, tt.wantPath, path)
-		})
+			t.Run(fmt.Sprintf("enabled=%t/%s", enabled, tc.name), func(t *testing.T) {
+				ns := &v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "vmware-system-net-staging", Annotations: map[string]string{}}}
+				if tc.shared != "" {
+					ns.Annotations[common.AnnotationSharedVPCNamespace] = tc.shared
+				}
+				if tc.explicit != "" {
+					ns.Annotations[common.AnnotationVPCNetworkConfig] = tc.explicit
+				}
+				owner := &v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", Annotations: map[string]string{common.AnnotationVPCNetworkConfig: "system"}}}
+				service := &VPCService{Service: common.Service{NSXConfig: &config.NSXOperatorConfig{CoeConfig: &config.CoeConfig{EnableNetworkMigration: enabled}}, Client: fake.NewClientBuilder().WithObjects(ns, owner).Build()}}
+				patches := gomonkey.ApplyMethod(service, "GetDefaultNetworkConfig", func(_ *VPCService) (*v1alpha1.VPCNetworkConfiguration, error) {
+					return &v1alpha1.VPCNetworkConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "default"}}, nil
+				})
+				defer patches.Reset()
+				name, err := service.GetNetworkconfigNameFromNS(context.Background(), ns.Name)
+				if tc.wantErr {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, tc.want, name)
+				}
+			})
+		}
 	}
 }
 
@@ -3329,6 +3620,7 @@ func TestInitializeVPC(t *testing.T) {
 		expectVPCGetByIndex int
 		expectAllVPCNum     int
 		searchKey           string
+		wantErr             bool
 	}{
 		{
 			name: "InitializeVPC with NSX VPC",
@@ -3353,20 +3645,37 @@ func TestInitializeVPC(t *testing.T) {
 			expectVPCGetByIndex: 0,
 			expectAllVPCNum:     1,
 			searchKey:           "",
+			wantErr:             false,
+		},
+		{
+			name: "InitializeVPC with error",
+			prepareFunc: func() *gomonkey.Patches {
+				patches := gomonkey.ApplyMethod(reflect.TypeOf(&fakeQueryClient{}), "List", func(_ *fakeQueryClient, _ string, _ *string, _ *string, _ *int64, _ *bool, _ *string) (model.SearchResponse, error) {
+					return model.SearchResponse{}, fmt.Errorf("mock error")
+				})
+				return patches
+			},
+			wantErr: true,
 		},
 	}
 
 	for _, tc := range testCases {
-		if tc.prepareFunc != nil {
-			patches := tc.prepareFunc()
-			defer patches.Reset()
-		}
-		service, err := InitializeVPC(commonService)
-		assert.NoError(t, err)
-		res := service.GetVPCsByNamespace(tc.searchKey)
-		assert.Equal(t, tc.expectVPCGetByIndex, len(res))
-		allVPCs := service.ListVPC()
-		assert.Equal(t, tc.expectAllVPCNum, len(allVPCs))
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.prepareFunc != nil {
+				patches := tc.prepareFunc()
+				defer patches.Reset()
+			}
+			service, err := InitializeVPC(commonService)
+			if tc.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+			res := service.GetVPCsByNamespace(tc.searchKey)
+			assert.Equal(t, tc.expectVPCGetByIndex, len(res))
+			allVPCs := service.ListVPC()
+			assert.Equal(t, tc.expectAllVPCNum, len(allVPCs))
+		})
 	}
 }
 
@@ -4068,6 +4377,105 @@ func TestVPCService_buildLBServiceIPAllocsForRestore(t *testing.T) {
 					assert.Equal(t, common.TagValueUserSpecifiedIPV6, *a.Tags[0].Tag)
 				}
 			}
+		})
+	}
+}
+
+func TestGetNamespaceVPCPath(t *testing.T) {
+	service, _, _, _, _ := createService(t)
+	validPath := "/orgs/org/projects/project/vpcs/vpc"
+	tests := []struct {
+		name          string
+		networkConfig *v1alpha1.VPCNetworkConfiguration
+		configErr     error
+		vpc           *model.Vpc
+		vpcErr        error
+		currentVPCs   []*model.Vpc
+		wantPath      string
+		wantErr       string
+	}{
+		{
+			name:      "network config lookup error",
+			configErr: errors.New("config lookup failed"),
+			wantErr:   "config lookup failed",
+		},
+		{
+			name:    "network config unavailable",
+			wantErr: "not available",
+		},
+		{
+			name: "pre-created VPC",
+			networkConfig: &v1alpha1.VPCNetworkConfiguration{
+				Spec: v1alpha1.VPCNetworkConfigurationSpec{VPC: validPath},
+			},
+			vpc:      &model.Vpc{Path: common.String(validPath)},
+			wantPath: validPath,
+		},
+		{
+			name: "pre-created VPC lookup error",
+			networkConfig: &v1alpha1.VPCNetworkConfiguration{
+				Spec: v1alpha1.VPCNetworkConfigurationSpec{VPC: validPath},
+			},
+			vpcErr:  errors.New("NSX lookup failed"),
+			wantErr: "NSX lookup failed",
+		},
+		{
+			name: "pre-created VPC has no resolved path",
+			networkConfig: &v1alpha1.VPCNetworkConfiguration{
+				Spec: v1alpha1.VPCNetworkConfigurationSpec{VPC: validPath},
+			},
+			vpc:     &model.Vpc{},
+			wantErr: "not available",
+		},
+		{
+			name: "automatically created VPC unavailable",
+			networkConfig: &v1alpha1.VPCNetworkConfiguration{
+				Spec: v1alpha1.VPCNetworkConfigurationSpec{},
+			},
+			wantErr: "expected one VPC",
+		},
+		{
+			name: "automatically created VPC resolved",
+			networkConfig: &v1alpha1.VPCNetworkConfiguration{
+				Spec: v1alpha1.VPCNetworkConfigurationSpec{},
+			},
+			currentVPCs: []*model.Vpc{{Path: common.String(validPath)}},
+			wantPath:    validPath,
+		},
+		{
+			name: "multiple automatically created VPCs are ambiguous",
+			networkConfig: &v1alpha1.VPCNetworkConfiguration{
+				Spec: v1alpha1.VPCNetworkConfigurationSpec{},
+			},
+			currentVPCs: []*model.Vpc{{Path: common.String(validPath)}, {Path: common.String(validPath + "-other")}},
+			wantErr:     "expected one VPC",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			patches := gomonkey.ApplyMethod(reflect.TypeOf(service), "GetVPCNetworkConfigByNamespace",
+				func(_ *VPCService, _ string) (*v1alpha1.VPCNetworkConfiguration, error) {
+					return tt.networkConfig, tt.configErr
+				})
+			patches.ApplyMethod(reflect.TypeOf(service), "GetVPCFromNSXByPath",
+				func(_ *VPCService, _ string) (*model.Vpc, error) {
+					return tt.vpc, tt.vpcErr
+				})
+			patches.ApplyMethod(reflect.TypeOf(service), "GetCurrentVPCsByNamespace",
+				func(_ *VPCService, _ context.Context, _ string) []*model.Vpc {
+					return tt.currentVPCs
+				})
+			defer patches.Reset()
+
+			path, err := service.GetNamespaceVPCPath(t.Context(), "test-namespace")
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Empty(t, path)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantPath, path)
 		})
 	}
 }

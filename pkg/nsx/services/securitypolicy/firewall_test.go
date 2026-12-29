@@ -26,6 +26,7 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/legacy/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/config"
 	"github.com/vmware-tanzu/nsx-operator/pkg/mock"
+	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/vpc"
 	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
@@ -3039,6 +3040,104 @@ func Test_createOrUpdateVPCSecurityPolicyInDefaultProject(t *testing.T) {
 	}
 }
 
+// Test_createOrUpdateVPCSecurityPolicyUpgradeToNativeGroups covers the upgrade
+// transition of an existing SecurityPolicy in a non-default Project: the policy
+// is first reconciled with legacy Project-scoped selector groups and shares,
+// then reconciled again after native inventory groups are enabled. The old
+// Project-scoped groups and shares must be deleted from NSX and removed from
+// the stores, while the new Infra-scoped groups and shares are created.
+func Test_createOrUpdateVPCSecurityPolicyUpgradeToNativeGroups(t *testing.T) {
+	config.SetMixedModeStateForTest(false, true)
+	VPCInfo := make([]common.VPCResourceInfo, 1)
+	VPCInfo[0].OrgID = "default"
+	VPCInfo[0].ProjectID = "projectQuality"
+	VPCInfo[0].VPCID = "vpc1"
+
+	fakeService := fakeSecurityPolicyService()
+	fakeService.NSXConfig.EnableVPCNetwork = true
+	vpcWcpEnhance := true
+	fakeService.NSXConfig.NsxConfig = &config.NsxConfig{VpcWcpEnhance: &vpcWcpEnhance}
+	fakeService.NSXClient.Cluster = &nsx.Cluster{}
+	mockVPCService := mock.MockVPCServiceProvider{}
+	fakeService.vpcService = &mockVPCService
+
+	common.TagValueScopeSecurityPolicyName = common.TagScopeSecurityPolicyName
+	common.TagValueScopeSecurityPolicyUID = common.TagScopeSecurityPolicyUID
+	fakeService.setUpStore(common.TagValueScopeSecurityPolicyUID, false)
+
+	returnedPolicy := model.SecurityPolicy{
+		DisplayName: &spName,
+		Id:          &spID,
+		Tags:        vpcBasicTags,
+		Path:        ptr.To("/orgs/default/projects/projectQuality/vpcs/vpc1/security-policies/sp_uidA"),
+	}
+
+	// nativeGroupsEnabled simulates the NSX upgrade: native inventory groups are
+	// gated by NSXCheckVersion(NamespaceGroup) and the vpc_wcp_enhance opt-in.
+	nativeGroupsEnabled := false
+	patches := gomonkey.ApplyPrivateMethod(reflect.TypeOf(fakeService), "getVPCInfo",
+		func(s *SecurityPolicyService, spNameSpace string) (*common.VPCResourceInfo, error) {
+			return &VPCInfo[0], nil
+		})
+	defer patches.Reset()
+	patches.ApplyMethod(reflect.TypeOf(&fakeService.Service), "GetNamespaceUID",
+		func(s *common.Service, ns string) types.UID {
+			return types.UID(tagValueNSUID)
+		})
+	patches.ApplyMethod(reflect.TypeOf(fakeService.vpcService), "IsDefaultNSXProject",
+		func(_ *mock.MockVPCServiceProvider, orgID, projectID string) (bool, error) {
+			return false, nil
+		})
+	patches.ApplyMethod(reflect.TypeOf(fakeService.NSXClient), "NSXCheckVersion",
+		func(_ *nsx.Client, feature int) bool {
+			return nativeGroupsEnabled && feature == nsx.NamespaceGroup
+		})
+	// OrgRootClient.Patch is called once for the legacy reconcile, and twice for
+	// the native reconcile (policy update, then stale Project resources deletion).
+	// gomonkey panics when the sequence is exhausted, which also asserts the call count.
+	patches.ApplyMethodSeq(fakeService.NSXClient.OrgRootClient, "Patch", []gomonkey.OutputCell{
+		{Values: gomonkey.Params{nil}, Times: 1},
+		{Values: gomonkey.Params{nil}, Times: 1},
+		{Values: gomonkey.Params{nil}, Times: 1},
+	})
+	patches.ApplyMethodSeq(fakeService.NSXClient.InfraClient, "Patch", []gomonkey.OutputCell{
+		{Values: gomonkey.Params{nil}, Times: 1},
+	})
+	patches.ApplyMethodSeq(fakeService.NSXClient.VPCSecurityClient, "Get", []gomonkey.OutputCell{
+		{Values: gomonkey.Params{returnedPolicy, nil}, Times: 1},
+		{Values: gomonkey.Params{returnedPolicy, nil}, Times: 1},
+	})
+	patches.ApplyPrivateMethod(reflect.TypeOf(fakeService), "checkSecurityPolicyRealizationState",
+		func(s *SecurityPolicyService, sp *model.SecurityPolicy, spPath string) error {
+			return nil
+		})
+
+	// Phase 1: reconcile with legacy Project-scoped selector groups and shares.
+	err := fakeService.createOrUpdateVPCSecurityPolicy(spWithPodSelector.DeepCopy(), common.ResourceTypeSecurityPolicy)
+	require.NoError(t, err)
+	assert.Equal(t, 1, len(fakeService.securityPolicyStore.ListKeys()))
+	assert.Equal(t, 2, len(fakeService.ruleStore.ListKeys()))
+	assert.Equal(t, 2, len(fakeService.groupStore.ListKeys()))
+	assert.Equal(t, 2, len(fakeService.projectGroupStore.ListKeys()))
+	assert.Equal(t, 2, len(fakeService.projectShareStore.ListKeys()))
+	assert.Equal(t, 0, len(fakeService.infraGroupStore.ListKeys()))
+	assert.Equal(t, 0, len(fakeService.infraShareStore.ListKeys()))
+
+	// Phase 2: enable native inventory groups and reconcile the same policy.
+	// The old Project-scoped groups and shares must be cleaned up and replaced
+	// by Infra-scoped native groups and shares.
+	nativeGroupsEnabled = true
+	err = fakeService.createOrUpdateVPCSecurityPolicy(spWithPodSelector.DeepCopy(), common.ResourceTypeSecurityPolicy)
+	require.NoError(t, err)
+	assert.Equal(t, 1, len(fakeService.securityPolicyStore.ListKeys()))
+	assert.Equal(t, 2, len(fakeService.ruleStore.ListKeys()))
+	assert.Equal(t, 2, len(fakeService.groupStore.ListKeys()))
+	assert.Equal(t, 0, len(fakeService.projectGroupStore.ListKeys()))
+	assert.Equal(t, 0, len(fakeService.projectShareStore.ListKeys()))
+	assert.Equal(t, 2, len(fakeService.infraGroupStore.ListKeys()))
+	assert.Equal(t, 2, len(fakeService.infraShareStore.ListKeys()))
+}
+
 func Test_GetFinalSecurityPolicyResourceForT1(t *testing.T) {
 	config.SetMixedModeStateForTest(true, false)
 	fakeService := fakeSecurityPolicyService()
@@ -3109,7 +3208,7 @@ func Test_GetFinalSecurityPolicyResourceForT1(t *testing.T) {
 			var isChanged bool
 			var err error
 
-			if finalSecurityPolicy, finalGroups, finalShares, finalShareGroups, isChanged, err = fakeService.getFinalSecurityPolicyResource(tt.args.spObj, tt.args.createdFor, nil, false); (err != nil) != tt.wantErr {
+			if finalSecurityPolicy, finalGroups, finalShares, finalShareGroups, _, _, isChanged, err = fakeService.getFinalSecurityPolicyResource(tt.args.spObj, tt.args.createdFor, nil, false); (err != nil) != tt.wantErr {
 				t.Errorf("getFinalSecurityPolicyResource error = %v, wantErr %v", err, tt.wantErr)
 			}
 
@@ -3240,7 +3339,7 @@ func Test_GetFinalSecurityPolicyResourceForVPC(t *testing.T) {
 			var isChanged bool
 			var err error
 
-			if finalSecurityPolicy, finalGroups, finalShares, finalShareGroups, isChanged, err = fakeService.getFinalSecurityPolicyResource(tt.args.spObj, tt.args.createdFor, &VPCInfo[0], false); (err != nil) != tt.wantErr {
+			if finalSecurityPolicy, finalGroups, finalShares, finalShareGroups, _, _, isChanged, err = fakeService.getFinalSecurityPolicyResource(tt.args.spObj, tt.args.createdFor, &VPCInfo[0], false); (err != nil) != tt.wantErr {
 				t.Errorf("getFinalSecurityPolicyResource error = %v, wantErr %v", err, tt.wantErr)
 			}
 
@@ -3527,7 +3626,7 @@ func Test_GetFinalSecurityPolicyResourceFromNetworkPolicy(t *testing.T) {
 			convertSecurityPolicy, err := fakeService.convertNetworkPolicyToInternalSecurityPolicies(tt.npObj)
 			assert.Equal(t, nil, err)
 
-			if finalAllowSecurityPolicy, finalGroups, finalShares, finalShareGroups, isChanged, err = fakeService.getFinalSecurityPolicyResource(convertSecurityPolicy[0], common.ResourceTypeNetworkPolicy, &VPCInfo[0], false); (err != nil) != tt.wantErr {
+			if finalAllowSecurityPolicy, finalGroups, finalShares, finalShareGroups, _, _, isChanged, err = fakeService.getFinalSecurityPolicyResource(convertSecurityPolicy[0], common.ResourceTypeNetworkPolicy, &VPCInfo[0], false); (err != nil) != tt.wantErr {
 				t.Errorf("getFinalSecurityPolicyResource error = %v, wantErr %v", err, tt.wantErr)
 			}
 			assert.Equal(t, *tt.expAllowPolicy.Id, *finalAllowSecurityPolicy.Id)
@@ -3539,7 +3638,7 @@ func Test_GetFinalSecurityPolicyResourceFromNetworkPolicy(t *testing.T) {
 			assert.Equal(t, tt.wantAllowPolicyShareGroupStoreCount, len(finalShareGroups))
 			assert.ElementsMatch(t, tt.expAllowPolicy.Rules, finalAllowSecurityPolicy.Rules)
 
-			if finalIsolationSecurityPolicy, finalGroups, finalShares, finalShareGroups, isChanged, err = fakeService.getFinalSecurityPolicyResource(convertSecurityPolicy[1], common.ResourceTypeNetworkPolicy, &VPCInfo[0], false); (err != nil) != tt.wantErr {
+			if finalIsolationSecurityPolicy, finalGroups, finalShares, finalShareGroups, _, _, isChanged, err = fakeService.getFinalSecurityPolicyResource(convertSecurityPolicy[1], common.ResourceTypeNetworkPolicy, &VPCInfo[0], false); (err != nil) != tt.wantErr {
 				t.Errorf("getFinalSecurityPolicyResource error = %v, wantErr %v", err, tt.wantErr)
 			}
 			assert.Equal(t, *tt.expIsolationPolicy.Id, *finalIsolationSecurityPolicy.Id)

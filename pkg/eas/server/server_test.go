@@ -63,12 +63,13 @@ func TestNewEASServer(t *testing.T) {
 
 func TestReadOnlyResources(t *testing.T) {
 	resources := newTestEASServer(t).restStorage()
-	require.Len(t, resources, 10)
+	require.Len(t, resources, 11)
 	for _, tc := range []struct {
 		name    string
 		object  runtime.Object
 		canList bool
 	}{
+		{"subnetippools/ipallocations", &easv1alpha1.SubnetIPPoolAllocations{}, false},
 		{"vpcserviceprofiles", &easv1alpha1.VPCServiceProfile{}, true},
 		{"subnetstatuses", &easv1alpha1.SubnetStatus{}, true},
 		{"vpcipblockallocationstates", &easv1alpha1.VPCIPBlockAllocationState{}, false},

@@ -113,6 +113,8 @@ spec:
                           Each entry is either a single IP address (e.g. "192.168.1.5") or a
                           dash-separated range (e.g. "192.168.1.10-192.168.1.20"). Both IPv4 and
                           IPv6 entries may appear in a single list.
+                          For Subnets, new or changed pool ranges require a CIDR in spec.ipAddresses
+                          for each address family used by the ranges.
                           Example value: ["192.168.1.1", "192.168.1.3-192.168.1.100"]
                         items:
                           type: string
@@ -264,11 +266,6 @@ spec:
               rule: '!(has(self.advancedConfig) && has(self.advancedConfig.staticIPAllocation)
                 && has(self.advancedConfig.staticIPAllocation.poolRanges) && size(self.advancedConfig.staticIPAllocation.poolRanges)>0
                 && (!has(self.advancedConfig.staticIPAllocation.enabled) || self.advancedConfig.staticIPAllocation.enabled!=true))'
-            - message: ipAddresses is required when staticIPAllocation.poolRanges
-                is specified
-              rule: '!(has(self.advancedConfig) && has(self.advancedConfig.staticIPAllocation)
-                && has(self.advancedConfig.staticIPAllocation.poolRanges) && size(self.advancedConfig.staticIPAllocation.poolRanges)>0)
-                || has(self.ipAddresses) || (has(self.ipAddressType) && self.ipAddressType==''IPv6'')'
             - message: staticIPAllocation.poolRanges is not supported when Subnet
                 DHCP mode is DHCPRelay
               rule: '!(has(self.advancedConfig) && has(self.advancedConfig.staticIPAllocation)

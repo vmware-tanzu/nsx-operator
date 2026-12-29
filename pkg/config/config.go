@@ -52,8 +52,9 @@ type NSXOperatorConfig struct {
 	*K8sConfig
 	*VCConfig
 	*HAConfig
-	configCache configCache
-	LibMode     bool
+	configCache      configCache
+	LibMode          bool
+	CleanupStateFile string `ini:"-"`
 }
 
 func init() {
@@ -72,10 +73,7 @@ func (operatorConfig *NSXOperatorConfig) GetCACert() []byte {
 	ca := operatorConfig.configCache.nsxCA
 	if ca == nil {
 		ca = []byte{}
-		caFiles := operatorConfig.CaFile
-		if len(operatorConfig.LeafCertFile) > 0 {
-			caFiles = operatorConfig.LeafCertFile
-		}
+		caFiles := operatorConfig.CertificateFiles()
 		for _, caFile := range caFiles {
 			caCert, err := os.ReadFile(caFile)
 			if err != nil || len(caCert) == 0 {
@@ -96,13 +94,23 @@ type configCache struct {
 }
 
 type DefaultConfig struct {
-	Debug bool `ini:"debug"`
+	Debug         bool `ini:"debug"`
+	AntreaNSXOnly bool `ini:"antrea_nsx_only"`
 }
 
 type CoeConfig struct {
 	Cluster          string `ini:"cluster"`
 	EnableVPCNetwork bool   `ini:"enable_vpc_network"`
 	EnableSha        bool   `ini:"enable_sha"`
+	// EnableNetworkMigration opts into migration address allocation and shared-owner synchronization.
+	// It is read at startup and defaults to false.
+	EnableNetworkMigration bool `ini:"enable_network_migration"`
+}
+
+// NetworkMigrationEnabled reports whether migration support is explicitly enabled.
+// It is independent of the migration operator process and other VPC feature flags.
+func (operatorConfig *NSXOperatorConfig) NetworkMigrationEnabled() bool {
+	return operatorConfig != nil && operatorConfig.CoeConfig != nil && operatorConfig.EnableNetworkMigration
 }
 
 type NsxConfig struct {
@@ -133,8 +141,6 @@ type NsxConfig struct {
 	// VpcWcpEnhance controls StatefulSet pod SubnetPort behavior together with NSX version.
 	// When omitted (nil), treated as false; only an explicit true enables the enhancement path.
 	VpcWcpEnhance *bool `ini:"vpc_wcp_enhance"`
-	// RestoreVif controls whether SubnetPort vif should be restored during restore mode.
-	RestoreVif *bool `ini:"restore_vif"`
 	// TnIdCheckInterval is the interval in seconds to check TN ID for node.
 	TnIdCheckInterval int `ini:"tn_id_check_interval"`
 }
@@ -274,6 +280,7 @@ func LoadConfigFromFile() (*NSXOperatorConfig, error) {
 		return nil, err
 	}
 
+	configLog.Infof("Network migration support enabled: %t", nsxOperatorConfig.NetworkMigrationEnabled())
 	return nsxOperatorConfig, nil
 }
 
@@ -288,23 +295,39 @@ func NewNSXOperatorConfigFromFile() (*NSXOperatorConfig, error) {
 
 func NewNSXOpertorConfig() *NSXOperatorConfig {
 	defaultNSXOperatorConfig := &NSXOperatorConfig{
-		&DefaultConfig{},
-		&CoeConfig{EnableSha: true},
-		&NsxConfig{
+		DefaultConfig: &DefaultConfig{},
+		CoeConfig:     &CoeConfig{EnableSha: true},
+		NsxConfig: &NsxConfig{
 			InventoryBatchPeriod: 5,
 			InventoryBatchSize:   50,
 			TnIdCheckInterval:    300,
 		},
-		&K8sConfig{},
-		&VCConfig{},
-		&HAConfig{},
-		configCache{},
-		false,
+		K8sConfig: &K8sConfig{},
+		VCConfig:  &VCConfig{},
+		HAConfig:  &HAConfig{},
 	}
 	return defaultNSXOperatorConfig
 }
 
+func (operatorConfig *NSXOperatorConfig) IsAntreaNSXOnly() bool {
+	return operatorConfig != nil && operatorConfig.DefaultConfig != nil && operatorConfig.AntreaNSXOnly
+}
+
+func (operatorConfig *NSXOperatorConfig) applyAntreaNSXOnly() {
+	if !operatorConfig.IsAntreaNSXOnly() {
+		return
+	}
+	if operatorConfig.CoeConfig != nil {
+		operatorConfig.CoeConfig.EnableVPCNetwork = false
+	}
+	if operatorConfig.K8sConfig == nil {
+		operatorConfig.K8sConfig = &K8sConfig{}
+	}
+	operatorConfig.K8sConfig.EnableAntreaNSXInterworking = true
+}
+
 func (operatorConfig *NSXOperatorConfig) validate() error {
+	operatorConfig.applyAntreaNSXOnly()
 	if err := operatorConfig.CoeConfig.validate(); err != nil {
 		return err
 	}
@@ -378,7 +401,11 @@ func (vcConfig *VCConfig) validate() error {
 	// VCPassword, VCUser should be both empty or valid
 	if (len(vcConfig.VCPassword) > 0) != (len(vcConfig.VCUser) > 0) {
 		err := errors.New("invalid field " + "VCUser, VCPassword")
-		configLog.Info("Validate VcConfig failed VCUser %s VCPassword %s", vcConfig.VCUser, vcConfig.VCPassword)
+		if vcConfig.VCUser == "" {
+			configLog.Info("Validate VcConfig failed: VCUser is missing")
+		} else {
+			configLog.Info("Validate VcConfig failed: VCPassword is missing")
+		}
 		return err
 	}
 	return nil
@@ -395,6 +422,14 @@ func removeEmptyItem(source []string) []string {
 	return target
 }
 
+// CertificateFiles returns the preferred certificate inputs without changing the configuration.
+func (nsxConfig *NsxConfig) CertificateFiles() []string {
+	if len(nsxConfig.LeafCertFile) > 0 {
+		return nsxConfig.LeafCertFile
+	}
+	return nsxConfig.CaFile
+}
+
 func (nsxConfig *NsxConfig) validateCert() error {
 	if nsxConfig.Insecure {
 		return nil
@@ -404,13 +439,8 @@ func (nsxConfig *NsxConfig) validateCert() error {
 	nsxConfig.LeafCertFile = removeEmptyItem(nsxConfig.LeafCertFile)
 	mCount := len(nsxConfig.NsxApiManagers)
 	tpCount := len(nsxConfig.Thumbprint)
-	// Prefer LeafCertFile, otherwise fallback to CaFile
-	caCount := len(nsxConfig.CaFile)
-	ca := nsxConfig.CaFile
-	if len(nsxConfig.LeafCertFile) > 0 {
-		caCount = len(nsxConfig.LeafCertFile)
-		ca = nsxConfig.LeafCertFile
-	}
+	ca := nsxConfig.CertificateFiles()
+	caCount := len(ca)
 
 	// ca file has high priority than thumbprint
 	// ca file(thumbprint) == 1 or equal to manager count
@@ -476,15 +506,6 @@ func (k8sConfig *K8sConfig) PodV2Enabled() bool {
 		return false
 	}
 	return *k8sConfig.PodV2
-}
-
-// RestoreVifEnabled reports whether restoring SubnetPort vif is supported by config.
-// Missing or nil key defaults to false; only an explicit true enables.
-func (nsxConfig *NsxConfig) RestoreVifEnabled() bool {
-	if nsxConfig == nil || nsxConfig.RestoreVif == nil {
-		return false
-	}
-	return *nsxConfig.RestoreVif
 }
 
 func (nsxConfig *NsxConfig) validate(enableVPC bool) error {

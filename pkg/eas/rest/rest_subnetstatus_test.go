@@ -240,7 +240,7 @@ func TestSubnetStatusStorage_ConvertToTable(t *testing.T) {
 	table, err = r.ConvertToTable(context.Background(), &easv1alpha1.SubnetStatusList{}, nil)
 	require.NoError(t, err)
 	assert.Empty(t, table.Rows)
-	_, err = r.ConvertToTable(context.Background(), &easv1alpha1.SubnetIPPools{}, nil)
+	_, err = r.ConvertToTable(context.Background(), &easv1alpha1.SubnetIPPool{}, nil)
 	assert.ErrorContains(t, err, "unsupported type")
 }
 

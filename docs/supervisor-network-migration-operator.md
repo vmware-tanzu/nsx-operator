@@ -18,10 +18,11 @@ NCP Pod. It owns the cluster-scoped `migration.network.vmware.com/v1alpha1` reso
 Migration dispatch defaults to disabled. Disabled startup does not start
 transition controllers, watches, or leader election and does not probe API-server
 health, though valid local REST configuration is still required. Enabling
-`--enable-network-migration` starts dispatch and its independent lease; it does
-not implement the vCenter FSS/HTTP authorization gate. Startup does not contact
-NSX. `HasVPCNamespaces()` is not a valid startup prerequisite because a VDS
-Supervisor may not yet have VPC namespaces.
+`--enable-network-migration` initializes authenticated vCenter and NSX clients
+and starts dispatch with its independent lease. The vCenter FSS/HTTP
+authorization gate remains outside the migration manager. `HasVPCNamespaces()`
+is not a valid startup prerequisite because a VDS Supervisor may not yet have
+VPC namespaces.
 
 Both CRDs accept `Evaluate` and `Execute`. Namespace batches also accept
 `Rollback` and `Commit`; infrastructure accepts `Finalize` and rejects
@@ -350,6 +351,47 @@ but no source-network writes. Tests cover the live govmomi simulator, Kubernetes
 inventory reads, validation failures, both CR status writers, stale snapshots,
 missing-input recovery, and preservation of unrelated status.
 
+## WBS 1.2.2 infrastructure Evaluate
+
+`infrastructure.EvaluateHandler` discovers the CPVM primary workload network
+from each Supervisor-enabled cluster and the default workload networks for
+Kubernetes Namespaces labelled `managedBy: vSphere-AppPlatform`. Other
+Namespaces are skipped. It maps vCenter network IDs to all their DVPGs across
+the Supervisor's clusters and then to Net Operator VDNs. User-provided CR inputs
+do not define discovery scope.
+
+Before Evaluate can succeed, the handler submits every discovered DVPG on one
+VDS together in a single NSX `DvpgToSubnetWorkflow` validation request. It
+reports unsupported DVPGs as problems, partial compatibility and warnings as
+warnings, and resumes an in-progress validation using a deterministic workflow
+ID. Evaluate checks DVPG compatibility even when DHCP inputs are missing and
+reports those inputs through the shared inspection status contract. The handler also applies the Supervisor LB SNAT policy and uses a
+stable Net Operator `IPAddressAllocation` request so retries reuse one source
+address; the single ControlPlane transition owns that allocation.
+
+The handler and its WCP, NSX validation, and SNAT adapters have unit coverage.
+With migration enabled, the manager registers the ControlPlane Evaluate handler.
+The handler authenticates to vCenter and NSX on demand during reconciliation.
+It reads the Supervisor ID from `[coe].cluster` in `nsx-ncp-config` unless an
+override is supplied, then verifies the ID against vCenter. Evaluate uses
+`spec.nsxProjectID` when set and the NSX `default` project when omitted, matching
+the infrastructure prerequisite checks.
+
+The controller records validation workflow IDs before creating them and retains
+the workflows while Evaluate waits for DHCP inputs. It removes recorded
+workflows after persisting a successful Evaluate or when the Evaluate request
+changes or is deleted. Failed DVPG validation waits for a new generation or a
+change to the `migration.network.vmware.com/retry-evaluate` annotation with a
+new nonempty value. An explicit retry removes the failed validation workflows
+before starting new ones.
+
+Cleanup after success or a superseded request removes unaccepted source
+allocations. Cleanup preserves the accepted allocation because it can back the
+migrated load balancer. The handler releases failed allocation requests before
+retrying. When the FLB VIP ranges constrain allocation, it records its probe
+position and releases each rejected allocation before continuing. After a full
+scan finds no free address, the next retry starts a new scan.
+
 ## Design contract
 
 The reviewed API uses `migration.network.vmware.com/v1alpha1` and
@@ -506,8 +548,9 @@ before execution as the race backstop. This is not a durable global lock.
 
 The webhook requires a new transition to start with Evaluate. Unchanged Execute,
 Rollback, Commit and Finalize requests remain retryable. Namespace Rollback may
-be requested only for a current checkpointed Execute before the irreversible
-Commit boundary. Inputs reopen only after successful whole-batch Rollback. The
+be requested after a checkpointed Execute, including while Commit is queued or
+in preflight. A persisted irreversible Commit checkpoint closes Rollback.
+Inputs reopen after successful whole-batch Rollback. The
 transition webhook rejects deletion while an action is unresolved and performs a
 best-effort cross-CR Execute check. Namespace lifecycle protection is described
 below. Workload admission has a separate fail-closed baseline, while its controller
@@ -523,22 +566,37 @@ override these settings. The server is available on every configured Pod,
 including non-leaders, and the readiness check waits for it to start.
 
 The configuration also installs a `SupervisorNamespace` lifecycle validator for
-`iaas.vmware.com/v1alpha1` and `v1alpha2`. During Stage 1, implicit and
-explicit VDS creation is allowed, while an explicit VPC provider or
-`spec.vpcNetworkConfig` is rejected because VPC is not ready yet.
-After the control-plane transition reaches `InfraTransitionComplete` or
-`Finalized`, creation is rejected when the object explicitly selects VDS or has
-non-empty VDS network/portgroup fields. If provider selection is omitted, the
-Supervisor Namespace API defaults the new namespace to VPC.
+`iaas.vmware.com/v1alpha1` and `v1alpha2`. During Stage 1, new namespaces use VDS;
+an explicit VPC configuration is rejected because VPC is not ready yet. After
+the control-plane transition reaches `InfraTransitionComplete` or `Finalized`,
+new namespaces use VPC and an explicit VDS configuration is rejected. If the
+request omits provider configuration, Supervisor applies the default for the
+current stage: VDS during Stage 1 and VPC during coexistence.
 
-For namespaces named in an unresolved `NamespaceNetworkTransition`, create,
-delete and user updates are rejected. The shared NCP Pod identity
+Namespace lifetime protection starts when a `NamespaceNetworkTransition` names
+its immutable members, including during Evaluate. The lifecycle webhook rejects
+CREATE and DELETE for both Kubernetes `Namespace` and `SupervisorNamespace`
+objects until that batch has a current successful Commit checkpoint with
+`phase: Committed` and `irreversibleAction: Commit`. Completed Execute and even
+successful Rollback retain this protection because the same NNT can still operate
+on its members. Delete an abandoned, safely closed NNT to release its members.
+Committed NNTs can remain for audit without blocking namespace deletion or
+same-name creation, and their irreversible checkpoint forbids Evaluate, Execute
+or Rollback from being requested again.
+
+Workload write protection has a separate lifetime: it ends after verified
+cutover or whole-batch restoration, so retaining namespace deletion protection
+does not freeze normal Pod, VM or Service operation after Execute completes.
+For namespaces in an unresolved cutover, user provider updates are rejected.
+The shared NCP Pod identity
 `system:serviceaccount:<operator-namespace>:ncp-svc-account` may change only
-`spec.vpcNetworkConfig`, and only while the matching Execute or Rollback
+`spec.networking.vpcNetworkConfig`, and only while the matching Execute or Rollback
 checkpoint is Running or Failed. Protection is derived from the transition's
 namespace list, requested action and durable status; API read failures and
-multiple active transitions fail closed. Protection ends only after a current,
-successful Completed/Committed or whole-batch RolledBack checkpoint.
+multiple active transitions fail closed. The provider-write restriction ends
+after a current successful Completed/Committed or whole-batch RolledBack checkpoint.
+
+Namespace members are checked live before each registered action. Lifecycle admission protects members from normal deletion and recreation while the transition is retained. These checks do not detect replacements after admission is bypassed, and concurrent admission requests are not atomic; Execute integration must settle requests admitted before protection began.
 
 `build/yaml/migration/admission/` supplies a Service and a cert-manager Issuer
 and Certificate. Its kustomization intentionally excludes both validating
@@ -574,14 +632,28 @@ still call it. During Stage 1, a workload is in scope when its namespace is a
 system namespace identified by the existing WCP T1 or shared-VPC namespace
 markers and the `ControlPlaneNetworkTransition` has an unresolved Execute.
 This guard does not inspect or change `SupervisorNamespace.spec.networking`;
-the `vsphereNetworkConfig` to `vpcNetworkConfig` handoff belongs to WBS 1.4.6.
+the `spec.networking.vsphereNetworkConfig` to
+`spec.networking.vpcNetworkConfig` handoff belongs to WBS 1.4.11.
 During Stage 2, a workload is in scope when its namespace is listed in an
 unresolved `NamespaceNetworkTransition`. In either scope, users cannot create,
-update or delete protected workloads. Updates are allowed only for configured
-controller identities and only after the matching Execute checkpoint is
-Running or Failed; RBAC governs resource and verb access. The webhook does not
-maintain a controller-to-field diff matrix. The namespace lifecycle guard
-retains its specific NCP-only ownership rule for `spec.vpcNetworkConfig`.
+update or delete protected workloads. The workload webhook denies create and
+delete in the protected scope. With a current Running or Failed Execute
+checkpoint (or namespace Rollback checkpoint), the handler permits Net Operator
+to update a VM's transition annotation and `networkInterfaces` only when a
+trusted expected-state resolver is configured and the requested values match.
+The manager registers a resolver that returns no expected state until the
+cutover integration provides a trusted source. Protected VM updates therefore
+remain denied. Integrate the trusted state source before installing the opt-in
+workload webhook for cutover. Other
+workload fields and controller writes remain denied pending confirmation of the
+required operations with their owners. This provisional allowlist can block
+cutover or recovery until those integrations are confirmed. It does not verify
+the workload UID against a recorded migration inventory. RBAC also governs
+resource and verb access. Confirm the actual controller identities in the target Supervisor
+deployment before enabling the webhook; an unlisted identity is subject to
+fail-closed admission. The namespace lifecycle guard
+retains its specific NCP-only ownership rule for
+`spec.networking.vpcNetworkConfig`.
 
 The fixed workload controller identities observed on TB1 are NCP
 (`vmware-system-nsx:ncp-svc-account`), Net Operator
@@ -590,9 +662,8 @@ The fixed workload controller identities observed on TB1 are NCP
 (`vmware-system-ako:vmware-system-ako-controller-manager`). WBS 1.6.2 does not
 require these identities to be configurable or checked during startup.
 **TODO:** Confirm whether Spherelet's `system:node:*` identity needs main-resource
-updates during migration and whether the current controller list matches the
-required write paths. Keep identities fixed while the package identity contract
-remains stable. The workload webhook configuration remains opt-in and must be
+updates during migration and whether the controller list matches the required
+write paths. The workload webhook configuration remains opt-in and must be
 installed before enabling migration handlers. The Execute inventory barrier and
 cutover handlers must reconcile requests admitted before protection took effect.
 Status subresources are outside this webhook; downstream packaging must verify
@@ -622,11 +693,40 @@ Keep source identities/backing available through existing child/workflow lifecyc
 contracts until no longer needed. If required historical identity or rollback state
 cannot be reconstructed, stop with the specific missing-contract diagnostic.
 
-The transition admission webhook checks both CR kinds before accepting Execute,
-but a list-before-write check cannot guarantee exclusivity for simultaneous
-requests. The 1.4.9 dispatch path must re-read live transition state as the race
-backstop. Failed or incomplete Namespace Execute/Rollback keeps namespace
-lifecycle protection active; changing phase or action alone does not release it.
+One unresolved Namespace migration batch can own the Supervisor's Execute
+slot. Other Namespace batches may Evaluate. The controller reads live status
+under the reconcile lock and persists the Execute checkpoint before external
+writes. Ownership survives successful Execute, failures, retries and restarts.
+Release the slot after a successful Commit with its irreversible checkpoint
+or a verified whole-batch Rollback with `rollbackComplete`. Evaluate after a
+verified rollback preserves the restored baseline.
+
+WBS 1.4.4 deduplicates approved DVPGs across the owning batch. A later batch
+verifies reusable backing after Commit or rediscovers backing after Rollback.
+Production registration of the VDN mapping preparer depends on the WBS 1.4.9
+namespace Execute integration.
+WBS 1.4.5 checks live source and staging reservations for the owning batch
+before its provider switch. Net Operator continues staging eligible source
+addresses during coexistence. Production registration of the reservation gate
+depends on the WBS 1.4.9 live preparation reader and workload cutover handler.
+
+For WBS 1.4.11, the preparation reader supplies each namespace's verified
+existing VPC and shared Subnets. After staging checks pass, Execute verifies the
+retained VDS Networks against the SupervisorNamespace source configuration and
+persists the `NamespaceSourceValidated` condition for the Execute generation. A
+later reconciliation switches the `SupervisorNamespace` with a
+resource-version-checked patch. Retry and Rollback require that checkpoint before
+accepting VPC intent as part of the batch. Namespace Operator and Net Operator publish
+the downstream configuration. The migration handler verifies the shared LB VPC
+and both `NetworkSettings` provider fields before handing off to workload cutover.
+The configuration step of Rollback reconstructs VDS intent from the retained
+namespace Network CRs after source attachments and address ownership have been
+restored. Before changing VPC intent, it checks that the live VPC and Subnets
+match the approved Execute targets, then waits for the effective VDS provider
+pair. The Rollback integration must provide the approved targets on every retry.
+Net Operator must
+retain the complete original VDS Network set, provider references and default
+label through Commit or verified Rollback.
 
 Admission webhooks validate requests before Kubernetes accepts them: the
 transition and namespace lifecycle guards are wired for WBS 1.1.4. The workload
@@ -702,6 +802,12 @@ patch, not a standalone Deployment. The packaging owner must:
    new container. The TB1 NCP Deployment uses `ncp-svc-account`; the migration
    container shares that Pod identity. Match both bindings to the ServiceAccount
    configured on the downstream NCP Deployment.
+   Once `vmware-system-net-staging` exists, install `build/yaml/migration/rbac-staging`
+   before running the staging share and reservation steps. Its RoleBinding uses
+   the same ServiceAccount and scopes the staging inventory reads to that namespace.
+   Create its `SupervisorNamespace` with VPC networking configured. WBS 1.4.4
+   appends converted Subnet paths to `spec.networking.vpcNetworkConfig.sharedSubnets`
+   and publishes the `VDNSubnetLink` after NSX Operator reflects the ready Subnet.
 2. Merge the container patch into the actual NCP Pod template and replace its
    image placeholder with the pinned image containing the migration binary.
 3. Mount the existing NSX operator config at `/etc/nsx-operator/nsxop.ini`, along
@@ -762,6 +868,32 @@ The following source topologies are also outside the migration scope:
 - VDS networks with private VLAN type are not eligible for migration.
 - A Supervisor using VDS networks with SR-IOV cannot be migrated because NSX
   VPC does not support SR-IOV.
+
+## WBS 1.2.1: Infrastructure start prerequisites
+
+Before infrastructure actions run, the service resolves the selected existing
+NSX Project. An omitted `spec.nsxProjectID` selects the `default` Project.
+Evaluate can inspect a VDS Supervisor before VPC provider registration and NCP
+deployment. Execute and Finalize also require the platform-published VPC provider
+and a ready `nsx-operator` container in `vmware-system-nsx`.
+
+The resolved Project path is recorded in `status.targetNSXProjectPath` and
+rechecked on retries. Once an action checkpoint or infrastructure resource is
+recorded, a different Project is rejected. The service reports failures through
+`InfrastructurePrerequisitesReady` and blocks dispatch so the action can retry
+after prerequisites are restored. Existing transition status and observed
+Kubernetes/NSX resources remain the recovery source; this work adds no journal or
+checkpoint object.
+
+The provider check reads the typed
+`WorkloadNetworkConfiguration/default` and requires one ready VPC provider
+configured for the selected Project. NCP readiness requires one active Pod with
+label `nsx-operator-role=master` and a running, ready `nsx-operator` container.
+Provider registration remains the platform/net-operator's responsibility. Tests
+cover provider and NCP readiness, Project selection and immutability, retry
+behavior, and preservation of status when lookups fail. This work does not
+implement concrete action handlers or prove end-to-end reuse of conversion
+workflows, target containers, or IP allocations.
 
 ## WBS 1.4.1: NSX workflow SDK client
 

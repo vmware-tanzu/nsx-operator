@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1740,6 +1741,47 @@ func TestRefreshDNSZone_RecordLifecycle(t *testing.T) {
 	}
 }
 
+func TestDeleteContributionsOnly(t *testing.T) {
+	ctx := context.Background()
+	store := BuildDNSRecordStore()
+	env := newTestDNSRecordService(t, store)
+	primary := &ResourceRef{Kind: ResourceKindHTTPRoute, Object: &metav1.ObjectMeta{Namespace: "ns", Name: "primary"}}
+	contributor := &ResourceRef{Kind: ResourceKindHTTPRoute, Object: &metav1.ObjectMeta{Namespace: "ns", Name: "contributor"}}
+	row := *NewEndpointRow(extdns.NewEndpoint("shared.example.com", "A", "192.0.2.1"), testDNSZonePathOld, "shared")
+	row.contributingOwnerKeys = []string{ownerNNIndexKeyForResourceRef(contributor)}
+	rec, err := env.BuildDnsRecord(primary, row)
+	require.NoError(t, err)
+	require.NoError(t, store.Apply([]*model.DnsRecord{rec}))
+	ownedRow := *NewEndpointRow(extdns.NewEndpoint("owned.example.com", "A", "192.0.2.2"), testDNSZonePathOld, "owned")
+	owned, err := env.BuildDnsRecord(contributor, ownedRow)
+	require.NoError(t, err)
+	require.NoError(t, store.Apply([]*model.DnsRecord{owned}))
+	require.True(t, env.ListRecordContributors()[ResourceKindHTTPRoute].Has(types.NamespacedName{Namespace: "ns", Name: "contributor"}))
+	updated, changed, err := recordAfterContributingRemoval(rec, ownerNNIndexKeyForResourceRef(contributor))
+	require.NoError(t, err)
+	require.True(t, changed)
+	env.bodies[*rec.Id] = updated
+	changed, err = env.DeleteContributionsByOwnerNN(ctx, ResourceKindHTTPRoute, "ns", "contributor")
+	require.NoError(t, err)
+	require.True(t, changed)
+	got := store.GetByKey(recordStoreKey(row.zonePath, row.nsxRecordName, extdns.RecordTypeA))
+	require.NotNil(t, got)
+	require.Equal(t, ownerNNIndexKeyForResourceRef(primary), getDNSRecordOwnerNamespacedName(got))
+	require.Empty(t, parseContributingOwnersFromRecord(got))
+	require.Empty(t, env.ListRecordContributors())
+	require.NotNil(t, store.GetByKey(recordStoreKey(ownedRow.zonePath, ownedRow.nsxRecordName, extdns.RecordTypeA)))
+
+	// A subsequent reconcile by a recreated contributor restores the shared ownership.
+	env.bodies[*rec.Id] = rec
+	reconciledRow := *NewEndpointRow(extdns.NewEndpoint("shared.example.com", "A", "192.0.2.1"), testDNSZonePathOld, "shared")
+	changed, err = env.CreateOrUpdateRecords(ctx, NewOwnerScopedAggregatedRouteDNS(contributor, []EndpointRow{reconciledRow}))
+	require.NoError(t, err)
+	require.True(t, changed)
+	got = store.GetByKey(recordStoreKey(row.zonePath, row.nsxRecordName, extdns.RecordTypeA))
+	require.Equal(t, ownerNNIndexKeyForResourceRef(primary), getDNSRecordOwnerNamespacedName(got))
+	require.Equal(t, []string{ownerNNIndexKeyForResourceRef(contributor)}, parseContributingOwnersFromRecord(got))
+}
+
 func TestCreateOrUpdateRecords_ConflictDoesNotBlockCleanup(t *testing.T) {
 	ctx := context.Background()
 	store := BuildDNSRecordStore()
@@ -1917,7 +1959,7 @@ func TestMixedBatchChecksUnchangedRecordFQDN(t *testing.T) {
 	var mismatch *DNSZoneMismatchError
 	require.True(t, changed)
 	require.ErrorAs(t, err, &mismatch)
-	require.Equal(t, testDNSZonePathZ, <-notifications)
+	require.Equal(t, testDNSZonePathZ, waitDNSResult(t, notifications, "zone mismatch notification"))
 
 	rowB := *NewEndpointRow(extdns.NewEndpoint("b.stable.example", extdns.RecordTypeA, "192.0.2.2"), testDNSZonePathT, "b")
 	next := NewOwnerScopedAggregatedRouteDNS(owner, []EndpointRow{rowA, rowB})
@@ -1927,7 +1969,7 @@ func TestMixedBatchChecksUnchangedRecordFQDN(t *testing.T) {
 	changed, err = env.CreateOrUpdateRecords(ctx, next)
 	require.False(t, changed)
 	require.ErrorAs(t, err, &mismatch)
-	require.Equal(t, testDNSZonePathZ, <-notifications)
+	require.Equal(t, testDNSZonePathZ, waitDNSResult(t, notifications, "retry zone mismatch notification"))
 	require.Equal(t, "a.new.example", *env.DNSRecordStore.GetByKey(pathA).Fqdn)
 	_, pathB, _ := getRecordIDAndPathAndType("b", extdns.RecordTypeA, testDNSZonePathT)
 	require.Nil(t, env.DNSRecordStore.GetByKey(pathB))
@@ -1994,6 +2036,8 @@ func TestStaleBatchWaitingForZoneRefresh(t *testing.T) {
 	zc := dnszonemocks.NewMockZonesClient(gomock.NewController(t))
 	env.NSXClient.DnsZoneClient = zc
 	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
 	zc.EXPECT().Get("org1", "proj1", "ds1", "zone-z").DoAndReturn(func(_, _, _, _ string) (model.DnsZone, error) {
 		close(started)
 		<-release
@@ -2001,21 +2045,24 @@ func TestStaleBatchWaitingForZoneRefresh(t *testing.T) {
 	})
 	refreshDone, writeDone := make(chan error, 1), make(chan error, 1)
 	go func() { _, err := env.RefreshDNSZone(testDNSZonePathZ, false); refreshDone <- err }()
-	<-started
+	waitDNSResult(t, started, "zone refresh to start")
+	writeStarted := make(chan struct{})
 	go func() {
+		close(writeStarted)
 		_, err := env.CreateOrUpdateRecords(context.Background(), NewOwnerScopedAggregatedRouteDNS(owner, rows))
 		writeDone <- err
 	}()
+	waitDNSResult(t, writeStarted, "record update to start")
 	select {
 	case err := <-writeDone:
-		close(release)
-		<-refreshDone
+		releaseOnce.Do(func() { close(release) })
+		waitDNSResult(t, refreshDone, "zone refresh to finish")
 		t.Fatalf("batch did not wait for zone refresh: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
-	close(release)
-	require.NoError(t, <-refreshDone)
-	require.ErrorContains(t, <-writeDone, "changed after endpoint validation")
+	releaseOnce.Do(func() { close(release) })
+	require.NoError(t, waitDNSResult(t, refreshDone, "zone refresh to finish"))
+	require.ErrorContains(t, waitDNSResult(t, writeDone, "record update to finish"), "changed after endpoint validation")
 	require.Empty(t, env.DNSRecordStore.ListDNSRecords())
 }
 

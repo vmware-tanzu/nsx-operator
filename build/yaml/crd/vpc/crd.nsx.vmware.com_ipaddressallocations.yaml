@@ -141,8 +141,8 @@ spec:
               rule: '!has(oldSelf.allocationIPs) || has(self.allocationIPs)'
             - message: ipv6AllocationPrefixLength is required once set
               rule: '!has(oldSelf.ipv6AllocationPrefixLength) || has(self.ipv6AllocationPrefixLength)'
-            - message: usedFor is required once set
-              rule: '!has(oldSelf.usedFor) || has(self.usedFor)'
+            - message: usedFor cannot be added or removed after creation
+              rule: has(self.usedFor) == has(oldSelf.usedFor)
             - message: ipBlockName is required once set
               rule: '!has(oldSelf.ipBlockName) || has(self.ipBlockName)'
             - message: allocationSize can only be set when ipAddressType is IPv4

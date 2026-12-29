@@ -10,11 +10,14 @@ import (
 
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	admissionv1 "k8s.io/api/admission/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
@@ -24,6 +27,83 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
 	"github.com/vmware-tanzu/nsx-operator/test/unittests"
 )
+
+func TestSubnetValidator_PoolRangeFamilies(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+	validator := &SubnetValidator{
+		Client:  fake.NewClientBuilder().WithScheme(scheme).Build(),
+		decoder: admission.NewDecoder(scheme),
+	}
+	const (
+		ipv4CIDR = "192.0.2.0/24"
+		ipv6CIDR = "2001:db8::/64"
+		ipv4Pool = "192.0.2.10-192.0.2.20"
+		ipv6Pool = " 2001:db8::10 - 2001:db8::20 "
+	)
+	newSubnet := func(ipType v1alpha1.IPAddressType, cidrs []string, ranges ...string) *v1alpha1.Subnet {
+		enabled := true
+		return &v1alpha1.Subnet{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-subnet", Namespace: "test-ns"},
+			Spec: v1alpha1.SubnetSpec{
+				IPAddressType: ipType,
+				IPAddresses:   cidrs,
+				AdvancedConfig: v1alpha1.SubnetAdvancedConfig{
+					StaticIPAllocation: v1alpha1.StaticIPAllocation{Enabled: &enabled, PoolRanges: ranges},
+				},
+			},
+		}
+	}
+	allocatedIPv6 := newSubnet(v1alpha1.IPAddressTypeIPv6, nil)
+	allocatedIPv6.Status.NetworkAddresses = []string{ipv6CIDR}
+	legacyIPv6Pool := newSubnet(v1alpha1.IPAddressTypeIPv6, nil, ipv6Pool)
+	legacyIPv6Pool.Status = allocatedIPv6.Status
+	legacyDualStackPool := newSubnet(v1alpha1.IPAddressTypeIPv4IPv6, nil, ipv6Pool)
+	const missingCIDR = "spec.ipAddresses must specify a subnet CIDR"
+	tests := []struct {
+		name   string
+		new    *v1alpha1.Subnet
+		old    *v1alpha1.Subnet
+		denial string
+	}{
+		{name: "auto allocated IPv6 without pools", new: allocatedIPv6},
+		{name: "IPv6 pool without explicit CIDR despite submitted status", new: legacyIPv6Pool, denial: missingCIDR},
+		{name: "empty CIDR entry", new: newSubnet(v1alpha1.IPAddressTypeIPv6, []string{""}, ipv6Pool), denial: missingCIDR},
+		{name: "IPv6 CIDR with IPv6 pool", new: newSubnet(v1alpha1.IPAddressTypeIPv6, []string{ipv6CIDR}, ipv6Pool)},
+		{name: "both families with CIDRs", new: newSubnet(v1alpha1.IPAddressTypeIPv4IPv6, []string{ipv6CIDR, ipv4CIDR}, ipv6Pool, ipv4Pool)},
+		{name: "IPv6 pool with IPv4 CIDR only", new: newSubnet(v1alpha1.IPAddressTypeIPv4IPv6, []string{ipv4CIDR}, ipv6Pool), denial: "requires an IPv6 CIDR"},
+		{name: "IPv4 pool with IPv6 CIDR only", new: newSubnet(v1alpha1.IPAddressTypeIPv4IPv6, []string{ipv6CIDR}, ipv4Pool), denial: "requires an IPv4 CIDR"},
+		{name: "IPv6 pool with automatic IPv4", new: newSubnet(v1alpha1.IPAddressTypeIPv4IPv6, []string{ipv6CIDR}, ipv6Pool)},
+		{name: "default IPv4 family and single address", new: newSubnet("", []string{ipv4CIDR}, "192.0.2.10")},
+		{name: "add an IPv6 pool without an explicit CIDR after allocation", new: legacyIPv6Pool, old: allocatedIPv6, denial: missingCIDR},
+		{name: "preserve IPv6 pool when converting to dual-stack with automatic IPv4", new: legacyDualStackPool, old: legacyIPv6Pool},
+		{name: "preserve IPv6 pool when converting to dual-stack with explicit IPv4", new: newSubnet(v1alpha1.IPAddressTypeIPv4IPv6, []string{ipv4CIDR}, ipv6Pool), old: legacyIPv6Pool},
+		{name: "reject a new range during conversion without CIDRs", new: newSubnet(v1alpha1.IPAddressTypeIPv4IPv6, nil, ipv6Pool, ipv4Pool), old: legacyIPv6Pool, denial: missingCIDR},
+		{name: "remove the legacy pool", new: allocatedIPv6, old: legacyIPv6Pool},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			newRaw, err := json.Marshal(tt.new)
+			require.NoError(t, err)
+			request := admission.Request{}
+			request.Operation = admissionv1.Create
+			request.Object.Raw = newRaw
+			if tt.old != nil {
+				oldRaw, err := json.Marshal(tt.old)
+				require.NoError(t, err)
+				request.Operation = admissionv1.Update
+				request.OldObject.Raw = oldRaw
+			}
+			response := validator.Handle(context.Background(), request)
+			if tt.denial == "" {
+				require.True(t, response.Allowed, "%+v", response.Result)
+			} else {
+				require.False(t, response.Allowed)
+				require.Contains(t, response.Result.Message, tt.denial)
+			}
+		})
+	}
+}
 
 func TestSubnetValidator_Handle(t *testing.T) {
 	mockCtl := gomock.NewController(t)

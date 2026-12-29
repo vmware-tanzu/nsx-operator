@@ -25,6 +25,7 @@ import (
 	infra_ip_blocks "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/ip_blocks"
 	infra_segments "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/segments"
 	segment_ports "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/segments/ports"
+	infra_shares "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/shares"
 
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/domains"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/domains/security_policies"
@@ -151,6 +152,7 @@ type Client struct {
 	TransitGatewayAttachmentClient     transit_gateways.AttachmentsClient
 	TransitGatewayStateClient          transit_gateways.StateClient
 	ShareClient                        infra.SharesClient
+	SharedResourceClient               infra_shares.ResourcesClient
 	LbAppProfileClient                 infra.LbAppProfilesClient
 	LbPersistenceProfilesClient        infra.LbPersistenceProfilesClient
 	LbMonitorProfilesClient            infra.LbMonitorProfilesClient
@@ -245,7 +247,8 @@ func NewClient(cf *config.NSXOperatorConfig) (*Client, error) {
 	if cf.HttpTimeout > 0 {
 		defaultHttpTimeout = cf.HttpTimeout
 	}
-	c := NewConfig(strings.Join(cf.NsxApiManagers, ","), cf.NsxApiUser, cf.NsxApiPassword, cf.CaFile, 10, 3, defaultHttpTimeout, 20, true, true, true,
+	isLeafCert := len(cf.LeafCertFile) > 0
+	c := NewConfig(strings.Join(cf.NsxApiManagers, ","), cf.NsxApiUser, cf.NsxApiPassword, cf.CertificateFiles(), isLeafCert, 10, 3, defaultHttpTimeout, 20, cf.Insecure, true, true,
 		ratelimiter.AIMD, cf.GetTokenProvider(), nil, cf.Thumbprint)
 	c.EnvoyHost = cf.EnvoyHost
 	c.EnvoyPort = cf.EnvoyPort
@@ -385,6 +388,8 @@ func NewClient(cf *config.NSXOperatorConfig) (*Client, error) {
 		ProjectIpv6NdraProfileClient:       projectIpv6NdraProfileClient,
 		IPBlockClient:                      ipBlockClient,
 		InfraIPBlockClient:                 infraIPBlockClient,
+		ShareClient:                        infra.NewSharesClient(connector),
+		SharedResourceClient:               infra_shares.NewResourcesClient(connector),
 		StaticRouteClient:                  staticRouteClient,
 		NATRuleClient:                      natRulesClient,
 		VpcGroupClient:                     vpcGroupClient,

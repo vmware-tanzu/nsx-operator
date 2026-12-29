@@ -45,7 +45,7 @@ type SubnetServiceProvider interface {
 
 type SubnetPortServiceProvider interface {
 	GetPortsOfSubnet(subnetPath string) (ports []*model.VpcSubnetPort)
-	AllocatePortFromSubnet(subnet *model.VpcSubnet, sharedSubnet bool, interfaceIPType v1alpha1.IPAddressType, staticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding) (bool, error)
+	AllocatePortFromSubnet(subnet *model.VpcSubnet, sharedSubnet bool, interfaceIPType v1alpha1.IPAddressType, staticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding, portUID ...types.UID) (bool, error)
 	ReleasePortInSubnet(path string, interfaceIPType v1alpha1.IPAddressType, staticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding)
 	IsEmptySubnet(path string) bool
 	DeletePortCount(path string)
@@ -55,6 +55,12 @@ type SubnetPortServiceProvider interface {
 
 type NodeServiceReader interface {
 	GetNodeByName(nodeName string) []*model.HostTransportNode
+}
+
+// NodeServiceResolver extends cache-only readers with on-demand discovery.
+// A nil result without an error denotes absence in a complete inventory.
+type NodeServiceResolver interface {
+	ResolveNodeByName(nodeName string) (*model.HostTransportNode, error)
 }
 
 type IPBlocksInfoServiceProvider interface {

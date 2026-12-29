@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,7 +17,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apimachineryruntime "k8s.io/apimachinery/pkg/runtime"
@@ -31,6 +34,91 @@ import (
 	extann "github.com/vmware-tanzu/nsx-operator/pkg/third_party/externaldns/annotations"
 	extdns "github.com/vmware-tanzu/nsx-operator/pkg/third_party/externaldns/endpoint"
 )
+
+func TestGatewaySkipTransitionRestoresGatewayAndRouteDNS(t *testing.T) {
+	for _, newValue := range []string{"false", ""} {
+		t.Run(fmt.Sprintf("true to %q", newValue), func(t *testing.T) {
+			ctx := context.Background()
+			host := gatewayv1.Hostname("route.example.com")
+			gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "gw", Annotations: map[string]string{extann.HostnameKey: "direct.example.com", servicecommon.AnnotationsDNSSkip: "true"}},
+				Spec:   gatewayv1.GatewaySpec{GatewayClassName: "istio", Listeners: []gatewayv1.Listener{{Name: "http", Protocol: gatewayv1.HTTPProtocolType, Port: 80, Hostname: &host}}},
+				Status: gatewayv1.GatewayStatus{Addresses: []gatewayv1.GatewayStatusAddress{{Value: "192.0.2.1"}}, Conditions: []metav1.Condition{{Type: string(gatewayv1.GatewayConditionProgrammed), Status: metav1.ConditionTrue}}}}
+			ref := gatewayv1.ParentReference{Name: "gw"}
+			route := &gatewayv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "route"},
+				Spec:   gatewayv1.HTTPRouteSpec{CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{ref}}, Hostnames: []gatewayv1.Hostname{host}},
+				Status: gatewayv1.HTTPRouteStatus{RouteStatus: gatewayv1.RouteStatus{Parents: []gatewayv1.RouteParentStatus{{ParentRef: ref, Conditions: []metav1.Condition{{Type: string(gatewayv1.RouteConditionAccepted), Status: metav1.ConditionTrue}}}}}}}
+			index := (&genericRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute]{}).routeParentGatewayIndexFunc
+			c := fake.NewClientBuilder().WithScheme(getTestScheme()).WithObjects(gw, route).WithStatusSubresource(gw, route).WithIndex(&gatewayv1.HTTPRoute{}, routeParentGatewayIndex, index).Build()
+			mc := gomock.NewController(t)
+			d := mockdns.NewMockDNSRecordProvider(mc)
+			direct, routeDNS := true, true
+			d.EXPECT().DeleteRecordByOwnerNN(gomock.Any(), gomock.Any(), "ns", gomock.Any()).DoAndReturn(func(_ context.Context, kind, _, _ string) (bool, error) {
+				switch kind {
+				case dns.ResourceKindGateway:
+					direct = false
+				case dns.ResourceKindHTTPRoute:
+					routeDNS = false
+				}
+				return true, nil
+			}).AnyTimes()
+			d.EXPECT().ValidateEndpointsByZone(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ string, _ *dns.ResourceRef, eps []*extdns.Endpoint) ([]dns.EndpointRow, map[string]string, error) {
+				return stubValidatedRows(eps)
+			}).AnyTimes()
+			d.EXPECT().CreateOrUpdateRecords(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, batch *dns.AggregatedDNSEndpoints) (bool, error) {
+				switch batch.Owner.Kind {
+				case dns.ResourceKindGateway:
+					direct = true
+				case dns.ResourceKindHTTPRoute:
+					routeDNS = true
+				}
+				return true, nil
+			}).AnyTimes()
+			s := setupMockStatusUpdater(mc)
+			r := &GatewayReconciler{Client: c, DNS: d, StatusUpdater: s, ipCache: NewGatewayIPCache()}
+			r.ipCacheWarmedOnStartup.Store(true)
+			sub := newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, dns.ResourceKindHTTPRoute, newHTTPRoute, func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })
+			sub.statusUpdater = s
+			r.apiResources.routeReconcilers = []routeReconciler{sub}
+			reconcileQueuedRoute := func() {
+				t.Helper()
+				select {
+				case e := <-sub.resyncCh:
+					_, err := sub.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(e.Object)})
+					require.NoError(t, err)
+				case <-time.After(time.Second):
+					t.Fatal("Gateway did not enqueue its Route")
+				}
+			}
+			r.upsertGatewayIPCache(gw, nil)
+			gwReq := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gw)}
+			_, err := r.Reconcile(ctx, gwReq)
+			require.NoError(t, err)
+			require.False(t, direct)
+			reconcileQueuedRoute()
+			require.False(t, routeDNS)
+			latest := &gatewayv1.Gateway{}
+			require.NoError(t, c.Get(ctx, gwReq.NamespacedName, latest))
+			old := latest.DeepCopy()
+			latest.Annotations[servicecommon.AnnotationsDNSSkip] = newValue
+			require.True(t, predicateFuncsGateway.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: latest}))
+			require.NoError(t, c.Update(ctx, latest))
+			_, err = r.Reconcile(ctx, gwReq)
+			require.NoError(t, err)
+			require.True(t, direct)
+			reconcileQueuedRoute()
+			require.True(t, routeDNS)
+			if newValue == "" {
+				require.NoError(t, c.Get(ctx, gwReq.NamespacedName, latest))
+				old = latest.DeepCopy()
+				delete(latest.Annotations, servicecommon.AnnotationsDNSSkip)
+				require.False(t, predicateFuncsGateway.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: latest}))
+				require.NoError(t, c.Update(ctx, latest))
+				require.True(t, direct)
+				require.True(t, routeDNS)
+			}
+		})
+	}
+}
 
 // stubValidatedRows mimics ValidateEndpointsByZone for *.example.com under /zones/t.
 func stubValidatedRows(eps []*extdns.Endpoint) ([]dns.EndpointRow, map[string]string, error) {
@@ -311,6 +399,31 @@ func TestParseDNSHostnamesFromAnnotation(t *testing.T) {
 			name:        "skip annotation",
 			annotations: map[string]string{servicecommon.AnnotationsDNSSkip: "true", extann.HostnameKey: "example.com"},
 			want:        nil,
+		},
+		{
+			name:        "skip true normalized",
+			annotations: map[string]string{servicecommon.AnnotationsDNSSkip: " TRUE ", extann.HostnameKey: "example.com"},
+			want:        nil,
+		},
+		{
+			name:        "skip false",
+			annotations: map[string]string{servicecommon.AnnotationsDNSSkip: "false", extann.HostnameKey: "example.com"},
+			want:        []string{"example.com"},
+		},
+		{
+			name:        "skip false normalized",
+			annotations: map[string]string{servicecommon.AnnotationsDNSSkip: " FALSE ", extann.HostnameKey: "example.com"},
+			want:        []string{"example.com"},
+		},
+		{
+			name:        "skip empty",
+			annotations: map[string]string{servicecommon.AnnotationsDNSSkip: "", extann.HostnameKey: "example.com"},
+			want:        []string{"example.com"},
+		},
+		{
+			name:        "skip other value",
+			annotations: map[string]string{servicecommon.AnnotationsDNSSkip: "other", extann.HostnameKey: "example.com"},
+			want:        []string{"example.com"},
 		},
 		{
 			name:        "stable annotation",

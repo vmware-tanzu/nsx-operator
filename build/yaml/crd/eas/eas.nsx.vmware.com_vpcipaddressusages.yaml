@@ -47,7 +47,8 @@ spec:
                       - Private
                       type: string
                     count:
-                      description: Count of used IPs by VPC from the IP Block.
+                      description: Count of IPv4 addresses used by the VPC from the
+                        IP block.
                       format: int64
                       type: integer
                     ipAddresses:
@@ -70,6 +71,10 @@ spec:
                         type: object
                       type: array
                       x-kubernetes-list-type: atomic
+                    ipv6Count:
+                      description: Count of IPv6 addresses used by the VPC from the
+                        IP block, as a decimal string.
+                      type: string
                     percentageUsed:
                       description: Percentage of used IP address resources by VPC.
                       type: string
@@ -82,7 +87,7 @@ spec:
                     type: string
                   type: array
                 available:
-                  description: Available IP address space.
+                  description: Available IPv4 address space.
                   format: int64
                   type: integer
                 cidr:
@@ -120,6 +125,12 @@ spec:
                 ipBlockName:
                   description: Name of the IPBlock.
                   type: string
+                ipv6Available:
+                  description: Available IPv6 address space, as a decimal string.
+                  type: string
+                ipv6Total:
+                  description: Total IPv6 address space, as a decimal string.
+                  type: string
                 percentageUsed:
                   description: Percentage of used IP address space.
                   type: string
@@ -145,7 +156,7 @@ spec:
                   type: array
                   x-kubernetes-list-type: atomic
                 total:
-                  description: Total IP address space.
+                  description: Total IPv4 address space.
                   format: int64
                   type: integer
                 visibility:

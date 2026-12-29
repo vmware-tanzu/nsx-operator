@@ -52,6 +52,18 @@ import (
 
 type fakeVPCConnectivityProfilesClient struct{}
 
+func TestIsReadyVNSProfile(t *testing.T) {
+	profile := &model.VpcConnectivityProfile{ServiceGateway: &model.VpcServiceGatewayConfig{Enable: servicecommon.Bool(true)}}
+	assert.True(t, isReadyVNSProfile(profile, true))
+	assert.False(t, isReadyVNSProfile(profile, false))
+	assert.False(t, isReadyVNSProfile(nil, true))
+	profile.ServiceGateway.Enable = servicecommon.Bool(false)
+	assert.False(t, isReadyVNSProfile(profile, true))
+	profile.ServiceGateway.Enable = servicecommon.Bool(true)
+	profile.ServiceGateway.EdgeClusterPaths = []string{"/infra/sites/default/enforcement-points/default/virtual-network-appliance-clusters/vna"}
+	assert.False(t, isReadyVNSProfile(profile, true))
+}
+
 func (c *fakeVPCConnectivityProfilesClient) Get(orgIdParam string, projectIdParam string, vpcConnectivityProfileIdParam string) (model.VpcConnectivityProfile, error) {
 	return model.VpcConnectivityProfile{}, nil
 }
@@ -118,9 +130,19 @@ func createNetworkInfoReconciler(objs []client.Object) *NetworkInfoReconciler {
 	newScheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(newScheme))
 	utilruntime.Must(v1alpha1.AddToScheme(newScheme))
-	fakeClient := fake.NewClientBuilder().WithScheme(newScheme).WithStatusSubresource(&v1alpha1.VPCNetworkConfiguration{}).WithObjects(objs...).Build()
+	fakeClient := fake.NewClientBuilder().WithScheme(newScheme).
+		WithStatusSubresource(&v1alpha1.VPCNetworkConfiguration{}).
+		WithIndex(&v1alpha1.VPCNetworkConfiguration{}, managedVPCPathIndex, managedVPCStatusPaths).
+		WithObjects(objs...).Build()
 
 	vpcStore := &vpc.VPCStore{ResourceStore: servicecommon.ResourceStore{
+		Indexer: cache.NewIndexer(func(obj interface{}) (string, error) {
+			return *obj.(*model.Vpc).Id, nil
+		}, cache.Indexers{
+			servicecommon.TagScopeNamespace: func(obj interface{}) ([]string, error) {
+				return []string{filterTagFromNSXVPC(obj.(*model.Vpc), servicecommon.TagScopeNamespace)}, nil
+			},
+		}),
 		BindingType: model.VpcBindingType(),
 	}}
 
@@ -219,6 +241,194 @@ func TestNetworkInfoReconciler_SkipTerminatingNamespace(t *testing.T) {
 	}
 }
 
+func TestAutoCreatedVPCPublishesNSXLBSPathOnlyForNSXLB(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		provider vpc.LBProvider
+		wantPath string
+	}{
+		{name: "AVI", provider: vpc.AVILB},
+		{name: "NSX LB", provider: vpc.NSXLB, wantPath: "/orgs/default/projects/project-quality/vpcs/tenant-vpc/vpc-lbs/default"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			r := createNetworkInfoReconciler([]client.Object{
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}},
+				&v1alpha1.NetworkInfo{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "tenant"}},
+				&v1alpha1.VPCNetworkConfiguration{
+					ObjectMeta: metav1.ObjectMeta{Name: servicecommon.SystemVPCNetworkConfigurationName},
+					Status: v1alpha1.VPCNetworkConfigurationStatus{Conditions: []v1alpha1.Condition{{
+						Type: v1alpha1.GatewayConnectionReady, Status: corev1.ConditionTrue,
+					}}},
+				},
+				&v1alpha1.VPCNetworkConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "tenant-vpc"}},
+			})
+			v1alpha1.AddToScheme(r.Scheme)
+			defaultLBSPath := "/orgs/default/projects/project-quality/vpcs/tenant-vpc/vpc-lbs/default"
+			defaultLBSID := "tenant-vpc_default"
+			require.NoError(t, r.Service.LbsStore.Add(&model.LBService{
+				Id:   &defaultLBSID,
+				Path: &defaultLBSPath,
+			}))
+			require.Equal(t, defaultLBSPath, r.Service.GetDefaultNSXLBSPathByVPC("tenant-vpc"))
+
+			patches := gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetNetworkconfigNameFromNS", func(_ *vpc.VPCService, _ context.Context, _ string) (string, error) {
+				return "tenant-vpc", nil
+			})
+			defer patches.Reset()
+			patches.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCNetworkConfig", func(_ *vpc.VPCService, _ string) (*v1alpha1.VPCNetworkConfiguration, bool, error) {
+				return &v1alpha1.VPCNetworkConfiguration{
+					ObjectMeta: metav1.ObjectMeta{Name: "tenant-vpc"},
+					Spec:       v1alpha1.VPCNetworkConfigurationSpec{NSXProject: "/orgs/default/projects/project-quality"},
+				}, true, nil
+			})
+			patches.ApplyMethod(reflect.TypeOf(r.Service), "GetLBProvider", func(_ *vpc.VPCService) (vpc.LBProvider, error) {
+				return tc.provider, nil
+			})
+			patches.ApplyMethod(reflect.TypeOf(r.Service), "GetNetworkStackFromNC", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration) (v1alpha1.NetworkStackType, error) {
+				return v1alpha1.FullStackVPC, nil
+			})
+			patches.ApplyMethod(reflect.TypeOf(r.Service), "CreateOrUpdateVPC", func(_ *vpc.VPCService, _ context.Context, _ *v1alpha1.NetworkInfo, _ *v1alpha1.VPCNetworkConfiguration, _ vpc.LBProvider, _ bool, _ bool) (*model.Vpc, error) {
+				return &model.Vpc{
+					DisplayName:             servicecommon.String("tenant-vpc"),
+					Path:                    servicecommon.String("/orgs/default/projects/project-quality/vpcs/tenant-vpc"),
+					Id:                      servicecommon.String("tenant-vpc"),
+					LoadBalancerVpcEndpoint: &model.LoadBalancerVPCEndpoint{Enabled: servicecommon.Bool(true)},
+				}, nil
+			})
+			patches.ApplyMethod(reflect.TypeOf(r.Service), "GetAVISubnetInfo", func(_ *vpc.VPCService, _ model.Vpc) (string, []string, error) {
+				return "/orgs/default/projects/project-quality/vpcs/tenant-vpc/subnets/avi-lb", []string{"192.0.2.0/24"}, nil
+			})
+			patches.ApplyPrivateMethod(reflect.TypeOf(r), "updateDefaultSubnetSet", func(_ *NetworkInfoReconciler, _ context.Context, _ string, _ string, _ *v1alpha1.VPCNetworkConfiguration, _ bool, _ v1alpha1.IPAddressType) error {
+				return nil
+			})
+			patches.ApplyFunc(setNSNetworkReadyCondition, func(context.Context, client.Client, string, *corev1.NamespaceCondition) {})
+
+			result, err := r.Reconcile(ctx, controllerruntime.Request{NamespacedName: types.NamespacedName{Namespace: "tenant", Name: "tenant"}})
+			require.NoError(t, err)
+			require.Equal(t, common.ResultNormal, result)
+			updatedNC := &v1alpha1.VPCNetworkConfiguration{}
+			require.NoError(t, r.Client.Get(ctx, types.NamespacedName{Name: "tenant-vpc"}, updatedNC))
+			require.Len(t, updatedNC.Status.VPCs, 1)
+			assert.Equal(t, tc.wantPath, updatedNC.Status.VPCs[0].NSXLoadBalancerPath)
+		})
+	}
+}
+
+func TestReconcileVLANBackedAVIWithoutEdgeCluster(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		system          bool
+		provider        vpc.LBProvider
+		stack           v1alpha1.NetworkStackType
+		distributed     bool
+		gateway         bool
+		preCreated      bool
+		cachedCondition v1alpha1.ConditionType
+		create          bool
+	}{
+		{"system AVI VLAN backed with distributed connection", true, vpc.AVILB, v1alpha1.VLANBackedVPC, true, false, false, "", true},
+		{"namespace AVI VLAN backed with distributed connection", false, vpc.AVILB, v1alpha1.VLANBackedVPC, true, false, false, "", true},
+		{"pre-created AVI VLAN backed with distributed connection", false, vpc.AVILB, v1alpha1.VLANBackedVPC, true, false, true, "", true},
+		{"pre-created AVI VLAN backed without distributed connection", false, vpc.AVILB, v1alpha1.VLANBackedVPC, false, false, true, "", false},
+		{"system AVI VLAN backed without distributed connection", true, vpc.AVILB, v1alpha1.VLANBackedVPC, false, false, false, "", true},
+		{"system AVI VLAN backed with cached gateway but no distributed connection", true, vpc.AVILB, v1alpha1.VLANBackedVPC, false, false, false, v1alpha1.GatewayConnectionReady, true},
+		{"namespace AVI VLAN backed without distributed connection", false, vpc.AVILB, v1alpha1.VLANBackedVPC, false, false, false, "", false},
+		{"namespace AVI VLAN backed with cached gateway but no distributed connection", false, vpc.AVILB, v1alpha1.VLANBackedVPC, false, true, false, v1alpha1.GatewayConnectionReady, true},
+		{"namespace AVI VLAN backed with cached gateway and distributed connection", false, vpc.AVILB, v1alpha1.VLANBackedVPC, true, false, false, v1alpha1.GatewayConnectionReady, true},
+		{"namespace AVI VLAN backed with cached service cluster", false, vpc.AVILB, v1alpha1.VLANBackedVPC, false, false, false, v1alpha1.ServiceClusterReady, true},
+		{"namespace AVI VLAN backed with gateway only", false, vpc.AVILB, v1alpha1.VLANBackedVPC, false, true, false, "", false},
+		{"namespace NSX LB VLAN backed", false, vpc.NSXLB, v1alpha1.VLANBackedVPC, false, false, false, "", false},
+		{"namespace AVI full stack", false, vpc.AVILB, v1alpha1.FullStackVPC, false, false, false, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			r := createNetworkInfoReconciler([]client.Object{&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns1"}}})
+			v1alpha1.AddToScheme(r.Scheme)
+			req := controllerruntime.Request{NamespacedName: types.NamespacedName{Namespace: "ns1", Name: "name"}}
+			require.NoError(t, r.Client.Create(ctx, &v1alpha1.NetworkInfo{ObjectMeta: metav1.ObjectMeta{Namespace: req.Namespace, Name: req.Name}}))
+			systemNC := &v1alpha1.VPCNetworkConfiguration{
+				ObjectMeta: metav1.ObjectMeta{Name: servicecommon.SystemVPCNetworkConfigurationName},
+				Spec: v1alpha1.VPCNetworkConfigurationSpec{
+					NSXProject:             "/orgs/default/projects/project-quality",
+					VPCConnectivityProfile: "/orgs/default/projects/project-quality/vpc-connectivity-profiles/system",
+				},
+			}
+			if tc.cachedCondition != "" {
+				systemNC.Status.Conditions = []v1alpha1.Condition{{Type: tc.cachedCondition, Status: corev1.ConditionTrue}}
+			}
+			require.NoError(t, r.Client.Create(ctx, systemNC))
+
+			ncName := "non-system"
+			if tc.system {
+				ncName = servicecommon.SystemVPCNetworkConfigurationName
+			}
+			patches := gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetNetworkconfigNameFromNS", func(_ *vpc.VPCService, _ context.Context, _ string) (string, error) {
+				return ncName, nil
+			})
+			defer patches.Reset()
+			patches.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCNetworkConfig", func(_ *vpc.VPCService, _ string) (*v1alpha1.VPCNetworkConfiguration, bool, error) {
+				profilePath := "/orgs/default/projects/project-quality/vpc-connectivity-profiles/default"
+				vpcPath := ""
+				if tc.preCreated {
+					profilePath = ""
+					vpcPath = "/orgs/default/projects/project-quality/vpcs/pre-created"
+				}
+				return &v1alpha1.VPCNetworkConfiguration{
+					ObjectMeta: metav1.ObjectMeta{Name: ncName},
+					Spec: v1alpha1.VPCNetworkConfigurationSpec{
+						NSXProject:             "/orgs/default/projects/project-quality",
+						VPCConnectivityProfile: profilePath,
+						VPC:                    vpcPath,
+					},
+				}, true, nil
+			})
+			patches.ApplyMethod(reflect.TypeOf(r.Service), "GetLBProvider", func(_ *vpc.VPCService) (vpc.LBProvider, error) {
+				return tc.provider, nil
+			})
+			patches.ApplyMethod(reflect.TypeOf(r.Service), "GetNetworkStackFromNC", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration) (v1alpha1.NetworkStackType, error) {
+				return tc.stack, nil
+			})
+			validated := false
+			patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, connectionNC *v1alpha1.VPCNetworkConfiguration, profilePath string, allow bool) (*servicecommon.VPCConnectionStatus, error) {
+				validated = true
+				if tc.provider == vpc.AVILB && tc.stack == v1alpha1.VLANBackedVPC {
+					require.True(t, allow)
+					require.Equal(t, servicecommon.SystemVPCNetworkConfigurationName, connectionNC.Name)
+					require.Equal(t, "/orgs/default/projects/project-quality/vpc-connectivity-profiles/system", profilePath)
+				}
+				return &servicecommon.VPCConnectionStatus{DistributedConnectionReady: tc.distributed, GatewayConnectionReady: tc.gateway}, nil
+			})
+			patches.ApplyMethod(reflect.TypeOf(r.Service), "GetVpcConnectivityProfile", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string) (*model.VpcConnectivityProfile, error) {
+				return &model.VpcConnectivityProfile{ServiceGateway: &model.VpcServiceGatewayConfig{}}, nil
+			})
+			lbCapabilitySet := false
+			patches.ApplyFunc(setVPCNetworkConfigurationStatusWithLBCapability, func(_ context.Context, _ client.Client, _ *v1alpha1.VPCNetworkConfiguration, capable bool) {
+				lbCapabilitySet = capable
+			})
+			created := false
+			createReached := errors.New("VPC creation reached")
+			patches.ApplyMethod(reflect.TypeOf(r.Service), "CreateOrUpdateVPC", func(_ *vpc.VPCService, _ context.Context, _ *v1alpha1.NetworkInfo, _ *v1alpha1.VPCNetworkConfiguration, _ vpc.LBProvider, _ bool, _ bool) (*model.Vpc, error) {
+				created = true
+				return nil, createReached
+			})
+
+			result, err := r.Reconcile(ctx, req)
+			require.Equal(t, tc.provider == vpc.AVILB && tc.stack == v1alpha1.VLANBackedVPC && tc.cachedCondition == "", validated)
+			require.Equal(t, tc.create, created)
+			if tc.create {
+				require.ErrorIs(t, err, createReached)
+				if tc.system {
+					require.True(t, lbCapabilitySet)
+				}
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, common.ResultRequeueAfter60sec, result)
+			}
+		})
+	}
+}
+
 func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 	// These cases exercise VPC reconciliation with successful status persistence.
 	// Persistence failures and recovery are covered by TestSystemAVIStatusWriteRetriesUntilRecovery.
@@ -278,7 +488,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						},
 					}, true, nil
 				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string) (*servicecommon.VPCConnectionStatus, error) {
+				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string, _ bool) (*servicecommon.VPCConnectionStatus, error) {
 					return &servicecommon.VPCConnectionStatus{
 						GatewayConnectionReady: true,
 						ServiceClusterReady:    false,
@@ -355,7 +565,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						},
 					}, true, nil
 				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string) (*servicecommon.VPCConnectionStatus, error) {
+				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string, _ bool) (*servicecommon.VPCConnectionStatus, error) {
 					return &servicecommon.VPCConnectionStatus{
 						GatewayConnectionReady:  false,
 						GatewayConnectionReason: servicecommon.ReasonGatewayConnectionNotSet,
@@ -436,7 +646,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						},
 					}, true, nil
 				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string) (*servicecommon.VPCConnectionStatus, error) {
+				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string, _ bool) (*servicecommon.VPCConnectionStatus, error) {
 					assert.FailNow(t, "should not be called")
 					return &servicecommon.VPCConnectionStatus{
 						GatewayConnectionReady: true,
@@ -510,7 +720,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						},
 					}, true, nil
 				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string) (*servicecommon.VPCConnectionStatus, error) {
+				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string, _ bool) (*servicecommon.VPCConnectionStatus, error) {
 					assert.FailNow(t, "should not be called")
 					return &servicecommon.VPCConnectionStatus{
 						GatewayConnectionReady: true,
@@ -558,7 +768,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						},
 					}, true, nil
 				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string) (*servicecommon.VPCConnectionStatus, error) {
+				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string, _ bool) (*servicecommon.VPCConnectionStatus, error) {
 					return &servicecommon.VPCConnectionStatus{
 						GatewayConnectionReady: true,
 						ServiceClusterReady:    false,
@@ -651,7 +861,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						},
 					}, true, nil
 				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string) (*servicecommon.VPCConnectionStatus, error) {
+				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string, _ bool) (*servicecommon.VPCConnectionStatus, error) {
 					return &servicecommon.VPCConnectionStatus{
 						GatewayConnectionReady: true,
 						ServiceClusterReady:    false,
@@ -735,7 +945,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						},
 					}, true, nil
 				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string) (*servicecommon.VPCConnectionStatus, error) {
+				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string, _ bool) (*servicecommon.VPCConnectionStatus, error) {
 					return &servicecommon.VPCConnectionStatus{
 						GatewayConnectionReady: true,
 						ServiceClusterReady:    false,
@@ -824,7 +1034,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						},
 					}, true, nil
 				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string) (*servicecommon.VPCConnectionStatus, error) {
+				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string, _ bool) (*servicecommon.VPCConnectionStatus, error) {
 					return &servicecommon.VPCConnectionStatus{
 						GatewayConnectionReady: true,
 						ServiceClusterReady:    false,
@@ -996,7 +1206,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetLBSsFromNSXByVPC", func(_ *vpc.VPCService, _ string) (string, error) {
 					return "/orgs/default/projects/project-quality/vpcs/fake-vpc/vpc-lbs/lbs", nil
 				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string) (*servicecommon.VPCConnectionStatus, error) {
+				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string, _ bool) (*servicecommon.VPCConnectionStatus, error) {
 					return &servicecommon.VPCConnectionStatus{
 						GatewayConnectionReady: true,
 						ServiceClusterReady:    false,
@@ -1260,7 +1470,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 						},
 					}, true, nil
 				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string) (*servicecommon.VPCConnectionStatus, error) {
+				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string, _ bool) (*servicecommon.VPCConnectionStatus, error) {
 					return &servicecommon.VPCConnectionStatus{
 						GatewayConnectionReady: true,
 						ServiceClusterReady:    false,
@@ -1583,7 +1793,7 @@ func TestNetworkInfoReconciler_Reconcile(t *testing.T) {
 				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetLBProvider", func(_ *vpc.VPCService) (vpc.LBProvider, error) {
 					return vpc.NSXLB, nil
 				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string) (*servicecommon.VPCConnectionStatus, error) {
+				patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string, _ bool) (*servicecommon.VPCConnectionStatus, error) {
 					return &servicecommon.VPCConnectionStatus{
 						GatewayConnectionReady: true,
 						ServiceClusterReady:    true,
@@ -1699,7 +1909,7 @@ func TestNetworkInfoReconciler_Reconcile_ExternalIPBlockInSystemVPC(t *testing.T
 				}, true, nil
 			})
 
-			patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string) (*servicecommon.VPCConnectionStatus, error) {
+			patches.ApplyMethod(reflect.TypeOf(r.Service), "ValidateConnectionStatus", func(_ *vpc.VPCService, _ *v1alpha1.VPCNetworkConfiguration, _ string, _ bool) (*servicecommon.VPCConnectionStatus, error) {
 				return &servicecommon.VPCConnectionStatus{GatewayConnectionReady: true}, nil
 			})
 
@@ -1772,6 +1982,15 @@ func TestNetworkInfoReconciler_Reconcile_ExternalIPBlockInSystemVPC(t *testing.T
 }
 
 func TestNetworkInfoReconciler_deleteStaleVPCs(t *testing.T) {
+	const deletedPath = "/orgs/default/projects/default/vpcs/vpc1"
+	const retainedPath = "/orgs/default/projects/other/vpcs/vpc1"
+	retained := v1alpha1.VPCInfo{Name: "same-name", VPCPath: retainedPath}
+	config := &v1alpha1.VPCNetworkConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-config"},
+		Status: v1alpha1.VPCNetworkConfigurationStatus{VPCs: []v1alpha1.VPCInfo{
+			retained, {Name: "same-name", VPCPath: deletedPath},
+		}},
+	}
 	testCases := []struct {
 		name                            string
 		prepareFuncs                    func(r *NetworkInfoReconciler) *gomonkey.Patches
@@ -1779,7 +1998,7 @@ func TestNetworkInfoReconciler_deleteStaleVPCs(t *testing.T) {
 		expectErrStr                    string
 	}{
 		{
-			name: "no VPC exists for the Namespace,, skip deletion",
+			name: "no VPC exists for the Namespace, skip deletion",
 			prepareFuncs: func(r *NetworkInfoReconciler) *gomonkey.Patches {
 				patches := gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCsByNamespace", func(_ *vpc.VPCService, _ string) []*model.Vpc {
 					return []*model.Vpc{}
@@ -1788,7 +2007,7 @@ func TestNetworkInfoReconciler_deleteStaleVPCs(t *testing.T) {
 			},
 		},
 		{
-			name: "NSX VPC is used by a valid Namespace,, skip deletion",
+			name: "NSX VPC is used by a valid Namespace, skip deletion",
 			prepareFuncs: func(r *NetworkInfoReconciler) *gomonkey.Patches {
 				patches := gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCsByNamespace", func(_ *vpc.VPCService, _ string) []*model.Vpc {
 					return []*model.Vpc{
@@ -1804,23 +2023,17 @@ func TestNetworkInfoReconciler_deleteStaleVPCs(t *testing.T) {
 			},
 		},
 		{
-			name: "failed to delete VPC",
+			name:                            "partial deletion retains the VPC whose NSX delete failed",
+			existingVPCNetworkConfiguration: config.DeepCopy(),
 			prepareFuncs: func(r *NetworkInfoReconciler) *gomonkey.Patches {
 				patches := gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCsByNamespace", func(_ *vpc.VPCService, _ string) []*model.Vpc {
-					return []*model.Vpc{
-						{
-							Tags: []model.Tag{
-								{Scope: servicecommon.String(servicecommon.TagScopeNamespaceUID), Tag: servicecommon.String("vpc1")},
-							},
-							Path: servicecommon.String("/orgs/default/projects/default/vpcs/vpc1"),
-						},
+					return []*model.Vpc{{Path: servicecommon.String(retainedPath)}, {Path: servicecommon.String(deletedPath)}}
+				})
+				patches.ApplyMethod(reflect.TypeOf(r.Service), "DeleteVPC", func(_ *vpc.VPCService, path string) error {
+					if path == retainedPath {
+						return fmt.Errorf("delete failed")
 					}
-				})
-				patches.ApplyPrivateMethod(reflect.TypeOf(r), "listNamespaceCRsNameIDSet", func(_ *NetworkInfoReconciler, _ context.Context) (sets.Set[string], sets.Set[string], error) {
-					return sets.Set[string]{}, sets.Set[string]{}, nil
-				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "DeleteVPC", func(_ *vpc.VPCService, _ string) error {
-					return fmt.Errorf("delete failed")
+					return nil
 				})
 				return patches
 			},
@@ -1845,29 +2058,12 @@ func TestNetworkInfoReconciler_deleteStaleVPCs(t *testing.T) {
 				patches.ApplyMethod(reflect.TypeOf(r.Service), "DeleteVPC", func(_ *vpc.VPCService, _ string) error {
 					return nil
 				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCNetworkConfigByNamespace", func(_ *vpc.VPCService, _ string) (*v1alpha1.VPCNetworkConfiguration, error) {
-					return nil, nil
-				})
 				return patches
 			},
 		},
 		{
-			name: "successful deletion of VPCs And update delete stale VPCs in status",
-			existingVPCNetworkConfiguration: &v1alpha1.VPCNetworkConfiguration{
-				TypeMeta:   metav1.TypeMeta{},
-				ObjectMeta: metav1.ObjectMeta{Name: "fakeNetworkconfigName"},
-				Spec:       v1alpha1.VPCNetworkConfigurationSpec{},
-				Status: v1alpha1.VPCNetworkConfigurationStatus{
-					VPCs: []v1alpha1.VPCInfo{
-						{
-							Name: "fakeDisplayName2",
-						},
-						{
-							Name: "fakeDisplayName1",
-						},
-					},
-				},
-			},
+			name:                            "successful deletion preserves the VPC with the same name and ID in another project",
+			existingVPCNetworkConfiguration: config.DeepCopy(),
 			prepareFuncs: func(r *NetworkInfoReconciler) *gomonkey.Patches {
 				patches := gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCsByNamespace", func(_ *vpc.VPCService, _ string) []*model.Vpc {
 					return []*model.Vpc{
@@ -1876,7 +2072,7 @@ func TestNetworkInfoReconciler_deleteStaleVPCs(t *testing.T) {
 								{Scope: servicecommon.String(servicecommon.TagScopeNamespaceUID), Tag: servicecommon.String("vpc1")},
 							},
 							Path:        servicecommon.String("/orgs/default/projects/default/vpcs/vpc1"),
-							DisplayName: servicecommon.String("fakeDisplayName1"),
+							DisplayName: servicecommon.String("same-name"),
 						},
 					}
 				})
@@ -1885,24 +2081,6 @@ func TestNetworkInfoReconciler_deleteStaleVPCs(t *testing.T) {
 				})
 				patches.ApplyMethod(reflect.TypeOf(r.Service), "DeleteVPC", func(_ *vpc.VPCService, _ string) error {
 					return nil
-				})
-				patches.ApplyPrivateMethod(reflect.TypeOf(r), "listVPCsByNetworkConfigName", func(_ *NetworkInfoReconciler, _ string) ([]*model.Vpc, error) {
-					return []*model.Vpc{
-						{
-							Tags: []model.Tag{
-								{Scope: servicecommon.String(servicecommon.TagScopeNamespaceUID), Tag: servicecommon.String("vpc1")},
-							},
-							Path:        servicecommon.String("/orgs/default/projects/default/vpcs/vpc2"),
-							DisplayName: servicecommon.String("fakeDisplayName2"),
-						},
-					}, nil
-				})
-				patches.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCNetworkConfigByNamespace", func(_ *vpc.VPCService, _ string) (*v1alpha1.VPCNetworkConfiguration, error) {
-					return &v1alpha1.VPCNetworkConfiguration{
-						ObjectMeta: metav1.ObjectMeta{
-							Name: "fakeNetworkconfigName",
-						},
-					}, nil
 				})
 				return patches
 			},
@@ -1931,6 +2109,11 @@ func TestNetworkInfoReconciler_deleteStaleVPCs(t *testing.T) {
 				assert.ErrorContains(t, err, tc.expectErrStr)
 			} else {
 				require.NoError(t, err)
+			}
+			if nc := tc.existingVPCNetworkConfiguration; nc != nil {
+				var got v1alpha1.VPCNetworkConfiguration
+				require.NoError(t, r.Client.Get(ctx, client.ObjectKeyFromObject(nc), &got))
+				require.Equal(t, []v1alpha1.VPCInfo{retained}, got.Status.VPCs)
 			}
 		})
 	}
@@ -2303,26 +2486,6 @@ func TestSyncPreCreatedVpcIPs(t *testing.T) {
 	assert.ElementsMatch(t, expRequests, requests)
 }
 
-func TestListVPCsByNetworkConfigName(t *testing.T) {
-	r := &NetworkInfoReconciler{
-		Service: &vpc.VPCService{},
-	}
-	patches := gomonkey.ApplyMethod(reflect.TypeOf(r.Service), "GetNamespacesByNetworkconfigName", func(_ *vpc.VPCService, _c string) ([]string, error) {
-		return []string{"ns1", "ns2"}, nil
-	})
-	patches.ApplyMethod(reflect.TypeOf(r.Service), "GetVPCsByNamespace", func(_ *vpc.VPCService, ns string) []*model.Vpc {
-		if ns == "ns1" {
-			return []*model.Vpc{{Id: servicecommon.String("vpc1")}}
-		}
-		return []*model.Vpc{{Id: servicecommon.String("vpc2")}}
-	})
-	defer patches.Reset()
-	expVPCs := []*model.Vpc{{Id: servicecommon.String("vpc1")}, {Id: servicecommon.String("vpc2")}}
-	actVPCs, err := r.listVPCsByNetworkConfigName("nc1")
-	assert.Nil(t, err)
-	assert.ElementsMatch(t, expVPCs, actVPCs)
-}
-
 func TestNetworkInfoReconciler_StartController(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().WithObjects().Build()
 	vpcService := &vpc.VPCService{
@@ -2348,9 +2511,13 @@ func TestNetworkInfoReconciler_StartController(t *testing.T) {
 	patches := gomonkey.ApplyFunc((*NetworkInfoReconciler).setupWithManager, func(r *NetworkInfoReconciler, mgr manager.Manager) error {
 		return nil
 	})
+	syncStarted := make(chan struct{}, 1)
+	gcStarted := make(chan struct{}, 1)
 	patches.ApplyFunc((*NetworkInfoReconciler).syncPreCreatedVpcs, func(r *NetworkInfoReconciler, ctx context.Context) {
+		syncStarted <- struct{}{}
 	})
 	patches.ApplyFunc(common.GenericGarbageCollector, func(cancel chan bool, timeout time.Duration, f func(ctx context.Context) error) {
+		gcStarted <- struct{}{}
 	})
 	defer patches.Reset()
 	dnsSvc, err := dns.InitializeDNSRecordService(vpcService.Service, vpcService)
@@ -2358,8 +2525,13 @@ func TestNetworkInfoReconciler_StartController(t *testing.T) {
 	r := NewNetworkInfoReconciler(mockMgr, vpcService, ipblocksInfoService, dnsSvc)
 	err = r.StartController(mockMgr, nil)
 	assert.Nil(t, err)
-	// Sleep to make sure the patches are reset after the goroutine in StartController get executed
-	time.Sleep(time.Second)
+	for _, started := range []<-chan struct{}{syncStarted, gcStarted} {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("controller background task did not start")
+		}
+	}
 }
 
 func TestNetworkInfoReconciler_RestoreReconcile(t *testing.T) {
@@ -3369,16 +3541,26 @@ func TestDNSZoneRefreshQueueRetries(t *testing.T) {
 	})
 	defer patches.Reset()
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- r.runDNSZoneRefreshQueue(ctx) }()
+	done := make(chan struct{})
+	var workerErr error
+	// Queue both notifications before starting the worker so they coalesce.
 	r.dnsZoneRefreshQueue.Add("zone")
 	r.dnsZoneRefreshQueue.Add("zone")
+	go func() {
+		defer close(done)
+		workerErr = r.runDNSZoneRefreshQueue(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
 	require.Eventually(t, func() bool {
 		current := &v1alpha1.NetworkInfo{}
 		return c.Get(context.Background(), client.ObjectKeyFromObject(info), current) == nil && len(current.AllowedDNSRecordDomains) == 1 && current.AllowedDNSRecordDomains[0] == "example.com"
 	}, 5*time.Second, 10*time.Millisecond)
 	cancel()
-	require.NoError(t, <-done)
+	<-done
+	require.NoError(t, workerErr)
 	require.Equal(t, "zone", <-attempts)
 	require.Equal(t, "zone", <-attempts)
 	require.Equal(t, 2, calls)
@@ -3552,7 +3734,7 @@ func TestDNSZonePollAndForcedRefreshAreSerialized(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(info).Build()
 	pollStarted, releasePoll, forced := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
-	defer releaseOnce.Do(func() { close(releasePoll) })
+	var workers sync.WaitGroup
 	var refreshCalls atomic.Int32
 	svc := &mockDNSZoneSyncer{
 		force: func(_ string) (string, error) {
@@ -3570,27 +3752,38 @@ func TestDNSZonePollAndForcedRefreshAreSerialized(t *testing.T) {
 		return &v1alpha1.VPCNetworkConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "config", ResourceVersion: "1"}, Spec: v1alpha1.VPCNetworkConfigurationSpec{DNSZones: []string{"zone"}}}, nil
 	})
 	defer patches.Reset()
+	defer func() {
+		releaseOnce.Do(func() { close(releasePoll) })
+		workers.Wait()
+	}()
 	pollDone, callbackDone := make(chan error, 1), make(chan error, 1)
-	go func() { pollDone <- r.syncDNSZones(context.Background()) }()
+	workers.Add(1)
+	go func() { defer workers.Done(); pollDone <- r.syncDNSZones(context.Background()) }()
 	select {
 	case <-pollStarted:
 	case <-time.After(5 * time.Second):
 		t.Fatal("poll did not start")
 	}
 	callbackStarted := make(chan struct{})
+	workers.Add(1)
 	go func() {
+		defer workers.Done()
 		close(callbackStarted)
 		callbackDone <- r.handleDNSZoneChange(context.Background(), "zone")
 	}()
-	<-callbackStarted
+	select {
+	case <-callbackStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("forced refresh did not start")
+	}
 	select {
 	case <-forced:
 		t.Fatal("forced refresh ran before the older poll finished")
 	case <-time.After(50 * time.Millisecond):
 	}
 	releaseOnce.Do(func() { close(releasePoll) })
-	require.NoError(t, <-pollDone)
-	require.NoError(t, <-callbackDone)
+	require.NoError(t, waitDNSZoneTestResult(t, pollDone, "periodic DNS zone refresh"))
+	require.NoError(t, waitDNSZoneTestResult(t, callbackDone, "forced DNS zone refresh"))
 	current := &v1alpha1.NetworkInfo{}
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(info), current))
 	require.Equal(t, []string{"new.example"}, current.AllowedDNSRecordDomains)
@@ -3603,7 +3796,7 @@ func TestDNSZonePollWaitsForForcedRefresh(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(info).Build()
 	forceStarted, releaseForce, refreshCalled := make(chan struct{}), make(chan struct{}), make(chan struct{}, 2)
 	var releaseOnce sync.Once
-	defer releaseOnce.Do(func() { close(releaseForce) })
+	var workers sync.WaitGroup
 	var refreshCalls atomic.Int32
 	svc := &mockDNSZoneSyncer{
 		force: func(_ string) (string, error) {
@@ -3621,23 +3814,46 @@ func TestDNSZonePollWaitsForForcedRefresh(t *testing.T) {
 		return &v1alpha1.VPCNetworkConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "config"}, Spec: v1alpha1.VPCNetworkConfigurationSpec{DNSZones: []string{"zone"}}}, nil
 	})
 	defer patches.Reset()
+	defer func() {
+		releaseOnce.Do(func() { close(releaseForce) })
+		workers.Wait()
+	}()
 	pollDone, callbackDone := make(chan error, 1), make(chan error, 1)
-	go func() { callbackDone <- r.handleDNSZoneChange(context.Background(), "zone") }()
+	workers.Add(1)
+	go func() { defer workers.Done(); callbackDone <- r.handleDNSZoneChange(context.Background(), "zone") }()
 	select {
 	case <-forceStarted:
 	case <-time.After(5 * time.Second):
 		t.Fatal("forced refresh did not start")
 	}
-	go func() { pollDone <- r.syncDNSZones(context.Background()) }()
+	pollStarted := make(chan struct{})
+	workers.Add(1)
+	go func() { defer workers.Done(); close(pollStarted); pollDone <- r.syncDNSZones(context.Background()) }()
+	select {
+	case <-pollStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("periodic DNS zone refresh did not start")
+	}
 	select {
 	case <-refreshCalled:
 		t.Fatal("poll read zones while forced refresh was in flight")
 	case <-time.After(50 * time.Millisecond):
 	}
 	releaseOnce.Do(func() { close(releaseForce) })
-	require.NoError(t, <-callbackDone)
-	require.NoError(t, <-pollDone)
+	require.NoError(t, waitDNSZoneTestResult(t, callbackDone, "forced DNS zone refresh"))
+	require.NoError(t, waitDNSZoneTestResult(t, pollDone, "periodic DNS zone refresh"))
 	current := &v1alpha1.NetworkInfo{}
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(info), current))
 	require.Equal(t, []string{"new.example"}, current.AllowedDNSRecordDomains)
+}
+
+func waitDNSZoneTestResult(t *testing.T, result <-chan error, description string) error {
+	t.Helper()
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", description)
+		return nil
+	}
 }

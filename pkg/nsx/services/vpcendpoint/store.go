@@ -13,7 +13,10 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 )
 
-const indexNamespacedName = "indexNamespacedName"
+const (
+	indexNamespacedName      = "indexNamespacedName"
+	indexServiceEndpointPath = "indexServiceEndpointPath"
+)
 
 func keyFunc(obj interface{}) (string, error) {
 	switch v := obj.(type) {
@@ -34,6 +37,18 @@ func indexByVPCEndpoint(obj interface{}) ([]string, error) {
 		return filterTag(v.Tags, common.TagScopeVPCEndpointCRUID), nil
 	default:
 		return res, errors.New("indexByVPCEndpoint doesn't support unknown type")
+	}
+}
+
+func indexByServiceEndpointPath(obj interface{}) ([]string, error) {
+	switch v := obj.(type) {
+	case *model.VpcEndpoint:
+		if v.VpcServiceEndpoint == nil {
+			return []string{}, nil
+		}
+		return []string{*v.VpcServiceEndpoint}, nil
+	default:
+		return nil, errors.New("indexByServiceEndpointPath doesn't support unknown type")
 	}
 }
 
@@ -88,6 +103,12 @@ func (vpcEndpointStore *VPCEndpointStore) Apply(i interface{}) error {
 	return nil
 }
 
+// IsServiceEndpointUsed returns true if any NSX VpcEndpoint in the store references the ServiceEndpoint path.
+func (service *VPCEndpointService) IsServiceEndpointUsed(serviceEndpointPath string) bool {
+	objs, err := service.VPCEndpointStore.ResourceStore.ByIndex(indexServiceEndpointPath, serviceEndpointPath)
+	return err == nil && len(objs) > 0
+}
+
 func (service *VPCEndpointService) indexedVPCEndpoint(uid types.UID) (*model.VpcEndpoint, error) {
 	objs, err := service.VPCEndpointStore.ResourceStore.ByIndex(common.TagScopeVPCEndpointCRUID, string(uid))
 	if err != nil {
@@ -104,6 +125,7 @@ func buildVPCEndpointStore() *VPCEndpointStore {
 		Indexer: cache.NewIndexer(keyFunc, cache.Indexers{
 			common.TagScopeVPCEndpointCRUID: indexByVPCEndpoint,
 			indexNamespacedName:             indexByNamespacedName,
+			indexServiceEndpointPath:        indexByServiceEndpointPath,
 		}),
 		BindingType: model.VpcEndpointBindingType(),
 	}}

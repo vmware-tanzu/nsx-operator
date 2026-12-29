@@ -13,10 +13,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
+	"github.com/vmware-tanzu/nsx-operator/pkg/migration/infrastructure"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/transition"
 )
 
@@ -72,6 +74,55 @@ func TestPersistentFailurePreservesCheckpointAndBackoff(t *testing.T) {
 	require.Equal(t, "Evaluated", obj.Status.Phase)
 }
 
+func TestSuccessfulEvaluateSchedulesCleanupAfterStatusWrite(t *testing.T) {
+	ctx := t.Context()
+	obj := &api.ControlPlaneNetworkTransition{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: api.ControlPlaneNetworkTransitionName, Generation: 1,
+			Annotations: map[string]string{infrastructure.EvaluateResourcesAnnotation: "tracked"},
+		},
+		Spec: api.ControlPlaneNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionEvaluate}},
+		Status: &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{
+			LastAction: api.ActionEvaluate, ActionState: api.ActionStateRunning, ActionGeneration: 1,
+		}},
+	}
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(obj).WithObjects(obj).Build()
+	evaluateCalls, cleanupCalls := 0, 0
+	engine := &transition.Engine{Enabled: true, Handlers: map[transition.Key]transition.Handler{
+		{Stage: transition.Infrastructure, Action: api.ActionEvaluate}: actionHandlerFunc(func(context.Context, transition.Request) (transition.Result, error) {
+			evaluateCalls++
+			return transition.Result{Outcome: transition.OutcomeSucceeded}, nil
+		}),
+	}}
+	reconciler := &Reconciler{Client: kubeClient, Engine: engine, Stage: transition.Infrastructure,
+		EvaluateResources: func(ctx context.Context, resource *api.ControlPlaneNetworkTransition) (bool, error) {
+			if resource.Status.ActionState == api.ActionStateSucceeded {
+				cleanupCalls++
+				original := resource.DeepCopy()
+				delete(resource.Annotations, infrastructure.EvaluateResourcesAnnotation)
+				return false, kubeClient.Patch(ctx, resource, client.MergeFrom(original))
+			}
+			return false, nil
+		},
+	}
+
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
+	result, err := reconciler.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	require.Zero(t, cleanupCalls)
+	require.NoError(t, kubeClient.Get(ctx, request.NamespacedName, obj))
+	require.Equal(t, api.ActionStateSucceeded, obj.Status.ActionState)
+
+	result, err = reconciler.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Zero(t, result)
+	require.Equal(t, 1, evaluateCalls)
+	require.Equal(t, 1, cleanupCalls)
+}
+
 func TestTransitionEvents(t *testing.T) {
 	old := &api.ControlPlaneNetworkTransition{
 		ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 1, ResourceVersion: "1"},
@@ -87,6 +138,9 @@ func TestTransitionEvents(t *testing.T) {
 		}, false},
 		{"spec generation", func(o *api.ControlPlaneNetworkTransition) { o.Generation++ }, true},
 		{"annotations", func(o *api.ControlPlaneNetworkTransition) { o.Annotations = map[string]string{"approval": "true"} }, true},
+		{"Evaluate bookkeeping", func(o *api.ControlPlaneNetworkTransition) {
+			o.Annotations = map[string]string{infrastructure.EvaluateResourcesAnnotation: "state"}
+		}, false},
 		{"labels", func(o *api.ControlPlaneNetworkTransition) { o.Labels = map[string]string{"owner": "migration"} }, true},
 		{"deletion", func(o *api.ControlPlaneNetworkTransition) { now := metav1.Now(); o.DeletionTimestamp = &now }, true},
 		{"finalizers", func(o *api.ControlPlaneNetworkTransition) {

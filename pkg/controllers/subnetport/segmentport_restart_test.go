@@ -278,7 +278,7 @@ func TestReconcileSegmentPortSwitchUUIDWithoutPortState(t *testing.T) {
 			patches.ApplyFunc(setAddressBindingStatusBySubnetPort,
 				func(client.Client, context.Context, *v1alpha1.SubnetPort, *subnetport.SubnetPortService, metav1.Time, error, bool) {
 				})
-			patches.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(*nsx.Client, *config.NSXOperatorConfig) bool {
+			patches.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(*nsx.Client) bool {
 				t.Fatal("segment-tracked ports must skip restore annotations regardless of port type")
 				return false
 			})

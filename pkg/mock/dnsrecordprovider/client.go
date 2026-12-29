@@ -67,6 +67,19 @@ func (mr *MockDNSRecordProviderMockRecorder) DeleteRecordByOwnerNN(ctx, kind, na
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteRecordByOwnerNN", reflect.TypeOf((*MockDNSRecordProvider)(nil).DeleteRecordByOwnerNN), ctx, kind, namespace, name)
 }
 
+func (m *MockDNSRecordProvider) DeleteContributionsByOwnerNN(ctx context.Context, kind, namespace, name string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteContributionsByOwnerNN", ctx, kind, namespace, name)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+func (mr *MockDNSRecordProviderMockRecorder) DeleteContributionsByOwnerNN(ctx, kind, namespace, name interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteContributionsByOwnerNN", reflect.TypeOf((*MockDNSRecordProvider)(nil).DeleteContributionsByOwnerNN), ctx, kind, namespace, name)
+}
+
 // ValidateEndpointsByZone mocks base method.
 func (m *MockDNSRecordProvider) ValidateEndpointsByZone(namespace string, owner *dns.ResourceRef, eps []*extdns.Endpoint) ([]dns.EndpointRow, map[string]string, error) {
 	m.ctrl.T.Helper()
@@ -109,4 +122,16 @@ func (m *MockDNSRecordProvider) ListRecordOwnerResource() map[string]sets.Set[ty
 func (mr *MockDNSRecordProviderMockRecorder) ListRecordOwnerResource() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListRecordOwnerResource", reflect.TypeOf((*MockDNSRecordProvider)(nil).ListRecordOwnerResource))
+}
+
+func (m *MockDNSRecordProvider) ListRecordContributors() map[string]sets.Set[types.NamespacedName] {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListRecordContributors")
+	ret0, _ := ret[0].(map[string]sets.Set[types.NamespacedName])
+	return ret0
+}
+
+func (mr *MockDNSRecordProviderMockRecorder) ListRecordContributors() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListRecordContributors", reflect.TypeOf((*MockDNSRecordProvider)(nil).ListRecordContributors))
 }

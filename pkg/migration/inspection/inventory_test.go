@@ -18,6 +18,7 @@ import (
 	"github.com/vmware/govmomi/vim25/types"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -29,14 +30,18 @@ func (topologyStub) ResolvePortGroup(_ context.Context, dvpgID string) (Topology
 	return dvpgTopology, nil
 }
 
-func TestKubernetesInventoryChecksVLANTypeWithoutVLANID(t *testing.T) {
+func TestKubernetesInventoryChecksVLANIDAndType(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, netop.AddToScheme(scheme))
 	vdn := &netop.VSphereDistributedNetwork{ObjectMeta: metav1.ObjectMeta{Name: "vdn"}, Spec: netop.VSphereDistributedNetworkSpec{PortGroupID: "dvportgroup-1", IPAssignmentMode: netop.IPAssignmentModeDHCP}, Status: netop.VSphereDistributedNetworkStatus{DefaultPortConfig: &netop.VSphereDistributedPortConfig{Vlan: &netop.VlanSpec{Type: netop.VLANTypeStandard}}}}
 	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vdn).Build()
 	inventory := KubernetesInventory{Reader: kubeClient, Topology: topologyStub{}}
 	_, err := inventory.Resolve(context.Background(), "vdn")
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "VLAN ID has not been observed")
+	vdn.Status.DefaultPortConfig.Vlan.VlanID = ptr.To(int32(4095))
+	require.NoError(t, kubeClient.Update(context.Background(), vdn))
+	_, err = inventory.Resolve(context.Background(), "vdn")
+	require.ErrorAs(t, err, new(*ConfigurationError))
 	vdn.Status.DefaultPortConfig.Vlan.Type = netop.VLANTypePrivate
 	require.NoError(t, kubeClient.Update(context.Background(), vdn))
 	_, err = inventory.Resolve(context.Background(), "vdn")
@@ -114,6 +119,8 @@ func TestKubernetesInventory(t *testing.T) {
 	resolvedSource, err := inventory.Resolve(ctx, "a")
 	require.NoError(t, err)
 	require.True(t, resolvedSource.DHCP)
+	require.NotNil(t, resolvedSource.VLANID)
+	require.Equal(t, vlanID, *resolvedSource.VLANID)
 	require.Len(t, resolvedSource.Topologies, 1)
 	require.Equal(t, "dvportgroup-1", resolvedSource.Topologies[0].PortGroupID)
 	_, err = inventory.NamespaceVDNs(ctx, []string{"missing"})

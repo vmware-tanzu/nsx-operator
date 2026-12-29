@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -14,6 +16,7 @@ import (
 	controllercommon "github.com/vmware-tanzu/nsx-operator/pkg/controllers/common"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
+	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
 	"github.com/vmware-tanzu/nsx-operator/pkg/util"
 )
 
@@ -34,6 +37,7 @@ type SubnetValidator struct {
 func (v *SubnetValidator) Handle(ctx context.Context, req admission.Request) admission.Response {
 	log.Info("Handling request", "user", req.UserInfo.Username, "operation", req.Operation)
 	subnet := &v1alpha1.Subnet{}
+	var oldSubnet *v1alpha1.Subnet
 
 	var err error
 	if req.Operation == admissionv1.Delete {
@@ -69,7 +73,7 @@ func (v *SubnetValidator) Handle(ctx context.Context, req admission.Request) adm
 		}
 
 	case admissionv1.Update:
-		oldSubnet := &v1alpha1.Subnet{}
+		oldSubnet = &v1alpha1.Subnet{}
 		if err := v.decoder.DecodeRaw(req.OldObject, oldSubnet); err != nil {
 			log.Error(err, "Failed to decode old Subnet", "Subnet", req.Namespace+"/"+req.Name)
 			return admission.Errored(http.StatusBadRequest, err)
@@ -148,6 +152,9 @@ func (v *SubnetValidator) Handle(ctx context.Context, req admission.Request) adm
 		}
 	}
 	if req.Operation != admissionv1.Delete {
+		if err := validateSubnetPoolRangeFamilies(subnet, oldSubnet); err != nil {
+			return admission.Denied(err.Error())
+		}
 		err := controllercommon.CheckAccessModeOrVisibility(v.Client, ctx, subnet.Namespace, string(subnet.Spec.AccessMode), "subnet")
 		if err != nil {
 			if errors.Is(err, controllercommon.ErrFailedToListNetworkInfo) {
@@ -167,6 +174,45 @@ func (v *SubnetValidator) Handle(ctx context.Context, req admission.Request) adm
 		}
 	}
 	return admission.Allowed("")
+}
+
+func validateSubnetPoolRangeFamilies(subnet, oldSubnet *v1alpha1.Subnet) error {
+	spec := &subnet.Spec
+	poolRanges := spec.AdvancedConfig.StaticIPAllocation.PoolRanges
+	if len(poolRanges) == 0 || common.IsSharedSubnet(subnet) {
+		return nil
+	}
+	if oldSubnet != nil {
+		oldSpec := &oldSubnet.Spec
+		// Preserve existing pools on subnets created before explicit CIDRs were required.
+		if nsxutil.CompareArraysWithoutOrder(oldSpec.AdvancedConfig.StaticIPAllocation.PoolRanges, poolRanges) &&
+			controllercommon.ValidateIPAddressTypeTransition(oldSpec.IPAddressType, spec.IPAddressType) == nil &&
+			controllercommon.ValidateIPAddressesTransition(oldSpec.IPAddresses, spec.IPAddresses, oldSpec.IPAddressType, spec.IPAddressType) == nil {
+			return nil
+		}
+	}
+
+	hasIPv4 := util.IPAddressTypeIncludesIPv4(spec.IPAddressType) && util.ContainsIPv4CIDR(spec.IPAddresses)
+	hasIPv6 := util.IPAddressTypeIncludesIPv6(spec.IPAddressType) && util.ContainsIPv6CIDR(spec.IPAddresses)
+	if !hasIPv4 && !hasIPv6 {
+		return errors.New("spec.ipAddresses must specify a subnet CIDR when spec.advancedConfig.staticIPAllocation.poolRanges is specified")
+	}
+	for i, poolRange := range poolRanges {
+		for _, address := range strings.SplitN(poolRange, "-", 2) {
+			// NSX validates range syntax and containment.
+			ip := net.ParseIP(strings.TrimSpace(address))
+			if ip == nil {
+				continue
+			}
+			if ip.To4() != nil && !hasIPv4 {
+				return fmt.Errorf("spec.advancedConfig.staticIPAllocation.poolRanges[%d] requires an IPv4 CIDR in spec.ipAddresses", i)
+			}
+			if ip.To4() == nil && !hasIPv6 {
+				return fmt.Errorf("spec.advancedConfig.staticIPAllocation.poolRanges[%d] requires an IPv6 CIDR in spec.ipAddresses", i)
+			}
+		}
+	}
+	return nil
 }
 
 func (v *SubnetValidator) checkSubnetPort(ctx context.Context, ns string, subnetName string) (bool, error) {

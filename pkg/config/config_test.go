@@ -10,7 +10,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestConfig_VCConfig(t *testing.T) {
@@ -89,6 +92,19 @@ func TestConfig_NsxConfig(t *testing.T) {
 	expect = errors.New("thumbprint count not match manager count")
 	err = nsxConfig.validate(false)
 	assert.Equal(t, err, expect)
+}
+
+func TestValidateCertPreservesCAWhenLeafIsPreferred(t *testing.T) {
+	ca := t.TempDir() + "/ca.pem"
+	leaf := t.TempDir() + "/leaf.pem"
+	assert.NoError(t, os.WriteFile(ca, []byte("ca"), 0600))
+	assert.NoError(t, os.WriteFile(leaf, []byte("leaf"), 0600))
+	cfg := &NsxConfig{NsxApiManagers: []string{"manager"}, CaFile: []string{ca}, LeafCertFile: []string{leaf}}
+	assert.NoError(t, cfg.ValidateConfigFromCmd())
+	assert.Equal(t, []string{ca}, cfg.CaFile)
+	assert.Equal(t, []string{leaf}, cfg.CertificateFiles())
+	cfg.LeafCertFile = nil
+	assert.Equal(t, []string{ca}, cfg.CertificateFiles())
 }
 
 func TestConfig_NewNSXOperatorConfigFromFile(t *testing.T) {
@@ -207,16 +223,6 @@ func TestK8sConfig_PodV2Enabled(t *testing.T) {
 	assert.False(t, (&K8sConfig{PodV2: &f}).PodV2Enabled())
 }
 
-func TestNsxConfig_RestoreVifEnabled(t *testing.T) {
-	f := false
-	tr := true
-	assert.False(t, (*NsxConfig)(nil).RestoreVifEnabled())
-	assert.False(t, (&NsxConfig{}).RestoreVifEnabled())
-	assert.False(t, (&NsxConfig{RestoreVif: nil}).RestoreVifEnabled())
-	assert.True(t, (&NsxConfig{RestoreVif: &tr}).RestoreVifEnabled())
-	assert.False(t, (&NsxConfig{RestoreVif: &f}).RestoreVifEnabled())
-}
-
 func TestNsxConfig_GetServiceSize(t *testing.T) {
 	type fields struct {
 		ServiceSize string
@@ -291,4 +297,123 @@ func TestK8sConfig_SupportReusePortEnabled(t *testing.T) {
 	assert.False(t, (&NSXOperatorConfig{}).SupportReusePortEnabled())
 	assert.False(t, (&NSXOperatorConfig{K8sConfig: &K8sConfig{SupportReusePort: false}}).SupportReusePortEnabled())
 	assert.True(t, (&NSXOperatorConfig{K8sConfig: &K8sConfig{SupportReusePort: true}}).SupportReusePortEnabled())
+}
+
+func TestConfig_AntreaNSXOnly(t *testing.T) {
+	var nilCfg *NSXOperatorConfig
+	assert.False(t, nilCfg.IsAntreaNSXOnly())
+	assert.False(t, (&NSXOperatorConfig{}).IsAntreaNSXOnly())
+
+	cfg := NewNSXOpertorConfig()
+	cfg.EnableVPCNetwork = true
+	assert.False(t, cfg.IsAntreaNSXOnly())
+	cfg.applyAntreaNSXOnly()
+	assert.True(t, cfg.EnableVPCNetwork)
+	assert.False(t, cfg.EnableAntreaNSXInterworking)
+
+	cfg.AntreaNSXOnly = true
+	cfg.applyAntreaNSXOnly()
+	assert.True(t, cfg.IsAntreaNSXOnly())
+	assert.False(t, cfg.EnableVPCNetwork)
+	assert.True(t, cfg.EnableAntreaNSXInterworking)
+}
+
+func TestConfig_AntreaNSXOnlyFromConfigFile(t *testing.T) {
+	// Only [DEFAULT] holds the standalone flag.
+	f1, err := os.CreateTemp("", "nsxop_coe_antrea_*.ini")
+	assert.Nil(t, err)
+	defer os.Remove(f1.Name())
+	_, err = f1.WriteString(`
+[DEFAULT]
+[coe]
+cluster = k8scl-one
+antrea_nsx_only = true
+[nsx_v3]
+nsx_api_managers = 127.0.0.1
+nsx_api_user = admin
+nsx_api_password = admin
+thumbprint = 81:49:DD:B7:E8:79:55:5D:9E:75:A9:FA:A6:7D:CB:EA:A4:CA:12:C6
+[vc]
+`)
+	assert.Nil(t, err)
+	f1.Close()
+
+	oldPath := configFilePath
+	defer func() { configFilePath = oldPath }()
+
+	configFilePath = f1.Name()
+	loadedCfg, err := NewNSXOperatorConfigFromFile()
+	assert.Nil(t, err)
+	assert.False(t, loadedCfg.IsAntreaNSXOnly())
+	assert.False(t, loadedCfg.CoeConfig.EnableVPCNetwork)
+	assert.False(t, loadedCfg.K8sConfig.EnableAntreaNSXInterworking)
+
+	// A true flag under [DEFAULT] enables standalone startup.
+	f2, err := os.CreateTemp("", "nsxop_default_antrea_*.ini")
+	assert.Nil(t, err)
+	defer os.Remove(f2.Name())
+	_, err = f2.WriteString(`
+[DEFAULT]
+antrea_nsx_only = true
+[coe]
+cluster = k8scl-one
+enable_vpc_network = true
+[k8s]
+enable_antrea_nsx_interworking = false
+[nsx_v3]
+nsx_api_managers = 127.0.0.1
+nsx_api_user = admin
+nsx_api_password = admin
+thumbprint = 81:49:DD:B7:E8:79:55:5D:9E:75:A9:FA:A6:7D:CB:EA:A4:CA:12:C6
+[vc]
+`)
+	assert.Nil(t, err)
+	f2.Close()
+
+	configFilePath = f2.Name()
+	loadedCfg2, err := NewNSXOperatorConfigFromFile()
+	assert.Nil(t, err)
+	assert.True(t, loadedCfg2.IsAntreaNSXOnly())
+	assert.True(t, loadedCfg2.EnableAntreaNSXInterworking)
+	assert.False(t, loadedCfg2.EnableVPCNetwork)
+}
+
+func TestVCConfigCredentialValidationDoesNotLogCredentials(t *testing.T) {
+	const secret = "synthetic-password-for-log-regression"
+	const username = "synthetic-user-for-log-regression"
+	tests := []struct {
+		name      string
+		user      string
+		password  string
+		wantError bool
+		wantLog   string
+	}{
+		{name: "missing user", password: secret, wantError: true, wantLog: "VCUser is missing"},
+		{name: "missing password", user: username, wantError: true, wantLog: "VCPassword is missing"},
+		{name: "complete credentials", user: username, password: secret},
+		{name: "no credentials"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			core, logs := observer.New(zap.InfoLevel)
+			original := configLog
+			configLog = zap.New(core).Sugar()
+			t.Cleanup(func() { configLog = original })
+
+			config := &VCConfig{VCEndPoint: "vc.example", SsoDomain: "example.local", HttpsPort: 443, VCUser: tt.user, VCPassword: tt.password}
+			err := config.validate()
+			if tt.wantError {
+				require.Error(t, err)
+				require.Contains(t, logs.All()[0].Message, tt.wantLog)
+			} else {
+				require.NoError(t, err)
+			}
+			for _, entry := range logs.All() {
+				assert.NotContains(t, entry.Message, secret)
+				assert.NotContains(t, entry.Message, username)
+				assert.NotContains(t, entry.ContextMap(), secret)
+				assert.NotContains(t, entry.ContextMap(), username)
+			}
+		})
+	}
 }

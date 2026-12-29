@@ -6,15 +6,18 @@ package nsx
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/auth"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/auth/jwt"
@@ -66,10 +69,18 @@ func TestParseURL(t *testing.T) {
 
 	for _, v := range testcases {
 		src := v.sourceURL
-		host, scheme, _ := parseURL(src)
+		host, scheme, err := ParseEndpointURL(src)
+		assert.NoError(t, err)
 		assert.Equal(t, host, v.expectHost, "they should be equal")
 		assert.Equal(t, scheme+"://"+host, v.expectURL, "they should be equal")
 	}
+}
+
+func TestParseEndpointURLInvalid(t *testing.T) {
+	host, scheme, err := ParseEndpointURL("https://[invalid")
+	assert.Error(t, err)
+	assert.Empty(t, host)
+	assert.Empty(t, scheme)
 }
 
 type ncpCertProvider struct{}
@@ -156,6 +167,37 @@ func TestCreateAuthSession(t *testing.T) {
 	err = ep.createAuthSession(nil, nil, "admin", "password", jar)
 	assert.Equal(err.Error(), "no token in response", "Auth should be failed")
 
+}
+
+func TestKeepAliveUpdatesHealthAfterTransportFailure(t *testing.T) {
+	connectionError := errors.New("connection refused")
+	var transportError error
+	client := &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		if transportError != nil {
+			return nil, transportError
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"healthy":true}`)),
+		}, nil
+	})}
+	endpoint, err := NewEndpoint("https://manager.example", client, client, ratelimiter.NewFixRateLimiter(10), nil)
+	require.NoError(t, err)
+	checker := &NSXHealthChecker{cluster: &Cluster{endpoints: []*Endpoint{endpoint}}}
+
+	require.NoError(t, endpoint.keepAlive())
+	require.Equal(t, UP, endpoint.Status())
+	require.NoError(t, checker.CheckNSXHealth(nil))
+
+	transportError = connectionError
+	require.ErrorIs(t, endpoint.keepAlive(), connectionError)
+	assert.Equal(t, DOWN, endpoint.Status())
+	assert.Error(t, checker.CheckNSXHealth(nil))
+
+	transportError = nil
+	require.NoError(t, endpoint.keepAlive())
+	assert.Equal(t, UP, endpoint.Status())
+	assert.NoError(t, checker.CheckNSXHealth(nil))
 }
 
 func TestKeepAlive(t *testing.T) {

@@ -39,6 +39,9 @@ jobs:
     - name: Test migration API admission and serialization
       run: make test-migration-api
 
+    - name: Test VPC API admission
+      run: make test-vpc-api
+
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v4
       env:

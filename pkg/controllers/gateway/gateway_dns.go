@@ -11,7 +11,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
-	servicecommon "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/dns"
 	extannotations "github.com/vmware-tanzu/nsx-operator/pkg/third_party/externaldns/annotations"
 	extdns "github.com/vmware-tanzu/nsx-operator/pkg/third_party/externaldns/endpoint"
@@ -23,7 +22,7 @@ func parseDNSHostnamesFromAnnotation(annotations map[string]string) []string {
 	if len(annotations) == 0 {
 		return nil
 	}
-	if _, ok := annotations[servicecommon.AnnotationsDNSSkip]; ok {
+	if dnsSkipEnabled(annotations) {
 		return nil
 	}
 	return extannotations.HostnamesFromAnnotations(annotations)

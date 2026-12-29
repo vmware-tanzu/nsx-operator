@@ -2,11 +2,23 @@ package subnetport
 
 import (
 	"context"
+	"sync"
 
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 )
+
+// InitializeSegmentPortCleanup discovers segment ports without querying VPC subnet ports.
+func InitializeSegmentPortCleanup(service common.Service) (*SubnetPortService, error) {
+	ports := &SubnetPortService{Service: service, SegmentPortStore: setupSegmentPortStore()}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	failures := make(chan error, 1)
+	service.InitializeResourceStore(&wg, failures, common.ResourceTypeSegmentPort, nil, ports.SegmentPortStore)
+	close(failures)
+	return ports, <-failures
+}
 
 func (service *SubnetPortService) CleanupBeforeVPCDeletion(ctx context.Context) error {
 	objs := service.SubnetPortStore.List()

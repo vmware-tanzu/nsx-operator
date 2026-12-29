@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/agiledragon/gomonkey/v2"
@@ -32,7 +31,7 @@ import (
 )
 
 func createIPAddressAllocationService(t *testing.T) (*IPAddressAllocationService, *gomock.Controller, *mocks.MockIPAddressAllocationClient) {
-	config2 := nsx.NewConfig("localhost", "1", "1", []string{}, 10, 3, 20, 20, true, true, true, ratelimiter.AIMD, nil, nil, []string{})
+	config2 := nsx.NewConfig("localhost", "1", "1", []string{}, false, 10, 3, 20, 20, true, true, true, ratelimiter.AIMD, nil, nil, []string{})
 
 	cluster, _ := nsx.NewCluster(config2)
 	rc := cluster.NewRestConnector()
@@ -91,23 +90,13 @@ func Test_InitializeIPAddressAllocationStore(t *testing.T) {
 
 	// Init failed
 	patch.Reset()
-	var callCount int32
-	patch = gomonkey.ApplyMethod(reflect.TypeOf(&commonService), "InitializeResourceStore", func(_ *common.Service, wg *sync.WaitGroup,
-		fatalErrors chan error, resourceTypeValue string, tags []model.Tag, store common.Store,
-	) {
-		defer wg.Done()
-		if atomic.AddInt32(&callCount, 1) > 1 {
-			fatalErrors <- errors.New("init failed")
-		} else {
-			return
-		}
+	patch = gomonkey.ApplyMethod(reflect.TypeOf(&fakeQueryClient{}), "List", func(_ *fakeQueryClient, _ string, _ *string, _ *string, _ *int64, _ *bool, _ *string) (model.SearchResponse, error) {
+		return model.SearchResponse{}, errors.New("init failed")
 	})
 	defer patch.Reset()
 
 	_, err = InitializeIPAddressAllocation(commonService, vpcService, true)
-	if err != nil {
-		assert.EqualError(t, err, "init failed")
-	}
+	assert.ErrorContains(t, err, "init failed")
 }
 
 func TestIPAddressAllocationService_DeleteIPAddressAllocation(t *testing.T) {

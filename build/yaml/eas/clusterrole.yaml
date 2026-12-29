@@ -10,10 +10,11 @@ rules:
   - ipblockusages
   - vpcserviceprofiles
   - subnetstatuses
+  - subnetippools
   verbs: ["get", "list"]
 - apiGroups: ["eas.nsx.vmware.com"]
   resources:
-  - subnetippools
+  - subnetippools/ipallocations
   - subnetdhcpserverstats
   - subnetdhcpserverleases
   - vpcipblockallocationstates

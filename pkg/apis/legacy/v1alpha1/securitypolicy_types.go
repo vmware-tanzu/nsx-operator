@@ -108,8 +108,10 @@ type IPBlock struct {
 	CIDR string `json:"cidr"`
 }
 
+// The dyn(self).exists form keeps the integer check within the static CEL cost budget for unbounded port lists.
+
 // SecurityPolicyPort describes protocol and ports for traffic.
-// +kubebuilder:validation:XValidation:rule="!has(self.endPort) || self.endPort >= (has(self.port) ? self.port : 0)",message="endPort must be greater than or equal to port"
+// +kubebuilder:validation:XValidation:rule="!has(self.endPort) || (has(self.port) ? dyn(self).exists(field, field == 'port' && type(self.port) == int && self.endPort >= self.port) : self.endPort >= 0)",message="endPort must be greater than or equal to the integer port (0 when omitted)"
 type SecurityPolicyPort struct {
 	// Protocol(TCP, UDP) is the protocol to match traffic.
 	// It is TCP by default.
@@ -117,7 +119,9 @@ type SecurityPolicyPort struct {
 	Protocol corev1.Protocol `json:"protocol,omitempty"`
 	// Port is the name or port number.
 	Port intstr.IntOrString `json:"port,omitempty"`
-	// EndPort defines the end of port range.
+	// EndPort defines the inclusive end of a port range.
+	// When both fields are set, Port must be an integer no greater than EndPort.
+	// An omitted Port is treated as zero for this comparison.
 	EndPort int `json:"endPort,omitempty"`
 }
 

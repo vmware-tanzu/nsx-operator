@@ -90,10 +90,14 @@ func TestNamespaceWebhookMatchesAllSupervisorNamespaceVersions(t *testing.T) {
 	require.Len(t, config.Webhooks, 1)
 	hook := config.Webhooks[0]
 	require.Equal(t, admissionv1.Fail, *hook.FailurePolicy)
-	require.Len(t, hook.Rules, 1)
+	require.Len(t, hook.Rules, 2)
 	require.Equal(t, []string{"iaas.vmware.com"}, hook.Rules[0].APIGroups)
 	require.Equal(t, []string{"*"}, hook.Rules[0].APIVersions)
 	require.Equal(t, []string{"supervisornamespaces"}, hook.Rules[0].Resources)
+	require.Equal(t, []string{""}, hook.Rules[1].APIGroups)
+	require.Equal(t, []string{"v1"}, hook.Rules[1].APIVersions)
+	require.Equal(t, []string{"namespaces"}, hook.Rules[1].Resources)
+	require.Equal(t, []admissionv1.OperationType{admissionv1.Create, admissionv1.Delete}, hook.Rules[1].Operations)
 }
 
 func TestWorkloadWebhookFiltersOnlyLoadBalancerServices(t *testing.T) {
@@ -101,8 +105,8 @@ func TestWorkloadWebhookFiltersOnlyLoadBalancerServices(t *testing.T) {
 	require.NoError(t, err)
 	var config admissionv1.ValidatingWebhookConfiguration
 	require.NoError(t, yaml.Unmarshal(data, &config))
-	require.Len(t, config.Webhooks, 3)
-	var serviceHook, workloadHook, virtualMachineHook *admissionv1.ValidatingWebhook
+	require.Len(t, config.Webhooks, 4)
+	var serviceHook, workloadHook, virtualMachineHook, networkInterfaceHook *admissionv1.ValidatingWebhook
 	for i := range config.Webhooks {
 		hook := &config.Webhooks[i]
 		switch hook.Name {
@@ -112,16 +116,25 @@ func TestWorkloadWebhookFiltersOnlyLoadBalancerServices(t *testing.T) {
 			workloadHook = hook
 		case "virtualmachine-cutover.migration.network.vmware.com":
 			virtualMachineHook = hook
+		case "networkinterface-cutover.migration.network.vmware.com":
+			networkInterfaceHook = hook
 		}
 	}
 	require.NotNil(t, serviceHook)
 	require.NotNil(t, workloadHook)
 	require.NotNil(t, virtualMachineHook)
+	require.NotNil(t, networkInterfaceHook)
+	require.Equal(t, []string{"netoperator.vmware.com"}, networkInterfaceHook.Rules[0].APIGroups)
+	require.Equal(t, []string{"*"}, networkInterfaceHook.Rules[0].APIVersions)
+	require.ElementsMatch(t, []string{"networkinterfaces", "networkinterfaces/status"}, networkInterfaceHook.Rules[0].Resources)
+	require.Equal(t, admissionv1.Fail, *networkInterfaceHook.FailurePolicy)
 	require.Equal(t, []string{"services"}, serviceHook.Rules[0].Resources)
 	require.Len(t, serviceHook.MatchConditions, 1)
 	require.Contains(t, serviceHook.MatchConditions[0].Expression, "object != null")
 	require.Contains(t, serviceHook.MatchConditions[0].Expression, "oldObject != null")
 	require.Contains(t, serviceHook.MatchConditions[0].Expression, "LoadBalancer")
+	require.Empty(t, workloadHook.MatchConditions, "pod requests must not bypass the migration validator by controller identity")
+	require.Empty(t, virtualMachineHook.MatchConditions, "VM requests must not bypass the migration validator by controller identity")
 	require.Len(t, workloadHook.Rules, 1)
 	require.Equal(t, []string{"pods"}, workloadHook.Rules[0].Resources)
 	require.NotNil(t, workloadHook.NamespaceSelector)

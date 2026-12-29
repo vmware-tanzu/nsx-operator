@@ -56,6 +56,9 @@ func CompareNSXRestore(k8sClient client.Client, nsxClient *nsx.Client) (bool, er
 		}
 	}
 	annotations := obj.GetAnnotations()
+	if annotations == nil {
+		annotations = make(map[string]string)
+	}
 
 	forceRestoreStr, ok := annotations[AnnotationForceRestore]
 	if ok {
@@ -89,16 +92,18 @@ func CompareNSXRestore(k8sClient client.Client, nsxClient *nsx.Client) (bool, er
 		return false, fmt.Errorf("failed to get NSX restore status: %w", err)
 	}
 	log.Info("Get restore status from NSX", "restoreStatus", restoreStatus)
+	if restoreStatus.Status == nil || restoreStatus.Status.Value == nil {
+		return false, fmt.Errorf("NSX restore response is missing the status value")
+	}
 	if *restoreStatus.Status.Value == RestoreStatusInitial {
 		return false, nil
 	} else if *restoreStatus.Status.Value != RestoreStatusSuccess {
 		return false, fmt.Errorf("NSX restore not succeeds with status %s", *restoreStatus.Status.Value)
 	}
-	endTime := *restoreStatus.RestoreEndTime
-	if lastEndTime < endTime {
-		return true, nil
+	if restoreStatus.RestoreEndTime == nil {
+		return false, fmt.Errorf("successful NSX restore response is missing the end time")
 	}
-	return false, nil
+	return lastEndTime < *restoreStatus.RestoreEndTime, nil
 }
 
 func updateRestoreEndTime(k8sClient client.Client) error {
@@ -119,6 +124,9 @@ func updateRestoreEndTime(k8sClient client.Client) error {
 			return err
 		}
 		annotations := obj.GetAnnotations()
+		if annotations == nil {
+			annotations = make(map[string]string)
+		}
 		annotations[AnnotationRestoreEndTime] = strconv.Itoa(int(time.Now().UnixMilli()))
 		obj.SetAnnotations(annotations)
 		return k8sClient.Update(ctx, obj)

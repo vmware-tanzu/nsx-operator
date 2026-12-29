@@ -47,6 +47,7 @@ type routeReconciler interface {
 	registerWatcher(mgr ctrl.Manager, opts controller.Options, listenerSetEnabled bool) error
 	getKind() string
 	fetchExistingOwnerNNSet(ctx context.Context, c client.Client) (sets.Set[types.NamespacedName], error)
+	enqueueRoute(ctx context.Context, nn types.NamespacedName) error
 	setRouteIndexField(mgr ctrl.Manager, listenerSetEnabled bool) error
 }
 
@@ -88,6 +89,7 @@ func (r *genericRouteReconciler[PT, T, PI]) routeParentListenerSetIndexFunc(obj 
 // genericRouteReconciler implements reconcile.Reconciler for one Route kind (HTTP/GRPC/TLS) using objCreator PT.
 type genericRouteReconciler[PT RouteObject[T], T any, PI Object[T]] struct {
 	client                 client.Client
+	apiReader              client.Reader
 	dns                    dns.DNSRecordProvider
 	ipCache                *gatewayIPCache
 	ipCacheWarmedOnStartup *atomic.Bool
@@ -106,6 +108,11 @@ func (r *genericRouteReconciler[PT, T, PI]) Reconcile(ctx context.Context, req c
 
 	if err := r.client.Get(ctx, req.NamespacedName, route); err != nil {
 		if apierrors.IsNotFound(err) { // Route gone: drop DNS owner rows
+			if r.apiReader != nil {
+				if readErr := r.apiReader.Get(ctx, req.NamespacedName, route); readErr == nil || !apierrors.IsNotFound(readErr) {
+					return common.ResultRequeueAfter10sec, nil
+				}
+			}
 			if _, derr := r.dns.DeleteRecordByOwnerNN(ctx, r.kind, req.Namespace, req.Name); derr != nil {
 				log.Error(derr, "failed to delete DNS records for route", "route", routeKey)
 				return common.RequeueResultFromReconcileError(derr), nil
@@ -291,6 +298,7 @@ func newRouteReconciler[PT RouteObject[T], T any, PI Object[T]](
 ) *genericRouteReconciler[PT, T, PI] {
 	gr := &genericRouteReconciler[PT, T, PI]{
 		client:                 r.Client,
+		apiReader:              r.APIReader,
 		dns:                    r.DNS,
 		ipCache:                r.ipCache,
 		ipCacheWarmedOnStartup: &r.ipCacheWarmedOnStartup,
@@ -597,6 +605,19 @@ func mergeTargetsUnion(a, b extdns.Targets) extdns.Targets {
 	out = append(out, a...)
 	out = append(out, b...)
 	return extdns.NewTargets(out...)
+}
+
+func (r *genericRouteReconciler[PT, T, PI]) enqueueRoute(ctx context.Context, nn types.NamespacedName) error {
+	obj := new(T)
+	route := any(obj).(PI)
+	route.SetNamespace(nn.Namespace)
+	route.SetName(nn.Name)
+	select {
+	case r.resyncCh <- event.TypedGenericEvent[*T]{Object: obj}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (r *genericRouteReconciler[PT, T, PI]) resyncRouteDNS(ctx context.Context, gwNN types.NamespacedName, lsList []gatewayv1.ListenerSet) {

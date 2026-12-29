@@ -139,6 +139,10 @@ test-migration: generate-migration manifests-migration test-migration-api ## Tes
 test-migration-api: generate-migration manifests-migration ## Test migration API admission and serialization in the API module.
 	cd pkg/apis && go test ./migration/v1alpha1
 
+.PHONY: test-vpc-api
+test-vpc-api: ## Test VPC APIs in the API module.
+	cd pkg/apis && go test ./vpc/v1alpha1
+
 .PHONY: build-clean
 build-clean: generate fmt vet ## Build clean binary.
 	@mkdir -p $(BINDIR)

@@ -50,12 +50,14 @@ type DNSRecordSpec struct {
 
 // DNSRecordStatus defines the observed state of DNSRecord.
 type DNSRecordStatus struct {
-	// FQDN is the fully qualified domain name returned by NSX after a successful sync.
+	// FQDN is the fully qualified domain name returned after a successful sync.
 	// +optional
 	FQDN string `json:"fqdn,omitempty"`
 
 	// Conditions represents the latest available observations of the DNSRecord's current state.
 	// +optional
+	// +listType=map
+	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 

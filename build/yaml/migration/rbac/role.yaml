@@ -14,10 +14,65 @@ rules:
   - create
   - patch
 - apiGroups:
+  - ""
+  resources:
+  - namespaces
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  - services
+  verbs:
+  - list
+- apiGroups:
+  - crd.nsx.vmware.com
+  resources:
+  - ipaddressallocations
+  - subnetipreservations
+  - subnets
+  - vpcnetworkconfigurations
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
+  - namespaces
+  verbs:
+  - list
+  - watch
+- apiGroups:
   - migration.network.vmware.com
   resources:
   - controlplanenetworktransitions
-  - namespacenetworktransitions
+  verbs:
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - migration.network.vmware.com
+  resources:
+  - networkresourcetransitions
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - crd.nsx.vmware.com
+  resources:
+  - subnetipreservations
+  - subnetports
+  - ipaddressallocations
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - netoperator.vmware.com
+  resources:
+  - vdnsubnetlinks
   verbs:
   - get
   - list
@@ -32,6 +87,38 @@ rules:
   - patch
   - update
 - apiGroups:
+  - migration.network.vmware.com
+  resources:
+  - namespacenetworktransitions
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - netoperator.vmware.com
+  resources:
+  - ipaddressallocations
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+- apiGroups:
+  - iaas.vmware.com
+  resources:
+  - supervisornamespaces
+  verbs:
+  - get
+  - patch
+- apiGroups:
+  - netoperator.vmware.com
+  resources:
+  - ipaddressallocations
+  - networkinterfaces
+  - vdnsubnetlinks
+  verbs:
+  - list
+- apiGroups:
   - netoperator.vmware.com
   resources:
   - ippools
@@ -40,6 +127,35 @@ rules:
   verbs:
   - get
   - list
+- apiGroups:
+  - netoperator.vmware.com
+  resources:
+  - vdnsubnetlinks
+  verbs:
+  - create
+  - get
+  - list
+- apiGroups:
+  - netoperator.vmware.com
+  resourceNames:
+  - default
+  resources:
+  - networksettings
+  verbs:
+  - get
+- apiGroups:
+  - netoperator.vmware.com
+  resources:
+  - namespacenetworkconfigurations
+  - workloadnetworkconfigurations
+  verbs:
+  - get
+- apiGroups:
+  - vmoperator.vmware.com
+  resources:
+  - virtualmachines
+  verbs:
+  - list
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -47,6 +163,20 @@ metadata:
   name: supervisor-network-migration-operator
   namespace: vmware-system-nsx
 rules:
+- apiGroups:
+  - ""
+  resourceNames:
+  - nsx-ncp-config
+  resources:
+  - configmaps
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - list
 - apiGroups:
   - coordination.k8s.io
   resources:

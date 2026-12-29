@@ -38,8 +38,7 @@ type VPCEndpointService struct {
 // InitializeVPCEndpoint loads existing NSX state into the store.
 func InitializeVPCEndpoint(service common.Service, vpcService common.VPCServiceProvider, ipAllocationService common.IPAddressAllocationServiceProvider) (*VPCEndpointService, error) {
 	wg := sync.WaitGroup{}
-	wgDone := make(chan bool)
-	fatalErrors := make(chan error)
+	fatalErrors := make(chan error, 1)
 
 	vpcEndpointService := &VPCEndpointService{Service: service, VPCService: vpcService, IPAllocationService: ipAllocationService}
 	vpcEndpointService.VPCEndpointStore = buildVPCEndpointStore()
@@ -49,14 +48,9 @@ func InitializeVPCEndpoint(service common.Service, vpcService common.VPCServiceP
 		[]model.Tag{{Scope: String(common.TagScopeCluster), Tag: String(service.NSXClient.NsxConfig.Cluster)}},
 		vpcEndpointService.VPCEndpointStore)
 
-	go func() {
-		wg.Wait()
-		close(wgDone)
-	}()
-	select {
-	case <-wgDone:
-		break
-	case err := <-fatalErrors:
+	wg.Wait()
+	close(fatalErrors)
+	for err := range fatalErrors {
 		return vpcEndpointService, err
 	}
 	return vpcEndpointService, nil

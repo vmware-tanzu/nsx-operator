@@ -199,10 +199,14 @@ const (
 	// (full path: /orgs/{org}/projects/{project}/dns-records/{id}). Must match PolicyResourceDnsRecord.PathKey.
 	PathSegmentDnsRecords = "dns-records"
 
-	MemberTypeNamespace      = "Namespace"
+	MemberTypeNamespace      = "SupervisorNamespace"
 	MemberTypeVirtualMachine = "VirtualMachine"
 	VMTypePod                = "POD"
 	VMTypeRegular            = "REGULAR"
+
+	// Tag scopes populated by NSX Supervisor discovery, independent of operator tags.
+	TagScopeSupervisorNamespaceName = "kubernetes.io/metadata.name"
+	TagScopeSupervisorCluster       = "vSphereClusterID"
 )
 
 var (
@@ -321,10 +325,11 @@ func (info *VPCResourceInfo) GetVPCPath() string {
 }
 
 type VPCConnectionStatus struct {
-	GatewayConnectionReady  bool
-	GatewayConnectionReason string
-	ServiceClusterReady     bool
-	ServiceClusterReason    string
+	GatewayConnectionReady     bool
+	GatewayConnectionReason    string
+	ServiceClusterReady        bool
+	ServiceClusterReason       string
+	DistributedConnectionReady bool
 }
 
 type GatewayPrefixInfo struct {

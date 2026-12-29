@@ -49,7 +49,7 @@ type IPAddressAllocationList struct {
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.allocationSize) || has(self.allocationSize)", message="allocationSize is required once set"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.allocationIPs) || has(self.allocationIPs)", message="allocationIPs is required once set"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.ipv6AllocationPrefixLength) || has(self.ipv6AllocationPrefixLength)", message="ipv6AllocationPrefixLength is required once set"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.usedFor) || has(self.usedFor)", message="usedFor is required once set"
+// +kubebuilder:validation:XValidation:rule="has(self.usedFor) == has(oldSelf.usedFor)", message="usedFor cannot be added or removed after creation"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.ipBlockName) || has(self.ipBlockName)", message="ipBlockName is required once set"
 // +kubebuilder:validation:XValidation:rule="!has(self.allocationSize) || !has(self.ipAddressType) || self.ipAddressType == 'IPv4'", message="allocationSize can only be set when ipAddressType is IPv4"
 // +kubebuilder:validation:XValidation:rule="!has(self.ipv6AllocationPrefixLength) || self.ipAddressType == 'IPv6'", message="ipv6AllocationPrefixLength can only be set when ipAddressType is IPv6"

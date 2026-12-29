@@ -47,7 +47,11 @@ func newPodV2TestReconciler(t *testing.T, precreated bool, stale bool) (*PodReco
 	if err := v1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "ns", UID: "12345678-1234-1234-1234-123456789abc"}, Spec: v1.PodSpec{NodeName: "esx1"}}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "ns", UID: "12345678-1234-1234-1234-123456789abc",
+			Annotations: map[string]string{servicecommon.AnnotationPodNodeType: servicecommon.PodNodeTypeVirtualNode}},
+		Spec: v1.PodSpec{NodeName: "virtual-node"},
+	}
 	ss := &v1alpha1.SubnetSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "default-pod", Namespace: "ns", Labels: map[string]string{servicecommon.LabelDefaultNetwork: servicecommon.DefaultPodNetwork}},
 		Spec:       v1alpha1.SubnetSetSpec{IPAddressType: v1alpha1.IPAddressTypeIPv4},

@@ -17,30 +17,38 @@ func SplitHostnameAnnotation(input string) []string {
 	return strings.Split(strings.TrimSpace(strings.ReplaceAll(input, " ", "")), ",")
 }
 
-// HostnamesFromAnnotations extracts hostnames from annotations, preferring the stable
-// hostname annotation with fallback to the legacy alpha annotation.
-func HostnamesFromAnnotations(input map[string]string, hostnameKeys ...string) []string {
-	if len(input) == 0 {
-		return nil
-	}
+// HostnameAnnotationValue returns the raw hostname annotation value, preferring the stable
+// hostname annotation with fallback to the legacy alpha annotation when the stable key is absent.
+// ok is false when neither annotation is set.
+func HostnameAnnotationValue(input map[string]string, hostnameKeys ...string) (value string, ok bool) {
 	key := HostnameKey
 	if len(hostnameKeys) > 0 {
 		key = hostnameKeys[0]
 		if key == "" {
-			return nil
+			return "", false
 		}
 	}
 
-	if annotation, ok := input[key]; ok {
-		return SplitHostnameAnnotation(annotation)
+	if annotation, found := input[key]; found {
+		return annotation, true
 	}
 
 	// Fall back to legacy alpha prefix if standard prefix key is absent.
 	if strings.HasPrefix(key, AnnotationKeyPrefix) {
 		legacyKey := LegacyAnnotationPrefix + strings.TrimPrefix(key, AnnotationKeyPrefix)
-		if annotation, ok := input[legacyKey]; ok {
-			return SplitHostnameAnnotation(annotation)
+		if annotation, found := input[legacyKey]; found {
+			return annotation, true
 		}
 	}
-	return nil
+	return "", false
+}
+
+// HostnamesFromAnnotations extracts hostnames from annotations, preferring the stable
+// hostname annotation with fallback to the legacy alpha annotation.
+func HostnamesFromAnnotations(input map[string]string, hostnameKeys ...string) []string {
+	annotation, ok := HostnameAnnotationValue(input, hostnameKeys...)
+	if !ok {
+		return nil
+	}
+	return SplitHostnameAnnotation(annotation)
 }

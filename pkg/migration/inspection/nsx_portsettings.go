@@ -10,6 +10,8 @@ import (
 
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/vpcs/subnets"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/search"
+	"k8s.io/utils/ptr"
 )
 
 // PortSettingsClient is implemented by the NSX SDK PortSettingsClient.
@@ -47,6 +49,28 @@ func DVPGIdentity(vcenterUUID, dvpgID string) (string, error) {
 
 func dvpgIdentity(vcenterUUID, dvpgID string) string {
 	return vcenterUUID + ":" + dvpgID
+}
+
+// FindMigrationPortSettings searches across VPCs so a conversion in a different
+// target cannot be mistaken for an unconverted DVPG.
+func FindMigrationPortSettings(ctx context.Context, queryClient search.QueryClient, tag model.Tag) ([]model.VpcSubnetPortSetting, error) {
+	if queryClient == nil || ptr.Deref(tag.Scope, "") != DVPGTagScope || ptr.Deref(tag.Tag, "") == "" {
+		return nil, fmt.Errorf("NSX search client and migration DVPG tag are required")
+	}
+	query := `resource_type:VpcSubnetPortSetting AND tags.scope:migration.network.vmware.com\/dvpg AND marked_for_delete:false`
+	var matches []model.VpcSubnetPortSetting
+	err := searchPolicyResources(ctx, queryClient, query, model.VpcSubnetPortSettingBindingType(), func(setting model.VpcSubnetPortSetting) {
+		for _, current := range setting.Tags {
+			if ptr.Deref(current.Scope, "") == DVPGTagScope && ptr.Deref(current.Tag, "") == *tag.Tag {
+				matches = append(matches, setting)
+				break
+			}
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return matches, nil
 }
 
 // NSXPortSettingReader reads PortSettings tagged for migration from one subnet.

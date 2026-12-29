@@ -2,15 +2,19 @@ package networkinfo
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"path"
 	"reflect"
 	"slices"
 
+	stderrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apitypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
@@ -269,38 +273,149 @@ func getServiceClusterStatus(nc *v1alpha1.VPCNetworkConfiguration) (bool, string
 	return serviceClusterReady, reason
 }
 
-func updateVPCNetworkConfigurationStatusWithAliveVPCs(ctx context.Context, client client.Client, ncName string, getAliveVPCsFn func(ncName string) ([]*model.Vpc, error)) {
-	// read v1alpha1.VPCNetworkConfiguration by ncName
-	nc := &v1alpha1.VPCNetworkConfiguration{}
-	err := client.Get(ctx, apitypes.NamespacedName{Name: ncName}, nc)
-	if err != nil {
-		log.Error(err, "Failed to get VPCNetworkConfiguration", "Name", ncName)
-		return
-	}
+const managedVPCPathIndex = "status.vpcs.vpcPath"
 
-	if getAliveVPCsFn != nil {
-		aliveVPCs := sets.New[string]()
-		vpcList, err := getAliveVPCsFn(ncName)
-		if err != nil {
-			log.Error(err, "Failed to get alive VPCs", "Name", ncName)
-			return
+func managedVPCStatusPaths(obj client.Object) []string {
+	nc := obj.(*v1alpha1.VPCNetworkConfiguration)
+	if nc.Spec.VPC != "" {
+		return nil
+	}
+	var paths []string
+	for _, info := range nc.Status.VPCs {
+		if info.VPCPath != "" {
+			paths = append(paths, info.VPCPath)
 		}
-		for _, vpc := range vpcList {
-			aliveVPCs.Insert(*vpc.DisplayName)
+	}
+	return paths
+}
+
+// An informer can first report a path after DELETE has evicted the VPC and
+// checked the index. The worker verifies the full path with NSX before pruning.
+func (r *NetworkInfoReconciler) enqueueMissingVPCPath(vpcPath string) {
+	stored := r.Service.VpcStore.GetByKey(path.Base(vpcPath))
+	if stored == nil || stored.Path == nil || *stored.Path != vpcPath {
+		r.vpcStatusQueue.Add(vpcPath)
+	}
+}
+
+// Recover status left by an earlier process. A store miss schedules an NSX
+// lookup; it is not evidence that the VPC was deleted.
+func (r *NetworkInfoReconciler) recoverMissingVPCStatuses(ctx context.Context, vpcs []model.Vpc) error {
+	var configs v1alpha1.VPCNetworkConfigurationList
+	if err := r.Client.List(ctx, &configs); err != nil {
+		return err
+	}
+	stored := sets.New[string]()
+	for _, vpc := range vpcs {
+		if vpc.Path != nil {
+			stored.Insert(*vpc.Path)
 		}
-		var newVPCInfos []v1alpha1.VPCInfo
-		for _, vpcInfo := range nc.Status.VPCs {
-			if aliveVPCs.Has(vpcInfo.Name) {
-				newVPCInfos = append(newVPCInfos, vpcInfo)
+	}
+	missing := sets.New[string]()
+	for i := range configs.Items {
+		for _, path := range managedVPCStatusPaths(&configs.Items[i]) {
+			if !stored.Has(path) {
+				missing.Insert(path)
 			}
 		}
-		nc.Status.VPCs = newVPCInfos
-		if err := client.Status().Update(ctx, nc); err != nil {
-			log.Error(err, "Failed to update VPCNetworkConfiguration status", "Name", ncName, "nc.Status.VPCs", nc.Status.VPCs)
-			return
-		}
-		log.Info("Updated VPCNetworkConfiguration status", "Name", ncName, "nc.Status.VPCs", nc.Status.VPCs)
 	}
+	var errs []error
+	for path := range missing {
+		if r.vpcStatusQueue != nil {
+			r.vpcStatusQueue.Add(path)
+		} else if err := r.pruneVPCStatusPath(ctx, path, true); err != nil {
+			// Restore calls CollectGarbage before Start and needs the outcome here.
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (r *NetworkInfoReconciler) runVPCStatusQueue(ctx context.Context) error {
+	context.AfterFunc(ctx, r.vpcStatusQueue.ShutDown)
+	if err := retry.OnError(retry.DefaultBackoff, func(error) bool { return ctx.Err() == nil }, func() error {
+		return r.recoverMissingVPCStatuses(ctx, r.Service.ListVPC())
+	}); err != nil {
+		log.Error(err, "Failed to discover missing VPCs at startup")
+	}
+	for ctx.Err() == nil && r.processNextVPCStatus(ctx) {
+	}
+	return nil
+}
+
+func (r *NetworkInfoReconciler) processNextVPCStatus(ctx context.Context) bool {
+	path, shutdown := r.vpcStatusQueue.Get()
+	if shutdown {
+		return false
+	}
+	defer r.vpcStatusQueue.Done(path)
+	if err := r.pruneVPCStatusPath(ctx, path, true); err != nil && ctx.Err() == nil {
+		log.Error(err, "Retrying VPC status cleanup", "VPC", path)
+		r.vpcStatusQueue.AddRateLimited(path)
+	} else {
+		r.vpcStatusQueue.Forget(path)
+	}
+	return true
+}
+
+// A successful DELETE confirms the path on the synchronous fast path. For
+// queued work, check NSX again because the path might now refer to a live VPC.
+func (r *NetworkInfoReconciler) pruneVPCStatusPath(ctx context.Context, path string, verifyAbsent bool) error {
+	var options []client.ListOption
+	if r.vpcStatusQueue != nil {
+		options = append(options, client.MatchingFields{managedVPCPathIndex: path})
+	}
+	var configs v1alpha1.VPCNetworkConfigurationList
+	if err := r.Client.List(ctx, &configs, options...); err != nil {
+		return err
+	}
+	if r.vpcStatusQueue == nil {
+		// In restore mode the manager has not registered the field index.
+		configs.Items = slices.DeleteFunc(configs.Items, func(nc v1alpha1.VPCNetworkConfiguration) bool {
+			return !slices.Contains(managedVPCStatusPaths(&nc), path)
+		})
+	}
+	if len(configs.Items) == 0 {
+		return nil
+	}
+	if verifyAbsent {
+		missing, err := r.vpcMissingFromNSX(path)
+		if err != nil || !missing {
+			return err
+		}
+	}
+	var errs []error
+	for i := range configs.Items {
+		nc := &configs.Items[i]
+		nc.Status.VPCs = slices.DeleteFunc(nc.Status.VPCs, func(info v1alpha1.VPCInfo) bool {
+			return info.VPCPath == path
+		})
+		// The resource version from List protects other status or spec changes.
+		if err := client.IgnoreNotFound(r.Client.Status().Update(ctx, nc)); err != nil {
+			errs = append(errs, fmt.Errorf("update VPCNetworkConfiguration %s status: %w", nc.Name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (r *NetworkInfoReconciler) vpcMissingFromNSX(path string) (bool, error) {
+	vpc, err := r.Service.GetVPCFromNSXByPath(path)
+	if err == nil && vpc.MarkedForDelete != nil && *vpc.MarkedForDelete {
+		return false, fmt.Errorf("VPC %s is still being deleted", path)
+	}
+	var nsxErr *nsxutil.NSXApiError
+	if errors.As(err, &nsxErr) && nsxErr.Type() == stderrors.ErrorType_NOT_FOUND {
+		// NSX can also return 404 while the object is being indexed.
+		if nsxErr.ApiError != nil && nsxErr.ErrorCode != nil && *nsxErr.ErrorCode == 500090 {
+			return false, err
+		}
+		return true, nil
+	}
+	var notFound stderrors.NotFound
+	if errors.As(err, &notFound) {
+		return true, nil
+	}
+	return false, err
 }
 
 func filterTagFromNSXVPC(nsxVPC *model.Vpc, tagName string) string {

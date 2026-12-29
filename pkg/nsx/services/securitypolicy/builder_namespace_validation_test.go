@@ -95,9 +95,7 @@ func TestNativeSelectorLongKeyConsistency(t *testing.T) {
 					require.NoError(t, err)
 					assert.Equal(t, wantScope, strings.SplitN(value, "|", 2)[0])
 					if operator == v1.LabelSelectorOpDoesNotExist {
-						tagOperator, err := conditions[0].StringField("operator")
-						require.NoError(t, err)
-						assert.Equal(t, "EQUALS", tagOperator)
+						assert.NotContains(t, conditions[0].Fields(), "operator")
 						scopeOperator, err := conditions[0].StringField("scope_operator")
 						require.NoError(t, err)
 						assert.Equal(t, "NOTEQUALS", scopeOperator)
@@ -123,10 +121,10 @@ func TestNativeCriteriaLimits(t *testing.T) {
 	}{
 		{name: "namespace peer", namespace: true, labelLimit: 4},
 		{name: "namespace peer In", namespace: true, in: true, labelLimit: 3},
-		{name: "pod peer", labelLimit: 13},
-		{name: "pod peer In", in: true, labelLimit: 12},
-		{name: "appliedTo", target: true, labelLimit: 13},
-		{name: "appliedTo In", target: true, in: true, labelLimit: 12},
+		{name: "pod peer", labelLimit: 12},
+		{name: "pod peer In", in: true, labelLimit: 11},
+		{name: "appliedTo", target: true, labelLimit: 12},
+		{name: "appliedTo In", target: true, in: true, labelLimit: 11},
 	} {
 		for _, overflow := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/overflow=%t", tc.name, overflow), func(t *testing.T) {
@@ -446,7 +444,7 @@ func TestNativeEmptyTargetExpressions(t *testing.T) {
 	addedCount, totalConds, err := service.updateNativeTargetExpressions(sp, &sp.Spec.AppliedTo[0], group)
 	require.NoError(t, err)
 	assert.Equal(t, 1, addedCount)
-	assert.Equal(t, 2, totalConds)
+	assert.Equal(t, 3, totalConds)
 	assert.NotEmpty(t, group.Expression)
 
 	policyGroup, path, err := service.buildNativePolicyGroup(sp, "sp_created_for", nil)

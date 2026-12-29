@@ -695,6 +695,15 @@ func TestPredicateFuncsGateway(t *testing.T) {
 		newSkip := baseProgrammedGW("gw", 1, 1, metav1.ConditionTrue)
 		newSkip.Annotations = map[string]string{servicecommon.AnnotationsDNSSkip: "true"}
 		assert.True(t, p.Update(event.UpdateEvent{ObjectOld: newTrue, ObjectNew: newSkip}))
+		for _, value := range []string{"false", "", "other"} {
+			next := newTrue.DeepCopy()
+			next.Annotations = map[string]string{servicecommon.AnnotationsDNSSkip: value}
+			assert.True(t, p.Update(event.UpdateEvent{ObjectOld: newSkip, ObjectNew: next}), "true to %q must reconcile", value)
+			assert.False(t, p.Update(event.UpdateEvent{ObjectOld: next, ObjectNew: newTrue}), "%q and absent have the same meaning", value)
+		}
+		normalizedTrue := newSkip.DeepCopy()
+		normalizedTrue.Annotations[servicecommon.AnnotationsDNSSkip] = " TRUE "
+		assert.False(t, p.Update(event.UpdateEvent{ObjectOld: newSkip, ObjectNew: normalizedTrue}))
 
 		// Status.Addresses changed:
 		newAddr := baseProgrammedGW("gw", 1, 1, metav1.ConditionTrue)

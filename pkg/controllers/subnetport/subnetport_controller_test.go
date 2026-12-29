@@ -1117,7 +1117,7 @@ func TestSubnetPortReconciler_Reconcile(t *testing.T) {
 				return nil
 			})
 		defer patchesUpdateSubnetStatusOnSubnetPort.Reset()
-		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client, _ *config.NSXOperatorConfig) bool {
+		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client) bool {
 			return false
 		})
 		defer patchesRestoreVifFeatureEnabled.Reset()
@@ -1324,7 +1324,7 @@ func TestSubnetPortReconciler_Reconcile(t *testing.T) {
 		})
 		defer patchesGetAddressBindingBySubnetPort.Reset()
 
-		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client, _ *config.NSXOperatorConfig) bool {
+		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client) bool {
 			return false
 		})
 		defer patchesRestoreVifFeatureEnabled.Reset()
@@ -1384,7 +1384,7 @@ func TestSubnetPortReconciler_Reconcile(t *testing.T) {
 		defer patchesGetSubnetByIP.Reset()
 		k8sClient.EXPECT().Update(gomock.Any(), gomock.Any(), client.DryRunAll).Return(fmt.Errorf("webhook no route to host")).Times(retry.DefaultRetry.Steps)
 
-		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client, _ *config.NSXOperatorConfig) bool {
+		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client) bool {
 			return false
 		})
 		defer patchesRestoreVifFeatureEnabled.Reset()
@@ -1432,7 +1432,7 @@ func TestSubnetPortReconciler_Reconcile(t *testing.T) {
 		defer patchesGetSubnetByIP.Reset()
 		// Notice: Update(..., client.DryRunAll) is NOT called because it fails fast!
 
-		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client, _ *config.NSXOperatorConfig) bool {
+		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client) bool {
 			return false
 		})
 		defer patchesRestoreVifFeatureEnabled.Reset()
@@ -1516,7 +1516,7 @@ func TestSubnetPortReconciler_Reconcile(t *testing.T) {
 		})
 		defer patchesGetAddressBindingBySubnetPort.Reset()
 
-		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client, _ *config.NSXOperatorConfig) bool {
+		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client) bool {
 			return false
 		})
 		defer patchesRestoreVifFeatureEnabled.Reset()
@@ -1601,7 +1601,7 @@ func TestSubnetPortReconciler_Reconcile(t *testing.T) {
 			})
 		defer patchesUpdateSubnetStatusOnSubnetPort.Reset()
 
-		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client, _ *config.NSXOperatorConfig) bool {
+		patchesRestoreVifFeatureEnabled := gomonkey.ApplyFunc(nsx.RestoreVifFeatureEnabled, func(_ *nsx.Client) bool {
 			return false
 		})
 		defer patchesRestoreVifFeatureEnabled.Reset()
@@ -2298,7 +2298,7 @@ func TestSubnetPortReconciler_GarbageCollector(t *testing.T) {
 		a.Items[0].Name = "addressBinding1"
 		return nil
 	})
-	patches := gomonkey.ApplyPrivateMethod(r, "collectAddressBindingGarbage", func(_ *SubnetPortReconciler, _ context.Context, _, _ *string) {})
+	patches := gomonkey.ApplyPrivateMethod(r, "updateAddressBindingStatuses", func(_ *SubnetPortReconciler, _ context.Context, _ []v1alpha1.AddressBinding, _ *string) {})
 	defer patches.Reset()
 	r.CollectGarbage(context.Background())
 }
@@ -3224,7 +3224,7 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 						}}
 					})
 				patches.ApplyFunc((*subnetport.SubnetPortService).AllocatePortFromSubnet,
-					func(s *subnetport.SubnetPortService, nsxSubnet *model.VpcSubnet, sharedSubnet bool, interfaceType v1alpha1.IPAddressType, staticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding) (bool, error) {
+					func(s *subnetport.SubnetPortService, nsxSubnet *model.VpcSubnet, sharedSubnet bool, interfaceType v1alpha1.IPAddressType, staticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding, portUID ...types.UID) (bool, error) {
 						return true, nil
 					})
 				return patches
@@ -3338,7 +3338,7 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 				})
 
 				patches.ApplyFunc(common.AllocateSubnetFromSubnetSet,
-					func(client client.Client, apiReader client.Reader, subnetSet *v1alpha1.SubnetSet, vpcService servicecommon.VPCServiceProvider, subnetService servicecommon.SubnetServiceProvider, subnetPortService servicecommon.SubnetPortServiceProvider, interfaceType v1alpha1.IPAddressType, rawStaticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding) (string, v1alpha1.StaticIPAllocationType, *types.UID, *sync.RWMutex, error) {
+					func(client client.Client, apiReader client.Reader, subnetSet *v1alpha1.SubnetSet, vpcService servicecommon.VPCServiceProvider, subnetService servicecommon.SubnetServiceProvider, subnetPortService servicecommon.SubnetPortServiceProvider, interfaceType v1alpha1.IPAddressType, rawStaticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding, enableNetworkMigration bool, portUID ...types.UID) (string, v1alpha1.StaticIPAllocationType, *types.UID, *sync.RWMutex, error) {
 						return "subnet-path-1", v1alpha1.StaticIPAllocationTypeIPv4, nil, nil, nil
 					})
 				return patches
@@ -3396,7 +3396,7 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 					})
 
 				patches.ApplyFunc(common.AllocateSubnetFromSubnetSet,
-					func(client client.Client, apiReader client.Reader, subnetSet *v1alpha1.SubnetSet, vpcService servicecommon.VPCServiceProvider, subnetService servicecommon.SubnetServiceProvider, subnetPortService servicecommon.SubnetPortServiceProvider, interfaceType v1alpha1.IPAddressType, rawStaticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding) (string, v1alpha1.StaticIPAllocationType, *types.UID, *sync.RWMutex, error) {
+					func(client client.Client, apiReader client.Reader, subnetSet *v1alpha1.SubnetSet, vpcService servicecommon.VPCServiceProvider, subnetService servicecommon.SubnetServiceProvider, subnetPortService servicecommon.SubnetPortServiceProvider, interfaceType v1alpha1.IPAddressType, rawStaticIPAllocationType v1alpha1.StaticIPAllocationType, addressBindings []v1alpha1.PortAddressBinding, enableNetworkMigration bool, portUID ...types.UID) (string, v1alpha1.StaticIPAllocationType, *types.UID, *sync.RWMutex, error) {
 						return "subnet-path-1", v1alpha1.StaticIPAllocationTypeIPv4, nil, nil, nil
 					})
 				return patches
@@ -3417,6 +3417,7 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 					func(s *subnetport.SubnetPortStore, uid types.UID) (*model.VpcSubnetPort, error) {
 						return nil, nil
 					})
+				k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 				patches.ApplyFunc((*SubnetPortReconciler).getSubnetBySubnetPort, func(r *SubnetPortReconciler, subnetPort *v1alpha1.SubnetPort) (string, error) {
 					return "subnet-path-1", nil
 				})
@@ -3450,6 +3451,7 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 					func(s *subnetport.SubnetPortStore, uid types.UID) (*model.VpcSubnetPort, error) {
 						return nil, nil
 					})
+				k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 				patches.ApplyFunc((*SubnetPortReconciler).getSubnetBySubnetPort, func(r *SubnetPortReconciler, subnetPort *v1alpha1.SubnetPort) (string, error) {
 					return "", errors.New("mocked getSubnetBySubnetPort error")
 				})
@@ -3482,8 +3484,10 @@ func TestSubnetPortReconciler_CheckAndGetSubnetPathForSubnetPort(t *testing.T) {
 			patches := tt.prepareFunc(t, r)
 			defer patches.Reset()
 			r.restoreMode = tt.restoreMode
-			// Expanded to consume 8 return values properly
-			isExisting, isStale, subnetPath, _, _, interfaceType, _, err := r.CheckAndGetSubnetPathForSubnetPort(ctx, tt.subnetport)
+			isExisting, isStale, subnetPath, uid, lock, interfaceType, _, err := r.CheckAndGetSubnetPathForSubnetPort(ctx, tt.subnetport)
+			if lock != nil {
+				defer common.RUnlockSubnetSet(*uid, lock)
+			}
 			assert.Equal(t, tt.expectedIsStale, isStale)
 			assert.Equal(t, tt.expectedIsExisting, isExisting)
 			if tt.expectedErr != "" {
@@ -3984,12 +3988,6 @@ func TestSubnetPortReconciler_getSubnetBySubnetPort(t *testing.T) {
 		}, nil
 	})
 
-	// SubnetPort with default SubnetSet
-	patches.ApplyFunc(common.GetDefaultSubnetSetByNamespace, func(client client.Client, namespace string, resourceType string) (*v1alpha1.SubnetSet, error) {
-		return &v1alpha1.SubnetSet{
-			ObjectMeta: metav1.ObjectMeta{Name: "vm-default", Namespace: "ns-1"},
-		}, nil
-	})
 	patches.ApplyFunc((*subnet.SubnetService).GetSubnetByCR, func(s *subnet.SubnetService, subnet *v1alpha1.Subnet) (*model.VpcSubnet, error) {
 		return &model.VpcSubnet{
 			Path:        servicecommon.String("/subnet-1"),
@@ -4021,7 +4019,7 @@ func TestSubnetPortReconciler_getSubnetBySubnetPort(t *testing.T) {
 				},
 			},
 		},
-	}, subnetCR)
+	}, subnetCR, nil)
 	assert.Nil(t, err)
 	assert.Equal(t, "/subnet-1", subnetPath)
 
@@ -4041,7 +4039,7 @@ func TestSubnetPortReconciler_getSubnetBySubnetPort(t *testing.T) {
 				},
 			},
 		},
-	}, subnetCR)
+	}, subnetCR, nil)
 	assert.Contains(t, err.Error(), "failed to find Subnet matching")
 
 	// SubnetPort with Subnet - not pass subnet
@@ -4060,11 +4058,10 @@ func TestSubnetPortReconciler_getSubnetBySubnetPort(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, nil, nil)
 	assert.Contains(t, err.Error(), "Subnet CR ns-1/subnet-1 not provided")
 
 	// SubnetPort with SubnetSet
-	k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 	subnetPath, err = r.getSubnetBySubnetPort(&v1alpha1.SubnetPort{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "SubnetPort-1",
@@ -4080,7 +4077,7 @@ func TestSubnetPortReconciler_getSubnetBySubnetPort(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, nil, &v1alpha1.SubnetSet{})
 	assert.Nil(t, err)
 	assert.Equal(t, "/subnet-3", subnetPath)
 
@@ -4097,7 +4094,7 @@ func TestSubnetPortReconciler_getSubnetBySubnetPort(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
+	}, nil, &v1alpha1.SubnetSet{})
 	assert.Nil(t, err)
 	assert.Equal(t, "/subnet-4", subnetPath)
 }
@@ -5166,6 +5163,7 @@ func TestSubnetPortReconciler_updateSubnetPortStatusConditions(t *testing.T) {
 		newConditions    []v1alpha1.Condition
 		expectErr        bool
 		expectConditions bool
+		notFound         bool
 	}{
 		{
 			name: "conditions updated",
@@ -5201,14 +5199,28 @@ func TestSubnetPortReconciler_updateSubnetPortStatusConditions(t *testing.T) {
 			expectErr:        false,
 			expectConditions: false,
 		},
+		{
+			name: "deleted SubnetPort stops status retry",
+			subnetPort: &v1alpha1.SubnetPort{
+				ObjectMeta: metav1.ObjectMeta{Name: "sp-3", Namespace: "ns-1"},
+				Status: v1alpha1.SubnetPortStatus{
+					Conditions: []v1alpha1.Condition{{Type: v1alpha1.Ready, Status: corev1.ConditionTrue}},
+				},
+			},
+			newConditions: []v1alpha1.Condition{{Type: v1alpha1.Ready, Status: corev1.ConditionFalse}},
+			notFound:      true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			k8sClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, key types.NamespacedName, obj *v1alpha1.SubnetPort, opts ...client.GetOption) error {
+				if tt.notFound {
+					return apierrors.NewNotFound(corev1.Resource("subnetports"), tt.subnetPort.Name)
+				}
 				obj.Status = tt.latestSubnetPort.Status
 				return nil
-			})
+			}).Times(1)
 			if tt.expectConditions {
 				fakewriter := fakeStatusWriter{}
 				k8sClient.EXPECT().Status().Return(fakewriter)
@@ -6902,7 +6914,7 @@ func TestSubnetPortReconciler_CollectGarbage_PreservesReusedPort(t *testing.T) {
 			return nil
 		})
 
-	patchesCollectAB := gomonkey.ApplyPrivateMethod(r, "collectAddressBindingGarbage", func(_ *SubnetPortReconciler, _ context.Context, _, _ *string) {})
+	patchesCollectAB := gomonkey.ApplyPrivateMethod(r, "updateAddressBindingStatuses", func(_ *SubnetPortReconciler, _ context.Context, _ []v1alpha1.AddressBinding, _ *string) {})
 	defer patchesCollectAB.Reset()
 
 	err := r.CollectGarbage(context.Background())
@@ -7127,6 +7139,18 @@ func TestSubnetPortReconciler_Reconcile_ReuseSubnetPort(t *testing.T) {
 		})
 	defer patchesReuse.Reset()
 
+	// Reuse must bypass ordinary CIDR selection/reservation and its deferred
+	// release, including on retry. The existing port owns its allocation.
+	patchesReuse.ApplyMethod(r, "CheckAndGetSubnetPathForSubnetPort",
+		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort) (bool, bool, string, *types.UID, *sync.RWMutex, v1alpha1.IPAddressType, v1alpha1.StaticIPAllocationType, error) {
+			t.Error("reused ports must not allocate a new address")
+			return false, false, "", nil, nil, "", "", fmt.Errorf("unexpected allocation")
+		})
+	patchesReuse.ApplyMethod(r.SubnetPortService, "ReleasePortInSubnet",
+		func(_ *subnetport.SubnetPortService, _ string, _ v1alpha1.IPAddressType, _ v1alpha1.StaticIPAllocationType, _ []v1alpha1.PortAddressBinding) {
+			t.Error("reused ports must not release an unreserved address")
+		})
+
 	patchesReuse.ApplyPrivateMethod(r, "updateSubnetPortIPType",
 		func(_ *SubnetPortReconciler, _ context.Context, _ *v1alpha1.SubnetPort, _ v1alpha1.IPAddressType, _ *model.VpcSubnet) error {
 			return nil
@@ -7261,7 +7285,7 @@ func TestSubnetPortReconciler_CollectGarbage_PreservesPortWithOriginUID(t *testi
 			return nil
 		})
 
-	patchesCollectAB := gomonkey.ApplyPrivateMethod(r, "collectAddressBindingGarbage", func(_ *SubnetPortReconciler, _ context.Context, _, _ *string) {})
+	patchesCollectAB := gomonkey.ApplyPrivateMethod(r, "updateAddressBindingStatuses", func(_ *SubnetPortReconciler, _ context.Context, _ []v1alpha1.AddressBinding, _ *string) {})
 	defer patchesCollectAB.Reset()
 
 	err := r.CollectGarbage(context.Background())

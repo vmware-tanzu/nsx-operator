@@ -253,7 +253,8 @@ spec:
               nsxProjectID:
                 description: |-
                   NSXProjectID selects a pre-existing NSX project; omission selects the default project.
-                  Once supplied, the ID cannot be changed or removed. Omission is fixed when execution starts.
+                  It may be added, corrected, or removed during Evaluate. It is frozen after Execute
+                  starts and cannot change after an LB SNAT allocation has been accepted.
                 maxLength: 256
                 minLength: 1
                 type: string
@@ -297,9 +298,6 @@ spec:
               rule: '!has(self.networkConfiguration) || !has(self.networkConfiguration.lbSNATIPs)
                 || size(self.networkConfiguration.lbSNATIPs) == 0 || !has(self.targetLBProvider)
                 || self.targetLBProvider == ''NSX_LB'''
-            - message: nsxProjectID cannot change once supplied
-              rule: '!has(oldSelf.nsxProjectID) || (has(self.nsxProjectID) && self.nsxProjectID
-                == oldSelf.nsxProjectID)'
           status:
             description: Status reports observed progress.
             properties:
@@ -572,6 +570,36 @@ spec:
                 x-kubernetes-list-map-keys:
                 - fieldName
                 x-kubernetes-list-type: map
+              resolvedSourceContext:
+                description: |-
+                  ResolvedSourceContext records the non-secret source identity confirmed by Evaluate.
+                  It is tied to the Evaluate generation and reused by Execute retries. SupervisorID
+                  remains in the external VCFA/WCP context and is never persisted here.
+                properties:
+                  evaluatedGeneration:
+                    description: |-
+                      EvaluatedGeneration identifies the desired transition generation whose source
+                      context was successfully resolved.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  nsxComputeManagerID:
+                    description: NSXComputeManagerID is the NSX identity corresponding
+                      to that vCenter.
+                    maxLength: 255
+                    minLength: 1
+                    type: string
+                  vCenterInstanceUUID:
+                    description: VCenterInstanceUUID identifies the vCenter authenticated
+                      by the manager.
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                required:
+                - evaluatedGeneration
+                - nsxComputeManagerID
+                - vCenterInstanceUUID
+                type: object
               sourceLBProvider:
                 description: |-
                   SourceLBProvider identifies the discovered source load balancer provider.

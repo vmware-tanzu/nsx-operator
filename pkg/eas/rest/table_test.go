@@ -33,22 +33,30 @@ func TestIpBlockRangesSummary(t *testing.T) {
 }
 
 func TestSubnetIPPoolsSummary(t *testing.T) {
-	assert.Equal(t, "<none>", subnetIPPoolsSummary(&easv1alpha1.SubnetIPPools{}))
+	assert.Equal(t, "<none>", subnetIPPoolsSummary(&easv1alpha1.SubnetIPPool{}))
 
-	pools := &easv1alpha1.SubnetIPPools{
+	pools := &easv1alpha1.SubnetIPPool{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "id1",
 			Namespace: "ns",
 		},
 		IPAddressType: "IPv4",
-		PoolUsage: &easv1alpha1.PoolUsage{
-			AvailableIPs: 7,
+		PoolUsage: &easv1alpha1.IPPoolUsage{
+			AvailableIPsCount: "7",
 		},
 	}
 	s := subnetIPPoolsSummary(pools)
 	assert.Contains(t, s, "id1")
 	assert.Contains(t, s, "IPv4")
 	assert.Contains(t, s, "availableIPs:7")
+
+	pools.IPAddressType = easv1alpha1.IPv6
+	pools.PoolUsage.AvailableIPsCount = "18446744073709551616"
+	assert.Equal(t, "id1(type:IPv6,availableIPs:18446744073709551616)", subnetIPPoolsSummary(pools))
+	pools.PoolUsage.AvailableIPsCount = "0"
+	assert.Equal(t, "id1(type:IPv6,availableIPs:0)", subnetIPPoolsSummary(pools))
+	pools.PoolUsage.AvailableIPsCount = ""
+	assert.Equal(t, "id1(type:IPv6,availableIPs:-)", subnetIPPoolsSummary(pools))
 }
 
 func TestSubnetDHCPStatsSummary(t *testing.T) {
