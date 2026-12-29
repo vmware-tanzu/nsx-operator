@@ -585,13 +585,13 @@ func (data *TestData) waitForNamespaceDeletionContext(ctx context.Context, names
 				"phase", lastNamespace.Status.Phase, "deletionTimestamp", lastNamespace.DeletionTimestamp,
 				"finalizers", lastNamespace.Spec.Finalizers, "conditions", lastNamespace.Status.Conditions)
 		}
-		data.logNamespaceDeletionDiagnostics(namespace)
+		data.logNamespaceDeletionDiagnostics(namespace, err)
 		return fmt.Errorf("timed out or failed waiting for Namespace %q deletion after %s: %w; last GET error: %v", namespace, timeout, err, lastErr)
 	}
 	return nil
 }
 
-func (data *TestData) logNamespaceDeletionDiagnostics(namespace string) {
+func (data *TestData) logNamespaceDeletionDiagnostics(namespace string, waitErr error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -600,7 +600,7 @@ func (data *TestData) logNamespaceDeletionDiagnostics(namespace string) {
 		log.Error(err, "Failed to inspect Namespace after deletion wait", "namespace", namespace)
 		return
 	}
-	log.Error(nil, "Namespace deletion is still pending", "namespace", namespace, "phase", ns.Status.Phase,
+	log.Error(waitErr, "Namespace deletion is still pending", "namespace", namespace, "phase", ns.Status.Phase,
 		"deletionTimestamp", ns.DeletionTimestamp, "finalizers", ns.Spec.Finalizers, "conditions", ns.Status.Conditions)
 
 	events, err := data.clientset.CoreV1().Events(namespace).List(ctx, metav1.ListOptions{})
