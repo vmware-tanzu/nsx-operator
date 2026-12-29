@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	vapierrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	"github.com/vmware/vsphere-automation-sdk-go/runtime/bindings"
 	"github.com/vmware/vsphere-automation-sdk-go/runtime/data"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
@@ -346,6 +347,54 @@ func TestIPAddressAllocationService_CreateOrUpdateIPAddressAllocation(t *testing
 		mockVPCIPAddressallocationclient.EXPECT().Get("default", "project-1", "vpc-1", *pending.Id).Return(foreign, nil)
 		require.ErrorContains(t, returnservice.Apply(&pending, []common.VPCResourceInfo{{OrgID: "default", ProjectID: "project-1", VPCID: "vpc-1"}}), "no longer active for owner")
 		require.Empty(t, returnservice.ipAddressAllocationStore.List())
+	})
+
+	t.Run("recreates a pending allocation that disappears from NSX", func(t *testing.T) {
+		require.NoError(t, returnservice.ipAddressAllocationStore.Delete(&alloc))
+		cr := ipa1.DeepCopy()
+		cr.Status.AllocationIPs = ""
+		var current model.VpcIpAddressAllocation
+		capturePatch := func(_, _, _, id string, desired model.VpcIpAddressAllocation) error {
+			current = desired
+			current.Path = String(fmt.Sprintf("%s/ip-address-allocations/%s", vpcPath, id))
+			return nil
+		}
+		readCurrent := func(_, _, _, id string) (model.VpcIpAddressAllocation, error) {
+			assert.Equal(t, id, *current.Id)
+			return current, nil
+		}
+		transientErr := errors.New("temporary NSX error")
+		gomock.InOrder(
+			mockVPCIPAddressallocationclient.EXPECT().Patch("default", "project-1", "vpc-1", gomock.Any(), gomock.Any()).DoAndReturn(capturePatch),
+			mockVPCIPAddressallocationclient.EXPECT().Get("default", "project-1", "vpc-1", gomock.Any()).DoAndReturn(readCurrent),
+			mockVPCIPAddressallocationclient.EXPECT().Get("default", "project-1", "vpc-1", gomock.Any()).Return(model.VpcIpAddressAllocation{}, transientErr),
+			mockVPCIPAddressallocationclient.EXPECT().Get("default", "project-1", "vpc-1", gomock.Any()).Return(model.VpcIpAddressAllocation{}, *vapierrors.NewNotFound()),
+			mockVPCIPAddressallocationclient.EXPECT().Patch("default", "project-1", "vpc-1", gomock.Any(), gomock.Any()).DoAndReturn(capturePatch),
+			mockVPCIPAddressallocationclient.EXPECT().Get("default", "project-1", "vpc-1", gomock.Any()).
+				DoAndReturn(func(org, project, vpc, id string) (model.VpcIpAddressAllocation, error) {
+					current.AllocationIps = alloc.AllocationIps
+					return readCurrent(org, project, vpc, id)
+				}),
+		)
+		_, err := returnservice.CreateOrUpdateIPAddressAllocation(cr, false)
+		require.ErrorIs(t, err, ErrRealizationPending)
+		_, err = returnservice.CreateOrUpdateIPAddressAllocation(cr, false)
+		require.ErrorIs(t, err, transientErr)
+		cached, err := returnservice.indexedIPAddressAllocation(cr.UID)
+		require.NoError(t, err)
+		require.NotNil(t, cached)
+
+		_, err = returnservice.CreateOrUpdateIPAddressAllocation(cr, false)
+		require.ErrorIs(t, err, ErrRealizationPending)
+		cached, err = returnservice.indexedIPAddressAllocation(cr.UID)
+		require.NoError(t, err)
+		require.Nil(t, cached)
+
+		changed, err := returnservice.CreateOrUpdateIPAddressAllocation(cr, false)
+		require.NoError(t, err)
+		assert.True(t, changed)
+		assert.Equal(t, *alloc.AllocationIps, cr.Status.AllocationIPs)
+		require.NoError(t, returnservice.ipAddressAllocationStore.Delete(&current))
 	})
 
 	t.Run("test update CR status when operator is restarted", func(t *testing.T) {

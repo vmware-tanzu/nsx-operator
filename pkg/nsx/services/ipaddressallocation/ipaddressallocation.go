@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 
+	vapierrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -166,7 +167,16 @@ func (service *IPAddressAllocationService) CreateOrUpdateIPAddressAllocation(obj
 			}
 			current, err := service.NSXClient.IPAddressAllocationClient.Get(vpc.OrgID, vpc.ProjectID, vpc.VPCID, *existingIPAddressAllocation.Id)
 			if err != nil {
-				return false, nsxutil.TransNSXApiError(err)
+				err = nsxutil.TransNSXApiError(err)
+				if !isIPAddressAllocationNotFound(err) {
+					return false, err
+				}
+				// The pending object disappeared from NSX. Evict it so the next
+				// reconcile can run the normal creation and ownership checks.
+				if err := service.ipAddressAllocationStore.Delete(existingIPAddressAllocation); err != nil {
+					return false, err
+				}
+				return false, ErrRealizationPending
 			}
 			if getOwnerUID(&current) != string(obj.UID) || (current.MarkedForDelete != nil && *current.MarkedForDelete) {
 				return false, fmt.Errorf("allocation %s is no longer active for IPAddressAllocation %s", *existingIPAddressAllocation.Id, obj.UID)
@@ -223,6 +233,15 @@ func (service *IPAddressAllocationService) CreateOrUpdateIPAddressAllocation(obj
 		return true, nil
 	}
 	return false, nil
+}
+
+func isIPAddressAllocationNotFound(err error) bool {
+	var nsxErr *nsxutil.NSXApiError
+	var sdkNotFound vapierrors.NotFound
+	var sdkNotFoundPtr *vapierrors.NotFound
+	return errors.Is(err, nsxutil.HttpNotFoundError) ||
+		(errors.As(err, &nsxErr) && nsxErr.Type() == vapierrors.ErrorType_NOT_FOUND) ||
+		errors.As(err, &sdkNotFound) || errors.As(err, &sdkNotFoundPtr)
 }
 
 func prepareExistingAllocationUpdate(desired, existing *model.VpcIpAddressAllocation, dnsEnabled bool) {
