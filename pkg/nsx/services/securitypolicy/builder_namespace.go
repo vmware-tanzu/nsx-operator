@@ -33,10 +33,7 @@ func (service *SecurityPolicyService) isNamespaceGroupSupported() bool {
 // buildNativeCondition builds a Condition expression for inventory-based groups.
 // The NSX API uses: resource_type=Condition, member_type, key=Tag, operator, value=scope|tag, scope_operator.
 func (service *SecurityPolicyService) buildNativeCondition(memberType, value, operator, scopeOp string) *data.StructValue {
-	condition := service.buildExpression("Condition", memberType, value, "Tag", operator, scopeOp)
-	// Native inventory member types require an explicit operator, including scope-only negation.
-	condition.Fields()["operator"] = data.NewStringValue(operator)
-	return condition
+	return service.buildExpression("Condition", memberType, value, "Tag", operator, scopeOp)
 }
 
 // buildNativeNamespaceCondition builds a SupervisorNamespace tag condition.
