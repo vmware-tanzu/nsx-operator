@@ -4545,3 +4545,46 @@ func TestRestoreRealizedNSXServiceAccountPartialRestoreGuards(t *testing.T) {
 		})
 	}
 }
+
+func TestCreatePIAndCCPSelectsRoleAndScope(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		tenant bool
+		role   string
+	}{
+		{name: "legacy", role: "ccp_internal_operator"},
+		{name: "tenant", tenant: true, role: "ccp_internal_tenant"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ClearCCPConnectionCapacityFull()
+			t.Cleanup(ClearCCPConnectionCapacityFull)
+			s := &NSXServiceAccountService{Service: newFakeCommonService()}
+			s.SetUpStore()
+			obj := newTestServiceAccount()
+			var piRequest mpmodel.PrincipalIdentityWithCertificate
+			var ccpRequest model.ClusterControlPlane
+			patches := gomonkey.ApplyMethod(s.NSXClient.WithCertificateClient, "Create", func(_ *fakeWithCertificateClient, req mpmodel.PrincipalIdentityWithCertificate) (mpmodel.PrincipalIdentity, error) {
+				piRequest = req
+				return mpmodel.PrincipalIdentity{Name: req.Name, Tags: req.Tags}, nil
+			})
+			defer patches.Reset()
+			patches.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Update", func(_ *fakeClusterControlPlanesClient, _, _, _ string, req model.ClusterControlPlane) (model.ClusterControlPlane, error) {
+				ccpRequest = req
+				id, name := "cluster-id", "account"
+				req.NodeId, req.Id = &id, &name
+				return req, nil
+			})
+			_, err := s.createPIAndCCP("account", "/orgs/o/projects/p/vpcs/v", "cert", nil, obj, tc.tenant)
+			require.NoError(t, err)
+			require.Len(t, piRequest.RolesForPaths, 2)
+			require.Len(t, piRequest.RolesForPaths[1].Roles, 1)
+			assert.Equal(t, tc.role, *piRequest.RolesForPaths[1].Roles[0].Role)
+			if tc.tenant {
+				require.NotNil(t, ccpRequest.ScopePath)
+				assert.Equal(t, "/orgs/o/projects/p/vpcs/v", *ccpRequest.ScopePath)
+			} else {
+				assert.Nil(t, ccpRequest.ScopePath)
+			}
+		})
+	}
+}

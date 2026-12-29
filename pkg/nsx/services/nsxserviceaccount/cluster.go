@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/legacy/v1alpha1"
+	"github.com/vmware-tanzu/nsx-operator/pkg/config"
 	"github.com/vmware-tanzu/nsx-operator/pkg/logger"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
@@ -53,6 +54,7 @@ var (
 
 	isProtectedTrue = true
 	vpcRole         = "ccp_internal_operator"
+	tenantVPCRole   = "ccp_internal_tenant"
 	readerPath      = "/"
 	readerRole      = "cluster_info_reader"
 
@@ -295,15 +297,23 @@ func (s *NSXServiceAccountService) CreateOrUpdateNSXServiceAccount(ctx context.C
 		}
 		vpcPath, multiTenancy = obj.Status.VPCPath, true
 	} else if obj.Status.ClusterID == "" && s.NSXClient.NSXCheckVersion(nsx.ServiceAccountMultiTenancy) {
-		if s.VPCResolver == nil {
-			return fmt.Errorf("VPC resolver is not available for namespace %s", obj.Namespace)
+		namespace := &v1.Namespace{}
+		if err := s.Client.Get(ctx, types.NamespacedName{Name: obj.Namespace}, namespace); err != nil {
+			return fmt.Errorf("get namespace %s: %w", obj.Namespace, err)
 		}
-		var err error
-		vpcPath, err = s.VPCResolver.GetNamespaceVPCPath(ctx, obj.Namespace)
-		if err != nil {
-			return err
+		if config.IsVPCNamespace(namespace) {
+			if s.VPCResolver == nil {
+				return fmt.Errorf("VPC resolver is not available for namespace %s", obj.Namespace)
+			}
+			var err error
+			vpcPath, err = s.VPCResolver.GetNamespaceVPCPath(ctx, obj.Namespace)
+			if err != nil {
+				return err
+			}
+			multiTenancy = true
+		} else if !config.IsT1Namespace(namespace) {
+			return fmt.Errorf("network provider is not available for namespace %s", obj.Namespace)
 		}
-		multiTenancy = true
 	}
 
 	// get proxy
@@ -449,6 +459,10 @@ func (s *NSXServiceAccountService) createPIAndCCP(normalizedClusterName string, 
 			return "", err
 		}
 	}
+	role := vpcRole
+	if tenantScoped {
+		role = tenantVPCRole
+	}
 	// create PI
 	log.Debug("createPIAndCCP")
 	hasPI := len(s.PrincipalIdentityStore.GetByIndex(common.TagScopeNSXServiceAccountCRUID, string(obj.UID))) > 0
@@ -467,7 +481,7 @@ func (s *NSXServiceAccountService) createPIAndCCP(normalizedClusterName string, 
 			}, {
 				Path: &vpcPath,
 				Roles: []mpmodel.Role{{
-					Role: &vpcRole,
+					Role: &role,
 				}},
 			}},
 			CertificatePem: &cert,
@@ -489,7 +503,7 @@ func (s *NSXServiceAccountService) createPIAndCCP(normalizedClusterName string, 
 			for _, binding := range pi.RolesForPaths {
 				if binding.Path != nil && *binding.Path == vpcPath {
 					for _, role := range binding.Roles {
-						if role.Role != nil && *role.Role == vpcRole {
+						if role.Role != nil && *role.Role == tenantVPCRole {
 							matchesScope = true
 						}
 					}
