@@ -14,6 +14,7 @@ import (
 	vapierrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
 	vapidata "github.com/vmware/vsphere-automation-sdk-go/runtime/data"
 	nsxmodel "github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
+	"k8s.io/utils/ptr"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/config"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
@@ -48,10 +49,11 @@ func TestClientIsLazyAndSharedAcrossConcurrentHandlers(t *testing.T) {
 
 type workflowClientStub struct {
 	delete func(string) error
+	get    func(string) (*vapidata.StructValue, error)
 }
 
-func (s workflowClientStub) Delete(id string) error                  { return s.delete(id) }
-func (workflowClientStub) Get(string) (*vapidata.StructValue, error) { return nil, nil }
+func (s workflowClientStub) Delete(id string) error                       { return s.delete(id) }
+func (s workflowClientStub) Get(id string) (*vapidata.StructValue, error) { return s.get(id) }
 func (workflowClientStub) List(*string, *string, *int64, *bool, *string) (nsxmodel.PolicyWorkflowListResult, error) {
 	return nsxmodel.PolicyWorkflowListResult{}, nil
 }
@@ -74,6 +76,75 @@ func TestDeleteWorkflowIsIdempotentForRecordedMissingWorkflow(t *testing.T) {
 	require.NoError(t, s.DeleteWorkflow(context.Background(), "workflow-1"))
 	require.Equal(t, "workflow-1", deleted)
 	require.ErrorContains(t, s.DeleteWorkflow(context.Background(), ""), "workflow ID is required")
+}
+
+func TestWorkflowCleanupRecognizesSDKNotFoundValue(t *testing.T) {
+	notFound := *vapierrors.NewNotFound()
+	s := &Service{client: &nsx.Client{WorkflowsClient: workflowClientStub{
+		get:    func(string) (*vapidata.StructValue, error) { return nil, notFound },
+		delete: func(string) error { return notFound },
+	}}}
+	exists, err := s.CheckWorkflowForCommit(context.Background(), "workflow-1")
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.NoError(t, s.DeleteWorkflow(context.Background(), "workflow-1"))
+}
+
+func TestCheckWorkflowForCommit(t *testing.T) {
+	t.Run("canceled context does not initialize client", func(t *testing.T) {
+		s := NewService()
+		loaded := false
+		s.loadConfig = func() (*config.NSXOperatorConfig, error) {
+			loaded = true
+			return &config.NSXOperatorConfig{}, nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := s.CheckWorkflowForCommit(ctx, "workflow-1")
+		require.ErrorIs(t, err, context.Canceled)
+		require.False(t, loaded)
+	})
+
+	t.Run("workflow client unavailable", func(t *testing.T) {
+		s := &Service{client: &nsx.Client{}}
+		_, err := s.CheckWorkflowForCommit(context.Background(), "workflow-1")
+		require.ErrorContains(t, err, "NSX workflow client is required")
+	})
+
+	t.Run("NSX read error is returned", func(t *testing.T) {
+		wantErr := errors.New("NSX unavailable")
+		s := &Service{client: &nsx.Client{WorkflowsClient: workflowClientStub{
+			get: func(string) (*vapidata.StructValue, error) { return nil, wantErr },
+		}}}
+		_, err := s.CheckWorkflowForCommit(context.Background(), "workflow-1")
+		require.ErrorIs(t, err, wantErr)
+	})
+
+	t.Run("successful conversion exists", func(t *testing.T) {
+		workflow := nsxmodel.DvpgToSubnetWorkflow{
+			Id:           ptr.To("workflow-1"),
+			ResourceType: nsxmodel.DvpgToSubnetWorkflow__TYPE_IDENTIFIER,
+			DesiredState: ptr.To(nsxmodel.DvpgToSubnetWorkflow_DESIRED_STATE_CONVERSION),
+			WorkflowState: &nsxmodel.DvpgToSubnetWorkflowState{
+				Status: ptr.To("SUCCESS"),
+				MigrationStatus: &nsxmodel.DvpgToSubnetMigrationStatus{NsxObject: []nsxmodel.DvpgToSubnetNsxObjectMigrationStatus{{
+					State: ptr.To("COMPLETED"),
+				}}},
+			},
+		}
+		value, bindingErrors := workflow.GetDataValue__()
+		require.Empty(t, bindingErrors)
+		structValue, ok := value.(*vapidata.StructValue)
+		require.True(t, ok)
+		s := &Service{client: &nsx.Client{WorkflowsClient: workflowClientStub{
+			get: func(string) (*vapidata.StructValue, error) { return structValue, nil },
+		}}}
+
+		exists, err := s.CheckWorkflowForCommit(context.Background(), "workflow-1")
+		require.NoError(t, err)
+		require.True(t, exists)
+	})
 }
 
 func TestDeleteWorkflowRetriesUnexpectedErrors(t *testing.T) {
