@@ -18,6 +18,9 @@ import (
 	"github.com/vmware/go-vmware-nsxt/containerinventory"
 	"github.com/vmware/vsphere-automation-sdk-go/runtime/data"
 	mpmodel "github.com/vmware/vsphere-automation-sdk-go/services/nsxt-mp/nsx/model"
+	mpsearch "github.com/vmware/vsphere-automation-sdk-go/services/nsxt-mp/nsx/search"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt-mp/nsx/trust_management"
+	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/infra/sites/enforcement_points"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -28,6 +31,50 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 	"github.com/vmware-tanzu/nsx-operator/pkg/util"
 )
+
+type migrationCCPClient struct {
+	enforcement_points.ClusterControlPlanesClient
+	get    func() (model.ClusterControlPlane, error)
+	update func(model.ClusterControlPlane) (model.ClusterControlPlane, error)
+}
+
+func (c *migrationCCPClient) Get(_, _, _ string) (model.ClusterControlPlane, error) { return c.get() }
+func (c *migrationCCPClient) Update(_, _, _ string, request model.ClusterControlPlane) (model.ClusterControlPlane, error) {
+	return c.update(request)
+}
+
+type migrationPIClient struct {
+	trust_management.PrincipalIdentitiesClient
+	list   func() (mpmodel.PrincipalIdentityList, error)
+	get    func(string) (mpmodel.PrincipalIdentity, error)
+	delete func(string) error
+	create func(mpmodel.PrincipalIdentity) (mpmodel.PrincipalIdentity, error)
+}
+
+func (c *migrationPIClient) List() (mpmodel.PrincipalIdentityList, error)     { return c.list() }
+func (c *migrationPIClient) Get(id string) (mpmodel.PrincipalIdentity, error) { return c.get(id) }
+func (c *migrationPIClient) Delete(id string) error                           { return c.delete(id) }
+func (c *migrationPIClient) Create(pi mpmodel.PrincipalIdentity) (mpmodel.PrincipalIdentity, error) {
+	return c.create(pi)
+}
+
+type migrationCertificateClient struct {
+	trust_management.CertificatesClient
+	cert string
+}
+
+func (c *migrationCertificateClient) Get(_ string, _ *bool, _ *string) (mpmodel.Certificate, error) {
+	return mpmodel.Certificate{PemEncoded: &c.cert}, nil
+}
+
+type migrationQueryClient struct {
+	mpsearch.QueryClient
+	result *data.StructValue
+}
+
+func (c *migrationQueryClient) List(_ string, _ *string, _ *string, _ *int64, _ *bool, _ *string) (mpmodel.SearchResponse, error) {
+	return mpmodel.SearchResponse{Results: []*data.StructValue{c.result}}, nil
+}
 
 func TestUpdateContainerClusterNodeID(t *testing.T) {
 	for _, tc := range []struct {
@@ -127,31 +174,23 @@ func TestMigrateRealizedAccountWaitsForInventoryScope(t *testing.T) {
 	patches := gomonkey.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, _ int) bool { return true })
 	defer patches.Reset()
 	patches.ApplyFunc(config.IsVPCNamespace, func(*corev1.Namespace) bool { return true })
-	patches.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Get", func(_ *fakeClusterControlPlanesClient, _, _, _ string) (model.ClusterControlPlane, error) {
-		return ccp, nil
-	})
-	patches.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Update", func(_ *fakeClusterControlPlanesClient, _, _, _ string, request model.ClusterControlPlane) (model.ClusterControlPlane, error) {
+	s.NSXClient.ClusterControlPlanesClient = &migrationCCPClient{get: func() (model.ClusterControlPlane, error) { return ccp, nil }, update: func(request model.ClusterControlPlane) (model.ClusterControlPlane, error) {
 		assert.Nil(t, request.Certificate)
 		ccp = request
 		return ccp, nil
-	})
-	patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "List", func(_ *fakePrincipalIdentitiesClient) (mpmodel.PrincipalIdentityList, error) {
+	}}
+	s.NSXClient.PrincipalIdentitiesClient = &migrationPIClient{list: func() (mpmodel.PrincipalIdentityList, error) {
 		if pi == nil {
 			return mpmodel.PrincipalIdentityList{}, nil
 		}
 		return mpmodel.PrincipalIdentityList{Results: []mpmodel.PrincipalIdentity{*pi}}, nil
-	})
-	patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Get", func(_ *fakePrincipalIdentitiesClient, _ string) (mpmodel.PrincipalIdentity, error) { return *pi, nil })
-	patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Delete", func(_ *fakePrincipalIdentitiesClient, _ string) error { pi = nil; return nil })
-	patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Create", func(_ *fakePrincipalIdentitiesClient, request mpmodel.PrincipalIdentity) (mpmodel.PrincipalIdentity, error) {
+	}, get: func(_ string) (mpmodel.PrincipalIdentity, error) { return *pi, nil }, delete: func(_ string) error { pi = nil; return nil }, create: func(request mpmodel.PrincipalIdentity) (mpmodel.PrincipalIdentity, error) {
 		replacements++
 		request.Id = &piID
 		pi = &request
 		return request, nil
-	})
-	patches.ApplyMethod(s.NSXClient.CertificatesClient, "Get", func(_ *fakeCertificatesClient, _ string, _ *bool, _ *string) (mpmodel.Certificate, error) {
-		return mpmodel.Certificate{PemEncoded: &cert}, nil
-	})
+	}}
+	s.NSXClient.CertificatesClient = &migrationCertificateClient{cert: cert}
 
 	require.ErrorContains(t, s.MigrateRealizedNSXServiceAccount(ctx, obj), "waiting for container cluster")
 	assert.False(t, obj.Status.MultiTenancy)
@@ -180,19 +219,15 @@ func TestEnsureMigrationPrincipalRecoversAfterDeletion(t *testing.T) {
 	certID, piID := "cert-id", "pi-id"
 	value, convertErrs := common.NewConverter().ConvertToVapi(mpmodel.Certificate{Id: &certID, PemEncoded: &cert}, mpmodel.CertificateBindingType())
 	require.Empty(t, convertErrs)
-	patches := gomonkey.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "List", func(_ *fakePrincipalIdentitiesClient) (mpmodel.PrincipalIdentityList, error) {
+	s.NSXClient.PrincipalIdentitiesClient = &migrationPIClient{list: func() (mpmodel.PrincipalIdentityList, error) {
 		return mpmodel.PrincipalIdentityList{}, nil
-	})
-	defer patches.Reset()
-	patches.ApplyMethod(s.NSXClient.MPQueryClient, "List", func(_ *fakeMPQueryClient, _ string, _ *string, _ *string, _ *int64, _ *bool, _ *string) (mpmodel.SearchResponse, error) {
-		return mpmodel.SearchResponse{Results: []*data.StructValue{value.(*data.StructValue)}}, nil
-	})
-	patches.ApplyMethod(s.NSXClient.PrincipalIdentitiesClient, "Create", func(_ *fakePrincipalIdentitiesClient, request mpmodel.PrincipalIdentity) (mpmodel.PrincipalIdentity, error) {
+	}, create: func(request mpmodel.PrincipalIdentity) (mpmodel.PrincipalIdentity, error) {
 		assert.Equal(t, certID, *request.CertificateId)
 		assert.True(t, sameMigrationRoles(request.RolesForPaths, migrationRoles("/real", "/old")))
 		request.Id = &piID
 		return request, nil
-	})
+	}}
+	s.NSXClient.MPQueryClient = &migrationQueryClient{result: value.(*data.StructValue)}
 	require.NoError(t, s.ensureMigrationPrincipal(obj, cert, "/real", "/old"))
 	assert.NotNil(t, s.PrincipalIdentityStore.GetByKey("account"))
 }
@@ -211,9 +246,9 @@ func TestMigrateRealizedAccountRejectsUnownedCCP(t *testing.T) {
 	patches := gomonkey.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, _ int) bool { return true })
 	defer patches.Reset()
 	patches.ApplyFunc(config.IsVPCNamespace, func(*corev1.Namespace) bool { return true })
-	patches.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Get", func(_ *fakeClusterControlPlanesClient, _, _, _ string) (model.ClusterControlPlane, error) {
+	s.NSXClient.ClusterControlPlanesClient = &migrationCCPClient{get: func() (model.ClusterControlPlane, error) {
 		return model.ClusterControlPlane{NodeId: ptrString("node-id")}, nil
-	})
+	}}
 	require.ErrorContains(t, s.MigrateRealizedNSXServiceAccount(ctx, obj), "ownership or node ID does not match")
 	assert.False(t, obj.Status.MultiTenancy)
 }
