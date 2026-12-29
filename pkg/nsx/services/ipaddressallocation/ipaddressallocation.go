@@ -155,20 +155,27 @@ func (service *IPAddressAllocationService) CreateOrUpdateIPAddressAllocation(obj
 		IpAddressAllocationToComparable(nsxIPAddressAllocation))
 
 	if !ipAddressAllocationUpdated {
-		log.Info("IPAddressAllocation is not changed", "UID", obj.UID)
 		if !allocationPending(existingIPAddressAllocation) {
 			return updateAllocationIPs(obj, *existingIPAddressAllocation.AllocationIps, restoreMode)
 		}
-		if err := service.pollAllocation(existingIPAddressAllocation, vpcInfo[0], string(obj.UID)); err != nil {
+		current, err := service.pollAllocation(existingIPAddressAllocation, vpcInfo[0], string(obj.UID))
+		if err != nil {
 			return false, err
 		}
-	} else {
-		if existingIPAddressAllocation != nil {
-			prepareExistingAllocationUpdate(nsxIPAddressAllocation, existingIPAddressAllocation, dnsEnabled)
+		if dnsEnabled {
+			if err := validateDNSHostname(nsxIPAddressAllocation, current); err != nil {
+				return false, err
+			}
 		}
-		if err := service.Apply(nsxIPAddressAllocation, vpcInfo); err != nil {
-			return false, err
-		}
+		return updateAllocationIPs(obj, *current.AllocationIps, restoreMode)
+	}
+
+	if existingIPAddressAllocation != nil {
+		prepareExistingAllocationUpdate(nsxIPAddressAllocation, existingIPAddressAllocation, dnsEnabled)
+	}
+
+	if err := service.Apply(nsxIPAddressAllocation, vpcInfo); err != nil {
+		return false, err
 	}
 
 	createdIPAddressAllocation, err := service.indexedIPAddressAllocation(obj.UID)
@@ -181,11 +188,6 @@ func (service *IPAddressAllocationService) CreateOrUpdateIPAddressAllocation(obj
 	}
 	if allocationPending(createdIPAddressAllocation) {
 		return false, fmt.Errorf("ipaddressallocation %s didn't realize available allocation_ips", obj.UID)
-	}
-	if !ipAddressAllocationUpdated && dnsEnabled {
-		if err := validateDNSHostname(nsxIPAddressAllocation, createdIPAddressAllocation); err != nil {
-			return false, err
-		}
 	}
 	return updateAllocationIPs(obj, *createdIPAddressAllocation.AllocationIps, restoreMode)
 }
@@ -211,27 +213,27 @@ func updateAllocationIPs(obj *v1alpha1.IPAddressAllocation, ips string, restoreM
 }
 
 // Poll an unchanged allocation without replaying PATCH.
-func (service *IPAddressAllocationService) pollAllocation(existing *model.VpcIpAddressAllocation, vpc common.VPCResourceInfo, owner string) error {
+func (service *IPAddressAllocationService) pollAllocation(existing *model.VpcIpAddressAllocation, vpc common.VPCResourceInfo, owner string) (*model.VpcIpAddressAllocation, error) {
 	if existing.Path != nil {
 		var err error
 		vpc, err = common.ParseVPCResourcePath(*existing.Path)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	current, err := service.NSXClient.IPAddressAllocationClient.Get(vpc.OrgID, vpc.ProjectID, vpc.VPCID, *existing.Id)
 	if err == nil {
-		return service.cacheOwnedAllocation(owner, *existing.Id, &current)
+		return &current, service.cacheOwnedAllocation(owner, *existing.Id, &current)
 	}
 	err = nsxutil.TransNSXApiError(err)
 	if !isIPAddressAllocationNotFound(err) {
-		return err
+		return nil, err
 	}
 	// Re-run creation and ownership checks on the next reconcile.
 	if err := service.ipAddressAllocationStore.Delete(existing); err != nil {
-		return err
+		return nil, err
 	}
-	return ErrRealizationPending
+	return nil, ErrRealizationPending
 }
 
 func isIPAddressAllocationNotFound(err error) bool {

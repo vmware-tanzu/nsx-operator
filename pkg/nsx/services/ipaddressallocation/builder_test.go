@@ -14,6 +14,7 @@ import (
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/config"
+	mockservices "github.com/vmware-tanzu/nsx-operator/pkg/mock"
 	mock_client "github.com/vmware-tanzu/nsx-operator/pkg/mock/controller-runtime/client"
 	mocks "github.com/vmware-tanzu/nsx-operator/pkg/mock/vpcclient"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
@@ -22,6 +23,7 @@ import (
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/vpc"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
 
@@ -725,45 +727,35 @@ func TestIsLBAllocation(t *testing.T) {
 }
 
 func TestBuildVIPAllocationVersion(t *testing.T) {
+	service, _, _ := createIPAddressAllocationService(t)
+	vpcs := &mockservices.MockVPCServiceProvider{}
+	vpcs.On("ListVPCInfo", "test").Return([]common.VPCResourceInfo{{OrgID: "org", ProjectID: "project", VPCID: "vpc"}})
+	vpcs.On("GetVPCNetworkConfigByNamespace", "test").Return(&v1alpha1.VPCNetworkConfiguration{
+		Spec: v1alpha1.VPCNetworkConfigurationSpec{LoadBalancerVPC: "/orgs/org/projects/project/vpcs/lb-vpc"},
+	}, nil)
+	service.VPCService = vpcs
+	svc := func(name string, uid types.UID, kind corev1.ServiceType) *corev1.Service {
+		return &corev1.Service{
+			ObjectMeta: v1.ObjectMeta{Name: name, Namespace: "test", UID: uid},
+			Spec:       corev1.ServiceSpec{Type: kind},
+		}
+	}
+	lb, internal := corev1.ServiceTypeLoadBalancer, corev1.ServiceTypeClusterIP
+	service.Client = fake.NewClientBuilder().WithObjects(
+		&corev1.Namespace{ObjectMeta: v1.ObjectMeta{Name: "test", UID: "namespace-uid"}},
+		svc("recreated", "old-uid", lb), svc("promoted", "svc-uid", internal), svc("demoted", "internal-uid", lb),
+	).Build()
+	service.APIReader = fake.NewClientBuilder().WithObjects(
+		svc("lb", "svc-uid", lb), svc("internal", "internal-uid", internal), svc("recreated", "svc-uid", lb),
+		svc("promoted", "svc-uid", lb), svc("demoted", "internal-uid", internal),
+	).Build()
+
 	for _, supported := range []bool{false, true} {
 		t.Run(map[bool]string{false: "before 9.2", true: "9.2 or later"}[supported], func(t *testing.T) {
-			vpcService, _, _ := createService(t)
-			svc := func(name string, uid types.UID, kind corev1.ServiceType) *corev1.Service {
-				return &corev1.Service{
-					ObjectMeta: v1.ObjectMeta{Name: name, Namespace: "test", UID: uid},
-					Spec:       corev1.ServiceSpec{Type: kind},
-				}
-			}
-			lb, internal := corev1.ServiceTypeLoadBalancer, corev1.ServiceTypeClusterIP
-			cached := fake.NewClientBuilder().WithObjects(
-				svc("recreated", "old-uid", lb), svc("promoted", "svc-uid", internal), svc("demoted", "internal-uid", lb),
-			).Build()
-			live := fake.NewClientBuilder().WithObjects(
-				svc("lb", "svc-uid", lb), svc("internal", "internal-uid", internal), svc("recreated", "svc-uid", lb),
-				svc("promoted", "svc-uid", lb), svc("demoted", "internal-uid", internal),
-			).Build()
-			service := &IPAddressAllocationService{
-				Service: common.Service{
-					Client:    cached,
-					NSXClient: &nsx.Client{},
-					NSXConfig: &config.NSXOperatorConfig{CoeConfig: &config.CoeConfig{Cluster: "test"}},
-				},
-				APIReader:                live,
-				VPCService:               vpcService,
-				ipAddressAllocationStore: buildIPAddressAllocationStore(),
-			}
-			patch := gomonkey.ApplyMethod(reflect.TypeOf(&nsx.Client{}), "CheckVersion", func(_ *nsx.Client, feature int) (bool, error) {
-				assert.Equal(t, nsx.VpcIngressEgressSeparation, feature)
+			defer gomonkey.ApplyMethod(service.NSXClient, "CheckVersion", func(_ *nsx.Client, feature int) (bool, error) {
+				require.Equal(t, nsx.VpcIngressEgressSeparation, feature)
 				return supported, nil
-			})
-			defer patch.Reset()
-			patch.ApplyMethod(reflect.TypeOf(vpcService), "GetVPCNetworkConfigByNamespace", func(_ *vpc.VPCService, _ string) (*v1alpha1.VPCNetworkConfiguration, error) {
-				return &v1alpha1.VPCNetworkConfiguration{Spec: v1alpha1.VPCNetworkConfigurationSpec{LoadBalancerVPC: "/orgs/org/projects/project/vpcs/lb-vpc"}}, nil
-			})
-			patch.ApplyMethod(reflect.TypeOf(vpcService), "ListVPCInfo", func(_ *vpc.VPCService, _ string) []common.VPCResourceInfo {
-				return []common.VPCResourceInfo{{OrgID: "org", ProjectID: "project", VPCID: "vpc"}}
-			})
-			patch.ApplyMethod(reflect.TypeOf(&common.Service{}), "GetNamespaceUID", func(_ *common.Service, _ string) types.UID { return "namespace-uid" })
+			}).Reset()
 			for _, tc := range []struct {
 				name           string
 				explicitIntent bool
@@ -781,18 +773,17 @@ func TestBuildVIPAllocationVersion(t *testing.T) {
 				{name: "ClusterIP owner", ownerName: "internal", ownerUID: "internal-uid"},
 			} {
 				allocation := &v1alpha1.IPAddressAllocation{ObjectMeta: v1.ObjectMeta{Name: "vip", Namespace: "test"}, Spec: v1alpha1.IPAddressAllocationSpec{AllocationSize: 1}}
+				wantVPC := "vpc"
 				if tc.explicitIntent {
 					allocation.Spec.UsedFor = v1alpha1.UsedForLBFrontend
+					wantVPC = "lb-vpc"
 				} else {
 					allocation.OwnerReferences = []v1.OwnerReference{{APIVersion: "v1", Kind: "Service", Name: tc.ownerName, UID: tc.ownerUID}}
 				}
 				result, placement, err := service.BuildIPAddressAllocation(allocation, nil, false)
-				assert.NoError(t, err)
-				if tc.explicitIntent {
-					assert.Equal(t, "lb-vpc", placement[0].VPCID)
-				} else {
-					assert.Equal(t, "vpc", placement[0].VPCID)
-				}
+				require.NoError(t, err, tc.name)
+				require.Len(t, placement, 1, tc.name)
+				assert.Equal(t, wantVPC, placement[0].VPCID, tc.name)
 				if supported && tc.wantIntent {
 					assert.Equal(t, []string{"LB_FRONTEND"}, result.UsedFor, tc.name)
 				} else {

@@ -78,37 +78,34 @@ func (r *serviceAllocationStatusReconciler) Reconcile(ctx context.Context, req c
 }
 
 func allocationCondition(children []v1alpha1.IPAddressAllocation) *metav1.Condition {
-	var active, pending int
-	var failed *v1alpha1.IPAddressAllocation
+	var active, pending bool
+	var failedName string
+	var failure *v1alpha1.Condition
 	for i := range children {
 		child := &children[i]
 		if !child.DeletionTimestamp.IsZero() {
 			continue
 		}
-		active++
+		active = true
 		ready := getExistingConditionOfType(v1alpha1.Ready, child.Status.Conditions)
 		switch {
 		case ready != nil && ready.Status == v1.ConditionFalse:
-			// Pick a stable failure when multiple children fail.
-			if failed == nil || child.Name < failed.Name {
-				failed = child
+			// Pick a stable failure regardless of cache iteration order.
+			if failure == nil || child.Name < failedName {
+				failedName, failure = child.Name, ready
 			}
 		case ready == nil || ready.Status != v1.ConditionTrue || child.Status.AllocationIPs == "":
-			pending++
+			pending = true
 		}
 	}
-	if active == 0 {
+	switch {
+	case failure != nil:
+		return &metav1.Condition{Type: serviceIPAllocatedCondition, Status: metav1.ConditionFalse, Reason: "IPAddressAllocationFailed", Message: fmt.Sprintf("%s: %s", failedName, failure.Message)}
+	case pending:
+		return &metav1.Condition{Type: serviceIPAllocatedCondition, Status: metav1.ConditionUnknown, Reason: "IPAddressAllocationPending", Message: "Waiting for LoadBalancer IP allocation"}
+	case active:
+		return &metav1.Condition{Type: serviceIPAllocatedCondition, Status: metav1.ConditionTrue, Reason: "IPAddressAllocationReady", Message: "All LoadBalancer IP allocations are ready"}
+	default:
 		return nil
 	}
-	condition := &metav1.Condition{Type: serviceIPAllocatedCondition, Status: metav1.ConditionTrue, Reason: "IPAddressAllocationReady", Message: "All LoadBalancer IP allocations are ready"}
-	if failed != nil {
-		condition.Status = metav1.ConditionFalse
-		condition.Reason = "IPAddressAllocationFailed"
-		condition.Message = fmt.Sprintf("%s: %s", failed.Name, getExistingConditionOfType(v1alpha1.Ready, failed.Status.Conditions).Message)
-	} else if pending > 0 {
-		condition.Status = metav1.ConditionUnknown
-		condition.Reason = "IPAddressAllocationPending"
-		condition.Message = "Waiting for LoadBalancer IP allocation"
-	}
-	return condition
 }
