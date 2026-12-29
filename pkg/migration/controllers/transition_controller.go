@@ -53,7 +53,6 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups=iaas.vmware.com,resources=supervisornamespaces,verbs=get
 // +kubebuilder:rbac:groups="",resources=configmaps,resourceNames=supervisor-properties,verbs=get,namespace=vmware-system-vks-public
-// +kubebuilder:rbac:groups=netoperator.vmware.com,resources=networksettings,verbs=get
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;create;update,namespace=vmware-system-nsx
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=list,namespace=vmware-system-nsx
@@ -296,6 +295,15 @@ func arbitrateNamespaceMutations(current, other *api.NamespaceNetworkTransition)
 	a, b := namespaceMutationState(current), namespaceMutationState(other)
 	if a == mutationStateUnknown || b == mutationStateUnknown {
 		return mutationUnknown
+	}
+	if a == mutationOwner && b == mutationOwner {
+		// Recovered clusters can contain more than one durable owner from an
+		// older controller or a restored snapshot. Elect one to resume so the
+		// global slot cannot deadlock with each owner waiting for the other.
+		if current.Name < other.Name {
+			return mutationProceed
+		}
+		return mutationWait
 	}
 	if a == mutationOwner && b != mutationOwner {
 		return mutationProceed

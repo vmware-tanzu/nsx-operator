@@ -36,10 +36,16 @@ func SetupWithManagerAndTopologyDiscoverer(mgr ctrl.Manager, discoverer topology
 // SetupWithEvaluateHandler registers the infrastructure Evaluate handler along
 // with the shared transition controllers.
 func SetupWithEvaluateHandler(mgr ctrl.Manager, evaluate transition.Handler) error {
+	return SetupWithEvaluateHandlerAndTopologyDiscoverer(mgr, evaluate, nil)
+}
+
+// SetupWithEvaluateHandlerAndTopologyDiscoverer registers the infrastructure
+// Evaluate handler and live topology discovery for namespace preflight.
+func SetupWithEvaluateHandlerAndTopologyDiscoverer(mgr ctrl.Manager, evaluate transition.Handler, discoverer topology.Discoverer) error {
 	if evaluate == nil {
 		return fmt.Errorf("infrastructure Evaluate handler is required")
 	}
-	return setupWithEvaluateHandler(mgr, evaluate, func(r *controllers.Reconciler) error {
+	return setupWithEvaluateAndTopology(mgr, evaluate, discoverer, func(r *controllers.Reconciler) error {
 		return r.SetupWithManager(mgr)
 	})
 }
@@ -49,9 +55,13 @@ func setupWithManager(mgr ctrl.Manager, register func(*controllers.Reconciler) e
 }
 
 func setupWithEvaluateHandler(mgr ctrl.Manager, evaluate transition.Handler, register func(*controllers.Reconciler) error) error {
+	return setupWithEvaluateAndTopology(mgr, evaluate, nil, register)
+}
+
+func setupWithEvaluateAndTopology(mgr ctrl.Manager, evaluate transition.Handler, discoverer topology.Discoverer, register func(*controllers.Reconciler) error) error {
 	reader := mgr.GetAPIReader()
 	engine := newEngineWithEvaluate(reader, nsxmigration.NewService(), evaluate)
-	return registerControllers(mgr.GetClient(), reader, engine, nil, register)
+	return registerControllers(mgr.GetClient(), reader, engine, discoverer, register)
 }
 
 func setupWithTopologyDiscoverer(mgr ctrl.Manager, discoverer topology.Discoverer, register func(*controllers.Reconciler) error) error {
