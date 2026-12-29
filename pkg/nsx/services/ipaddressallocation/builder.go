@@ -58,16 +58,19 @@ func (service *IPAddressAllocationService) vipIntent(o *v1alpha1.IPAddressAlloca
 	if service.isLBAllocation(o) {
 		return service.frontendIntent()
 	}
+	// NSX fixes the intent on creation. A cached Service can have the right UID
+	// but an outdated type, so use the direct API reader when available.
+	reader := service.APIReader
+	if reader == nil {
+		reader = service.Client
+	}
 	for _, owner := range o.OwnerReferences {
 		if owner.APIVersion != "v1" || owner.Kind != "Service" || owner.UID == "" {
 			continue
 		}
 		var svc corev1.Service
 		key := types.NamespacedName{Namespace: o.Namespace, Name: owner.Name}
-		err := service.Client.Get(context.Background(), key, &svc)
-		if service.APIReader != nil && (apierrors.IsNotFound(err) || (err == nil && svc.UID != owner.UID)) {
-			err = service.APIReader.Get(context.Background(), key, &svc)
-		}
+		err := reader.Get(context.Background(), key, &svc)
 		if apierrors.IsNotFound(err) {
 			continue
 		}

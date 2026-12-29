@@ -740,13 +740,21 @@ func TestBuildVIPAllocationVersion(t *testing.T) {
 				ObjectMeta: v1.ObjectMeta{Name: "internal", Namespace: "test", UID: "internal-uid"},
 				Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP},
 			}
+			promoted := lb.DeepCopy()
+			promoted.Name = "promoted"
+			cachedInternal := promoted.DeepCopy()
+			cachedInternal.Spec.Type = corev1.ServiceTypeClusterIP
+			demoted := internal.DeepCopy()
+			demoted.Name = "demoted"
+			cachedLB := demoted.DeepCopy()
+			cachedLB.Spec.Type = corev1.ServiceTypeLoadBalancer
 			service := &IPAddressAllocationService{
 				Service: common.Service{
-					Client:    fake.NewClientBuilder().WithObjects(internal, stale).Build(),
+					Client:    fake.NewClientBuilder().WithObjects(internal, stale, cachedInternal, cachedLB).Build(),
 					NSXClient: &nsx.Client{},
 					NSXConfig: &config.NSXOperatorConfig{CoeConfig: &config.CoeConfig{Cluster: "test"}},
 				},
-				APIReader:                fake.NewClientBuilder().WithObjects(lb, internal, recreated).Build(),
+				APIReader:                fake.NewClientBuilder().WithObjects(lb, internal, recreated, promoted, demoted).Build(),
 				VPCService:               vpcService,
 				ipAddressAllocationStore: buildIPAddressAllocationStore(),
 			}
@@ -772,6 +780,8 @@ func TestBuildVIPAllocationVersion(t *testing.T) {
 				{name: "explicit", explicitIntent: true, wantIntent: true},
 				{name: "LoadBalancer owner", ownerName: "lb", ownerUID: "svc-uid", wantIntent: true},
 				{name: "recreated Service with stale cached UID", ownerName: "recreated", ownerUID: "svc-uid", wantIntent: true},
+				{name: "Service is now LoadBalancer", ownerName: "promoted", ownerUID: promoted.UID, wantIntent: true},
+				{name: "Service is now ClusterIP", ownerName: "demoted", ownerUID: demoted.UID},
 				{name: "stale owner reference", ownerName: "lb", ownerUID: "stale"},
 				{name: "missing owner", ownerName: "missing", ownerUID: "absent"},
 				{name: "ClusterIP owner", ownerName: "internal", ownerUID: "internal-uid"},
