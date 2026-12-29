@@ -4239,7 +4239,7 @@ func TestCCPCapacityBackoffBlocksCreation(t *testing.T) {
 	defer patches.Reset()
 
 	MarkCCPConnectionCapacityFull()
-	_, err := s.createPIAndCCP("pending", "/vpc", "cert", nil, obj)
+	_, err := s.createPIAndCCP("pending", "/vpc", "cert", nil, obj, false)
 	_, deferred := IsCCPBackoffError(err)
 	require.True(t, deferred)
 	assert.Zero(t, calls)
@@ -4247,7 +4247,7 @@ func TestCCPCapacityBackoffBlocksCreation(t *testing.T) {
 	// After expiry, a pending account can probe NSX again without restarting.
 	_, skip := CCPConnectionCapacityFullBackoffRequeue(time.Now().Add(6 * time.Minute))
 	require.False(t, skip)
-	_, err = s.createPIAndCCP("pending", "/vpc", "cert", nil, obj)
+	_, err = s.createPIAndCCP("pending", "/vpc", "cert", nil, obj, false)
 	require.ErrorContains(t, err, "probe reached NSX")
 	assert.Equal(t, 1, calls)
 }
@@ -4296,7 +4296,7 @@ func TestCCPCreationDefersWhenCapacityFillsDuringPICreation(t *testing.T) {
 		t.Fatal("new CCP creation must wait after another worker detects full capacity")
 		return model.ClusterControlPlane{}, nil
 	})
-	_, err := s.createPIAndCCP("account", "/vpc", "cert", nil, obj)
+	_, err := s.createPIAndCCP("account", "/vpc", "cert", nil, obj, false)
 	_, deferred := IsCCPBackoffError(err)
 	require.True(t, deferred)
 }
@@ -4322,7 +4322,7 @@ func TestCCPWritesPreserveNewCapacityError(t *testing.T) {
 			if operation == "rotate" {
 				require.NoError(t, s.updatePIAndCCPCert(name, string(obj.UID), "cert"))
 			} else {
-				_, err := s.createPIAndCCP(name, "/vpc", "cert", nil, obj)
+				_, err := s.createPIAndCCP(name, "/vpc", "cert", nil, obj, false)
 				require.NoError(t, err)
 			}
 			_, skip := CCPConnectionCapacityFullBackoffRequeue(time.Now())

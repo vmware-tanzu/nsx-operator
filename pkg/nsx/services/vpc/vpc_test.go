@@ -177,7 +177,7 @@ func (c fakeVPCLBSClient) Update(orgIdParam string, projectIdParam string, vpcId
 
 type fakeStateClient struct{}
 
-func (c fakeStateClient) Get(orgIdParam string, projectIdParam string, vpcIdParam string, sourceParam *string) (model.VpcState, error) {
+func (c fakeStateClient) Get(orgIdParam string, projectIdParam string, vpcIdParam string, enforcementPointPathParam *string, sourceParam *string) (model.VpcState, error) {
 	return model.VpcState{}, nil
 }
 
