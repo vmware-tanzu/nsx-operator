@@ -1761,6 +1761,10 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 			commonService := newFakeCommonService()
 			s := &NSXServiceAccountService{Service: commonService}
 			s.SetUpStore()
+			require.NoError(t, s.Client.Create(ctx, &v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tt.args.obj.Namespace}}))
+			providerPatches := gomonkey.ApplyFunc(config.IsVPCNamespace, func(*v1.Namespace) bool { return false })
+			providerPatches.ApplyFunc(config.IsT1Namespace, func(*v1.Namespace) bool { return true })
+			defer providerPatches.Reset()
 			patches := tt.prepareFunc(t, s, ctx, tt.args.obj)
 			if patches != nil {
 				defer patches.Reset()
@@ -5915,9 +5919,9 @@ func TestCreateOrUpdateSelectsNamespaceNetwork(t *testing.T) {
 				pi = request
 				return mpmodel.PrincipalIdentity{Name: request.Name, Tags: request.Tags}, nil
 			})
-			patches.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Update", func(_ *fakeClusterControlPlanesClient, _, _, _ string, request model.ClusterControlPlane) (model.ClusterControlPlane, error) {
+			patches.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Update", func(_ *fakeClusterControlPlanesClient, _, _, name string, request model.ClusterControlPlane) (model.ClusterControlPlane, error) {
 				ccp = request
-				id, name := "node-id", "cluster"
+				id := "node-id"
 				request.NodeId, request.Id = &id, &name
 				return request, nil
 			})
