@@ -1866,7 +1866,7 @@ func mockServiceAccountNSX(t *testing.T, s *NSXServiceAccountService, obj *v1alp
 		require.NoError(t, s.ClusterControlPlaneStore.Add(&ccp))
 	}
 	captured := &serviceAccountCertificates{}
-	patches := gomonkey.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, _ int) bool { return true })
+	patches := gomonkey.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 	t.Cleanup(patches.Reset)
 	patches.ApplyMethod(s.NSXClient.WithCertificateClient, "Create", func(_ *fakeWithCertificateClient, request mpmodel.PrincipalIdentityWithCertificate) (mpmodel.PrincipalIdentity, error) {
 		captured.pi = *request.CertificatePem
@@ -5102,7 +5102,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount_RepeatedReconc
 	// attached is the certificate NSX holds for the PI, as NSX would return it.
 	var attached string
 	imports := 0
-	patches := gomonkey.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, _ int) bool { return true })
+	patches := gomonkey.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 	defer patches.Reset()
 	patches.ApplyMethod(s.NSXClient.WithCertificateClient, "Create", func(_ *fakeWithCertificateClient, request mpmodel.PrincipalIdentityWithCertificate) (mpmodel.PrincipalIdentity, error) {
 		attached = *request.CertificatePem
@@ -5875,6 +5875,64 @@ func TestCreatePIAndCCPSelectsRoleAndScope(t *testing.T) {
 				assert.Equal(t, "/orgs/o/projects/p/vpcs/v", *ccpRequest.ScopePath)
 			} else {
 				assert.Nil(t, ccpRequest.ScopePath)
+			}
+		})
+	}
+}
+
+type testNamespaceVPCResolver struct{ path string }
+
+func (r testNamespaceVPCResolver) GetNamespaceVPCPath(_ context.Context, _ string) (string, error) {
+	return r.path, nil
+}
+
+func TestCreateOrUpdateSelectsNamespaceNetwork(t *testing.T) {
+	const tenantPath = "/orgs/o/projects/p/vpcs/v"
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		tenant      bool
+		role        string
+	}{
+		{name: "VPC", annotations: map[string]string{config.VPCNetworkConfigAnnotation: "default"}, tenant: true, role: "ccp_internal_tenant"},
+		{name: "T1", annotations: map[string]string{config.T1DefaultConfigAnnotation: "true"}, role: "ccp_internal_operator"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearCCPConnectionCapacityFull()
+			t.Cleanup(clearCCPConnectionCapacityFull)
+			ctx := context.Background()
+			s := &NSXServiceAccountService{Service: newFakeCommonService(), VPCResolver: testNamespaceVPCResolver{path: tenantPath}}
+			s.SetUpStore()
+			obj := newTestServiceAccount()
+			require.NoError(t, s.Client.Create(ctx, obj))
+			require.NoError(t, s.Client.Create(ctx, &v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: obj.Namespace, Annotations: tc.annotations}}))
+			var pi mpmodel.PrincipalIdentityWithCertificate
+			var ccp model.ClusterControlPlane
+			patches := gomonkey.ApplyFunc(config.IsPerNamespaceProvidersSupported, func() bool { return true })
+			defer patches.Reset()
+			patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, _ int) bool { return true })
+			patches.ApplyMethod(s.NSXClient.WithCertificateClient, "Create", func(_ *fakeWithCertificateClient, request mpmodel.PrincipalIdentityWithCertificate) (mpmodel.PrincipalIdentity, error) {
+				pi = request
+				return mpmodel.PrincipalIdentity{Name: request.Name, Tags: request.Tags}, nil
+			})
+			patches.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Update", func(_ *fakeClusterControlPlanesClient, _, _, _ string, request model.ClusterControlPlane) (model.ClusterControlPlane, error) {
+				ccp = request
+				id, name := "node-id", "cluster"
+				request.NodeId, request.Id = &id, &name
+				return request, nil
+			})
+			require.NoError(t, s.CreateOrUpdateNSXServiceAccount(ctx, obj))
+			require.Len(t, pi.RolesForPaths, 2)
+			require.Len(t, pi.RolesForPaths[1].Roles, 1)
+			require.NotNil(t, pi.RolesForPaths[1].Roles[0].Role)
+			assert.Equal(t, tc.role, *pi.RolesForPaths[1].Roles[0].Role)
+			assert.Equal(t, tc.tenant, obj.Status.MultiTenancy)
+			if tc.tenant {
+				require.NotNil(t, ccp.ScopePath)
+				assert.Equal(t, tenantPath, *ccp.ScopePath)
+				assert.Equal(t, tenantPath, obj.Status.VPCPath)
+			} else {
+				assert.Nil(t, ccp.ScopePath)
 			}
 		})
 	}
