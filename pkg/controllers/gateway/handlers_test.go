@@ -18,6 +18,7 @@ import (
 	mockclient "github.com/vmware-tanzu/nsx-operator/pkg/mock/controller-runtime/client"
 	servicecommon "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
 	extann "github.com/vmware-tanzu/nsx-operator/pkg/third_party/externaldns/annotations"
+	extdnssrc "github.com/vmware-tanzu/nsx-operator/pkg/third_party/externaldns/source"
 )
 
 func TestPredicateFuncsRouteDNS(t *testing.T) {
@@ -55,11 +56,36 @@ func TestPredicateFuncsRouteDNS(t *testing.T) {
 		{"update-unchanged", func(t *testing.T) {
 			assert.False(t, p.Update(event.UpdateEvent{ObjectOld: httpObj1, ObjectNew: httpObj1}))
 		}},
+		{"update-own-dns-status", func(t *testing.T) {
+			oldRoute := &gatewayv1.HTTPRoute{}
+			newRoute := oldRoute.DeepCopy()
+			newRoute.Status.Parents = []gatewayv1.RouteParentStatus{{ControllerName: nsxOperatorGatewayDNSController, ParentRef: networkInfoParentRef("ns"), Conditions: []metav1.Condition{{Type: conditionTypeDNSRecordReady, Status: metav1.ConditionTrue}}}}
+			assert.False(t, p.Update(event.UpdateEvent{ObjectOld: oldRoute, ObjectNew: newRoute}))
+			newRoute.Status.Parents = append(newRoute.Status.Parents, gatewayv1.RouteParentStatus{ControllerName: "example.com/controller", ParentRef: gatewayv1.ParentReference{Name: "gw"}, Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue}}})
+			assert.True(t, p.Update(event.UpdateEvent{ObjectOld: oldRoute, ObjectNew: newRoute}))
+		}},
+		{"update-parent-port", func(t *testing.T) {
+			oldPort, newPort := gatewayv1.PortNumber(80), gatewayv1.PortNumber(8080)
+			oldRoute := &gatewayv1.HTTPRoute{Spec: gatewayv1.HTTPRouteSpec{CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gw", Port: &oldPort}}}}}
+			newRoute := oldRoute.DeepCopy()
+			newRoute.Spec.ParentRefs[0].Port = &newPort
+			assert.True(t, p.Update(event.UpdateEvent{ObjectOld: oldRoute, ObjectNew: newRoute}))
+		}},
 		{"delete", func(t *testing.T) { assert.True(t, p.Delete(event.DeleteEvent{Object: httpObj1})) }},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, tc.run)
 	}
+}
+
+func TestPredicateNamespaceLabelsChanged(t *testing.T) {
+	p := predicateNamespaceLabelsChanged()
+	oldNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps", Labels: map[string]string{"team": "a"}}}
+	newNS := oldNS.DeepCopy()
+	assert.False(t, p.Update(event.UpdateEvent{ObjectOld: oldNS, ObjectNew: newNS}))
+	newNS.Labels["team"] = "b"
+	assert.True(t, p.Update(event.UpdateEvent{ObjectOld: oldNS, ObjectNew: newNS}))
+	assert.False(t, p.Create(event.CreateEvent{Object: newNS}))
 }
 
 func TestPredicateNetworkInfoAllowedDNSRecordDomainsChanged(t *testing.T) {
@@ -169,6 +195,16 @@ func TestNetworkInfoToGatewayDNSRequests(t *testing.T) {
 	if assert.Len(t, reqs, 2) {
 		assert.Equal(t, types.NamespacedName{Namespace: "ns1", Name: "gw1"}, reqs[0].NamespacedName)
 		assert.Equal(t, types.NamespacedName{Namespace: "ns1", Name: "gw2"}, reqs[1].NamespacedName)
+	}
+}
+
+func TestGatewayDNSRequestsIncludePendingGateways(t *testing.T) {
+	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "gw", Annotations: map[string]string{extann.HostnameKey: "app.example.com"}}, Spec: gatewayv1.GatewaySpec{GatewayClassName: "istio"}, Status: gatewayv1.GatewayStatus{Conditions: []metav1.Condition{{Type: "Programmed", Status: metav1.ConditionUnknown}}}}
+	r := &GatewayReconciler{Client: getFakeClient(gw)}
+	reqs, err := r.listGatewayDNSRequests(context.Background(), "ns")
+	assert.NoError(t, err)
+	if assert.Len(t, reqs, 1) {
+		assert.Equal(t, types.NamespacedName{Namespace: "ns", Name: "gw"}, reqs[0].NamespacedName)
 	}
 }
 
@@ -390,6 +426,20 @@ func TestListenerSetToGatewayMapFunc(t *testing.T) {
 			wantLen: 1,
 		},
 		{
+			name: "gateway-programmed-pending",
+			obj:  ls,
+			setupMock: func() {
+				c.EXPECT().Get(ctx, types.NamespacedName{Namespace: "default", Name: "gw1"}, gomock.Any()).DoAndReturn(func(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+					gw := obj.(*gatewayv1.Gateway)
+					gw.Spec.GatewayClassName = "avi-lb"
+					gw.Generation = 2
+					gw.Status.Conditions = []metav1.Condition{{Type: string(gatewayv1.GatewayConditionProgrammed), Status: metav1.ConditionTrue, ObservedGeneration: 1}}
+					return nil
+				})
+			},
+			wantLen: 1,
+		},
+		{
 			name:      "not-listener-set",
 			obj:       &gatewayv1.Gateway{},
 			setupMock: func() {},
@@ -401,7 +451,7 @@ func TestListenerSetToGatewayMapFunc(t *testing.T) {
 			setupMock: func() {
 				c.EXPECT().Get(ctx, types.NamespacedName{Namespace: "default", Name: "gw1"}, gomock.Any()).Return(assert.AnError)
 			},
-			wantLen: 0,
+			wantLen: 1,
 		},
 		{
 			name: "gateway-not-managed",
@@ -436,11 +486,10 @@ func TestRouteDNSRequestsForListenerSet(t *testing.T) {
 
 	c := mockclient.NewMockClient(ctrlMock)
 	sub := &genericRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute]{
-		client: c,
-		kind:   "HTTPRoute",
+		client:  c,
+		kind:    "HTTPRoute",
+		newList: func() client.ObjectList { return &gatewayv1.HTTPRouteList{} },
 	}
-
-	ls := &gatewayv1.ListenerSet{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "ls1"}}
 
 	c.EXPECT().List(ctx, gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
 		l := list.(*gatewayv1.HTTPRouteList)
@@ -450,65 +499,17 @@ func TestRouteDNSRequestsForListenerSet(t *testing.T) {
 		return nil
 	}).Times(1)
 
-	fn := sub.routeDNSRequestsForListenerSet(func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })
-	reqs := fn(ctx, ls)
+	reqs, err := sub.routeDNSRequestsForListenerSet(ctx, "default/ls1")
+	assert.NoError(t, err)
 	assert.Len(t, reqs, 1)
 	assert.Equal(t, "default", reqs[0].Namespace)
 	assert.Equal(t, "r1", reqs[0].Name)
 
-	// Invalid obj
-	gw := &gatewayv1.Gateway{}
-	reqs = fn(ctx, gw)
-	assert.Len(t, reqs, 0)
-
 	// List error
 	c.EXPECT().List(ctx, gomock.Any(), gomock.Any()).Return(errors.New("list error")).Times(1)
-	reqs = fn(ctx, ls)
+	reqs, err = sub.routeDNSRequestsForListenerSet(ctx, "default/ls1")
+	assert.Error(t, err)
 	assert.Len(t, reqs, 0)
-}
-
-func TestRouteParentGatewayAcceptedByKey(t *testing.T) {
-	gwName := gatewayv1.ObjectName("gw")
-	ns := gatewayv1.Namespace("ns")
-
-	parents := []gatewayv1.RouteParentStatus{
-		{
-			ParentRef: gatewayv1.ParentReference{
-				Name:      gwName,
-				Namespace: &ns,
-			},
-			Conditions: []metav1.Condition{
-				{
-					Type:   string(gatewayv1.RouteConditionAccepted),
-					Status: metav1.ConditionTrue,
-				},
-			},
-		},
-		{
-			ParentRef: gatewayv1.ParentReference{
-				Name: gatewayv1.ObjectName("gw2"),
-			},
-			Conditions: []metav1.Condition{
-				{
-					Type:   "OtherCondition",
-					Status: metav1.ConditionTrue,
-				},
-			},
-		},
-		{
-			ParentRef: gatewayv1.ParentReference{
-				Kind: func(k string) *gatewayv1.Kind { x := gatewayv1.Kind(k); return &x }("OtherKind"),
-				Name: gatewayv1.ObjectName("gw3"),
-			},
-		},
-	}
-
-	out := routeParentAcceptedByKey("ns", parents)
-	assert.Equal(t, map[string]bool{
-		"Gateway:ns/gw":    true,
-		"Gateway:ns/gw2":   false,
-		"OtherKind:ns/gw3": false,
-	}, out)
 }
 
 func TestConvertToRouteObject(t *testing.T) {
@@ -620,7 +621,7 @@ func TestPredicateFuncsGateway(t *testing.T) {
 		assert.False(t, p.Create(event.CreateEvent{Object: gwUnprogrammed}))
 
 		gwMismatch := baseProgrammedGW("gw3", 2, 1, metav1.ConditionTrue)
-		assert.False(t, p.Create(event.CreateEvent{Object: gwMismatch}))
+		assert.True(t, p.Create(event.CreateEvent{Object: gwMismatch}))
 
 		gwNoIP := baseProgrammedGW("gw4", 1, 1, metav1.ConditionTrue)
 		gwNoIP.Status.Addresses = nil
@@ -632,9 +633,7 @@ func TestPredicateFuncsGateway(t *testing.T) {
 	})
 
 	t.Run("UpdateFunc", func(t *testing.T) {
-		// Programmed status recovery (UBMWM-10251):
-		// oldObj was unprogrammed (observedGeneration mismatch after port edit),
-		// newObj is programmed (observedGeneration updated to current generation).
+		// Programmed becomes current after the Gateway controller processes the new generation.
 		oldUnprog := baseProgrammedGW("gw", 2, 1, metav1.ConditionTrue)
 		newProg := baseProgrammedGW("gw", 2, 2, metav1.ConditionTrue)
 		assert.True(t, p.Update(event.UpdateEvent{ObjectOld: oldUnprog, ObjectNew: newProg}))
@@ -659,6 +658,8 @@ func TestPredicateFuncsGateway(t *testing.T) {
 
 		// Unchanged gateway:
 		assert.False(t, p.Update(event.UpdateEvent{ObjectOld: newTrue, ObjectNew: newTrue}))
+		newGeneration := baseProgrammedGW("gw", 2, 2, metav1.ConditionTrue)
+		assert.True(t, p.Update(event.UpdateEvent{ObjectOld: newTrue, ObjectNew: newGeneration}))
 
 		// Both unprogrammed:
 		oldUnprog1 := baseProgrammedGW("gw", 1, 1, metav1.ConditionFalse)
@@ -729,4 +730,149 @@ func TestPredicateFuncsGateway(t *testing.T) {
 		gw := baseProgrammedGW("gw", 1, 1, metav1.ConditionTrue)
 		assert.True(t, p.Delete(event.DeleteEvent{Object: gw}))
 	})
+}
+
+func TestRouteDNSPredicateAdmissionChanges(t *testing.T) {
+	p := (&genericRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute]{kind: "HTTPRoute"}).predicateFuncsRouteDNS()
+	old := &gatewayv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Generation: 2}, Status: gatewayv1.HTTPRouteStatus{RouteStatus: gatewayv1.RouteStatus{Parents: []gatewayv1.RouteParentStatus{
+		{ParentRef: gatewayv1.ParentReference{Name: "gw-a"}, ControllerName: "example.com/controller", Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, ObservedGeneration: 2, Reason: "Accepted"}}},
+		{ParentRef: gatewayv1.ParentReference{Name: "gw-b"}, ControllerName: "example.com/controller", Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionFalse, ObservedGeneration: 2, Reason: "Rejected"}}},
+	}}}}
+	t.Run("status order and unrelated conditions", func(t *testing.T) {
+		updated := old.DeepCopy()
+		updated.Status.Parents[0].Conditions[0].Message = "changed"
+		updated.Status.Parents[0].Conditions = append(updated.Status.Parents[0].Conditions, metav1.Condition{Type: "ResolvedRefs", Status: metav1.ConditionFalse, ObservedGeneration: 2})
+		updated.Status.Parents[0], updated.Status.Parents[1] = updated.Status.Parents[1], updated.Status.Parents[0]
+		assert.False(t, p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: updated}))
+	})
+	t.Run("accepted changes", func(t *testing.T) {
+		updated := old.DeepCopy()
+		updated.Status.Parents[0].Conditions[0].Status = metav1.ConditionFalse
+		assert.True(t, p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: updated}))
+	})
+	t.Run("route generation makes old acceptance pending", func(t *testing.T) {
+		updated := old.DeepCopy()
+		updated.Generation++
+		assert.True(t, p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: updated}))
+	})
+	t.Run("parent group change triggers reconciliation while status stays pending", func(t *testing.T) {
+		pending := old.DeepCopy()
+		pending.Status.Parents[0].Conditions[0].ObservedGeneration = 1
+		pending.Spec.ParentRefs = []gatewayv1.ParentReference{{Name: "gw-a"}, {Name: "gw-b"}}
+		updated := pending.DeepCopy()
+		group := gatewayv1.Group("example.com/custom-gateway-api")
+		kind := gatewayv1.Kind("Gateway")
+		updated.Spec.ParentRefs[0].Group = &group
+		updated.Spec.ParentRefs[0].Kind = &kind
+		assert.True(t, p.Update(event.UpdateEvent{ObjectOld: pending, ObjectNew: updated}))
+	})
+	t.Run("observed generation catches up and changes acceptance", func(t *testing.T) {
+		stale := old.DeepCopy()
+		stale.Generation++
+		updated := stale.DeepCopy()
+		updated.Status.Parents[0].Conditions[0].ObservedGeneration = updated.Generation
+		assert.True(t, p.Update(event.UpdateEvent{ObjectOld: stale, ObjectNew: updated}))
+	})
+}
+
+func TestRouteDNSPredicateSkipsBackendOnlyGenerationBump(t *testing.T) {
+	p := (&genericRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute]{kind: "HTTPRoute"}).predicateFuncsRouteDNS()
+	ref := gatewayv1.ParentReference{Name: "gw"}
+	old := &gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Generation: 1},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{ref}},
+			Hostnames:       []gatewayv1.Hostname{"app.example.com"},
+			Rules:           []gatewayv1.HTTPRouteRule{{BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "blue"}}}}}},
+		},
+		Status: gatewayv1.HTTPRouteStatus{RouteStatus: gatewayv1.RouteStatus{Parents: []gatewayv1.RouteParentStatus{{
+			ParentRef: ref, ControllerName: "example.com/controller",
+			Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, ObservedGeneration: 1}},
+		}}}},
+	}
+
+	backendUpdated := old.DeepCopy()
+	backendUpdated.Generation = 2
+	backendUpdated.Spec.Rules[0].BackendRefs[0].Name = "green"
+	assert.False(t, p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: backendUpdated}), "backend-only changes do not affect Route DNS")
+
+	backendStatusUpdated := backendUpdated.DeepCopy()
+	backendStatusUpdated.Status.Parents[0].Conditions = append(backendStatusUpdated.Status.Parents[0].Conditions, metav1.Condition{Type: "ResolvedRefs", Status: metav1.ConditionFalse, ObservedGeneration: 2})
+	assert.False(t, p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: backendStatusUpdated}), "backend-only status changes do not affect Route DNS while Accepted remains stale")
+
+	statusCaughtUp := backendUpdated.DeepCopy()
+	statusCaughtUp.Status.Parents[0].Conditions[0].ObservedGeneration = 2
+	assert.True(t, p.Update(event.UpdateEvent{ObjectOld: backendUpdated, ObjectNew: statusCaughtUp}), "status catch-up still reconciles")
+
+	previouslyRejected := old.DeepCopy()
+	previouslyRejected.Status.Parents[0].Conditions[0].Status = metav1.ConditionFalse
+	acceptedAfterRelist := previouslyRejected.DeepCopy()
+	acceptedAfterRelist.Generation = 2
+	acceptedAfterRelist.Spec.Rules[0].BackendRefs[0].Name = "green"
+	acceptedAfterRelist.Status.Parents[0].Conditions[0] = metav1.Condition{
+		Type: string(gatewayv1.RouteConditionAccepted), Status: metav1.ConditionTrue, ObservedGeneration: 2,
+	}
+	assert.True(t, p.Update(event.UpdateEvent{ObjectOld: previouslyRejected, ObjectNew: acceptedAfterRelist}), "a current acceptance after a prior rejection must reconcile")
+
+	rejected := backendUpdated.DeepCopy()
+	rejected.Status.Parents[0].Conditions[0] = metav1.Condition{Type: "Accepted", Status: metav1.ConditionFalse, ObservedGeneration: 2}
+	assert.True(t, p.Update(event.UpdateEvent{ObjectOld: backendUpdated, ObjectNew: rejected}), "current rejection still reconciles")
+
+	hostnameChanged := backendUpdated.DeepCopy()
+	hostnameChanged.Spec.Hostnames = []gatewayv1.Hostname{"new.example.com"}
+	assert.True(t, p.Update(event.UpdateEvent{ObjectOld: backendUpdated, ObjectNew: hostnameChanged}), "DNS-relevant changes still reconcile")
+}
+
+func TestRouteParentKeyIncludesGroupAndNormalizesGatewayDefault(t *testing.T) {
+	group := gatewayv1.Group(gatewayv1.GroupName)
+	defaultGroup := gatewayv1.ParentReference{Name: "gw"}
+	explicitGatewayGroup := gatewayv1.ParentReference{Group: &group, Name: "gw"}
+	customGroup := gatewayv1.Group("example.com/custom-gateway-api")
+	assert.Equal(t, getRouteParentKey("ns", defaultGroup), getRouteParentKey("ns", explicitGatewayGroup))
+	assert.NotEqual(t, getRouteParentKey("ns", defaultGroup), getRouteParentKey("ns", gatewayv1.ParentReference{Group: &customGroup, Name: "gw"}))
+}
+
+func TestListenerSetDNSRelevantUpdateObservedGenerationCatchup(t *testing.T) {
+	oldLS := &gatewayv1.ListenerSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "ls", Generation: 2},
+		Status: gatewayv1.ListenerSetStatus{
+			Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, ObservedGeneration: 1}},
+			Listeners:  []gatewayv1.ListenerEntryStatus{{Name: "web", Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, ObservedGeneration: 1}}}},
+		},
+	}
+	newLS := oldLS.DeepCopy()
+	newLS.Status.Conditions[0].ObservedGeneration = newLS.Generation
+	newLS.Status.Listeners[0].Conditions[0].ObservedGeneration = newLS.Generation
+
+	assert.True(t, listenerSetDNSRelevantUpdate(oldLS, newLS), "status becoming current must trigger Route DNS reconciliation")
+}
+
+func TestRouteAdmissionStatesCanonicalParentReference(t *testing.T) {
+	ns := gatewayv1.Namespace("ns")
+	group := gatewayv1.Group(gatewayv1.GroupName)
+	kind := gatewayv1.Kind("Gateway")
+	section := gatewayv1.SectionName("web")
+	port := gatewayv1.PortNumber(80)
+	specRef := gatewayv1.ParentReference{Name: "gw", SectionName: &section, Port: &port}
+	statusRef := gatewayv1.ParentReference{Group: &group, Kind: &kind, Namespace: &ns, Name: "gw", SectionName: &section, Port: &port}
+	parents := []gatewayv1.RouteParentStatus{{ParentRef: statusRef, ControllerName: "example.com/controller", Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, ObservedGeneration: 3}}}}
+	invalidKind := gatewayv1.Kind("NetworkInfo")
+	parents = append(parents, gatewayv1.RouteParentStatus{ParentRef: gatewayv1.ParentReference{Name: "invalid", Kind: &invalidKind}, ControllerName: "example.com/controller"})
+	parents = append(parents, gatewayv1.RouteParentStatus{ParentRef: gatewayv1.ParentReference{Name: "owned"}, ControllerName: nsxOperatorGatewayDNSController})
+	assert.Len(t, routeAdmissionStates("ns", 3, parents), 1)
+	key, ok := routeParentKeyForRef("ns", &specRef)
+	assert.True(t, ok)
+	assert.Equal(t, extdnssrc.AcceptanceAccepted, routeAdmissionStates("ns", 3, parents)[key])
+}
+
+func TestRouteAdmissionStatesConflictingControllersAreOrderIndependent(t *testing.T) {
+	ref := gatewayv1.ParentReference{Name: "gw"}
+	key, _ := routeParentKeyForRef("ns", &ref)
+	accepted := gatewayv1.RouteParentStatus{ParentRef: ref, ControllerName: "a.example/controller", Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, ObservedGeneration: 1}}}
+	rejected := gatewayv1.RouteParentStatus{ParentRef: ref, ControllerName: "b.example/controller", Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionFalse, ObservedGeneration: 1}}}
+	assert.Equal(t, extdnssrc.AcceptanceAccepted, routeAdmissionStates("ns", 1, []gatewayv1.RouteParentStatus{accepted, rejected})[key])
+	assert.Equal(t, extdnssrc.AcceptanceAccepted, routeAdmissionStates("ns", 1, []gatewayv1.RouteParentStatus{rejected, accepted})[key])
+	pending := gatewayv1.RouteParentStatus{ParentRef: ref, ControllerName: "c.example/controller"}
+	assert.Equal(t, extdnssrc.AcceptancePending, routeAdmissionStates("ns", 1, []gatewayv1.RouteParentStatus{rejected, pending})[key])
+	assert.Equal(t, extdnssrc.AcceptancePending, routeAdmissionStates("ns", 1, []gatewayv1.RouteParentStatus{pending, rejected})[key])
 }

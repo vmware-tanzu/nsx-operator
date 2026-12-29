@@ -35,6 +35,23 @@ import (
 	extdns "github.com/vmware-tanzu/nsx-operator/pkg/third_party/externaldns/endpoint"
 )
 
+func TestPrunePendingGatewayDNSValidatesAndRetainsExistingOnly(t *testing.T) {
+	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "ns", Annotations: map[string]string{extann.HostnameKey: "keep.example.com,new.example.com,revoked.invalid"}}}
+	provider := mockdns.NewMockDNSRecordProvider(gomock.NewController(t))
+	zoneErr := &dns.DNSZoneValidationError{Msg: "revoked zone"}
+	provider.EXPECT().ValidateEndpointsByZone("ns", gomock.Any(), gomock.Any()).DoAndReturn(func(_ string, _ *dns.ResourceRef, endpoints []*extdns.Endpoint) ([]dns.EndpointRow, map[string]string, error) {
+		require.Len(t, endpoints, 6)
+		return []dns.EndpointRow{*dns.NewEndpointRow(endpoints[0], "zone", "keep"), *dns.NewEndpointRow(endpoints[2], "zone", "new")}, nil, zoneErr
+	})
+	provider.EXPECT().CreateOrUpdateRecords(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, batch *dns.AggregatedDNSEndpoints) (bool, error) {
+		assert.True(t, batch.RetainExistingOnly)
+		assert.Len(t, batch.Rows, 2)
+		return true, nil
+	})
+	r := &GatewayReconciler{DNS: provider}
+	require.ErrorIs(t, r.prunePendingGatewayDNS(context.Background(), gw), zoneErr)
+}
+
 func TestGatewaySkipTransitionRestoresGatewayAndRouteDNS(t *testing.T) {
 	for _, newValue := range []string{"false", ""} {
 		t.Run(fmt.Sprintf("true to %q", newValue), func(t *testing.T) {
@@ -44,9 +61,10 @@ func TestGatewaySkipTransitionRestoresGatewayAndRouteDNS(t *testing.T) {
 				Spec:   gatewayv1.GatewaySpec{GatewayClassName: "istio", Listeners: []gatewayv1.Listener{{Name: "http", Protocol: gatewayv1.HTTPProtocolType, Port: 80, Hostname: &host}}},
 				Status: gatewayv1.GatewayStatus{Addresses: []gatewayv1.GatewayStatusAddress{{Value: "192.0.2.1"}}, Conditions: []metav1.Condition{{Type: string(gatewayv1.GatewayConditionProgrammed), Status: metav1.ConditionTrue}}}}
 			ref := gatewayv1.ParentReference{Name: "gw"}
+			gw.Status.Listeners = []gatewayv1.ListenerStatus{{Name: "http", Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue}}}}
 			route := &gatewayv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "route"},
 				Spec:   gatewayv1.HTTPRouteSpec{CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{ref}}, Hostnames: []gatewayv1.Hostname{host}},
-				Status: gatewayv1.HTTPRouteStatus{RouteStatus: gatewayv1.RouteStatus{Parents: []gatewayv1.RouteParentStatus{{ParentRef: ref, Conditions: []metav1.Condition{{Type: string(gatewayv1.RouteConditionAccepted), Status: metav1.ConditionTrue}}}}}}}
+				Status: gatewayv1.HTTPRouteStatus{RouteStatus: gatewayv1.RouteStatus{Parents: []gatewayv1.RouteParentStatus{{ControllerName: "example.com/controller", ParentRef: ref, Conditions: []metav1.Condition{{Type: string(gatewayv1.RouteConditionAccepted), Status: metav1.ConditionTrue}}}}}}}
 			index := (&genericRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute]{}).routeParentGatewayIndexFunc
 			c := fake.NewClientBuilder().WithScheme(getTestScheme()).WithObjects(gw, route).WithStatusSubresource(gw, route).WithIndex(&gatewayv1.HTTPRoute{}, routeParentGatewayIndex, index).Build()
 			mc := gomock.NewController(t)
@@ -79,6 +97,9 @@ func TestGatewaySkipTransitionRestoresGatewayAndRouteDNS(t *testing.T) {
 			sub := newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, dns.ResourceKindHTTPRoute, newHTTPRoute, func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })
 			sub.statusUpdater = s
 			r.apiResources.routeReconcilers = []routeReconciler{sub}
+			workerCtx, cancelWorker := context.WithCancel(ctx)
+			defer cancelWorker()
+			go func() { _ = r.runRouteDNSResyncQueue(workerCtx) }()
 			reconcileQueuedRoute := func() {
 				t.Helper()
 				select {

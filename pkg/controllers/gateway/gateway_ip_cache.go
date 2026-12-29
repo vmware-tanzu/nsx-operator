@@ -6,6 +6,7 @@ package gateway
 import (
 	"cmp"
 	"hash/fnv"
+	"reflect"
 	"slices"
 	"sync"
 
@@ -13,6 +14,7 @@ import (
 	extdnssrc "github.com/vmware-tanzu/nsx-operator/pkg/third_party/externaldns/source"
 
 	"k8s.io/apimachinery/pkg/types"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
 // gateway_ip_cache: per-Gateway listener targets for Route DNS and annotation-based Gateway DNS.
@@ -32,75 +34,71 @@ func sortAdmissionRowsForCompare(rows []extdnssrc.AdmissionHostCacheRow) []extdn
 		if c := cmp.Compare(string(a.Section), string(b.Section)); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.Filter, b.Filter)
+		if c := cmp.Compare(a.Filter, b.Filter); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Port, b.Port); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Protocol, b.Protocol)
 	})
 	return out
 }
 
 // gatewayDNSCacheEntryEqual compares entries for Route DNS (AdmissionRows order-insensitive).
 func gatewayDNSCacheEntryEqual(a, b *gatewayDNSCacheEntry) bool {
-	if a.GatewayResource != b.GatewayResource {
+	if a.GatewayResource != b.GatewayResource || a.Pending != b.Pending || a.GatewayGeneration != b.GatewayGeneration {
 		return false
 	}
 	ai := slices.Clone(a.IPs)
 	bi := slices.Clone(b.IPs)
 	slices.Sort(ai)
 	slices.Sort(bi)
-	if !slices.Equal(ai, bi) {
+	if !slices.Equal(ai, bi) || !reflect.DeepEqual(a.ListenerSets, b.ListenerSets) {
 		return false
 	}
-	return slices.Equal(sortAdmissionRowsForCompare(a.AdmissionRows), sortAdmissionRowsForCompare(b.AdmissionRows))
+	return slices.EqualFunc(sortAdmissionRowsForCompare(a.AdmissionRows), sortAdmissionRowsForCompare(b.AdmissionRows), func(x, y extdnssrc.AdmissionHostCacheRow) bool {
+		return reflect.DeepEqual(x, y)
+	})
 }
 
 // gatewayDNSCacheEntry holds resolved data for Route DNS reconcilers (IPs + structured listener admission).
 type gatewayDNSCacheEntry struct {
-	IPs             extdns.Targets
-	AdmissionRows   []extdnssrc.AdmissionHostCacheRow
-	GatewayResource types.NamespacedName
+	GatewayGeneration int64
+	GatewayListeners  []gatewayv1.ListenerStatus
+	ListenerSets      map[types.NamespacedName][]extdnssrc.AdmissionHostCacheRow
+	Pending           bool
+	IPs               extdns.Targets
+	AdmissionRows     []extdnssrc.AdmissionHostCacheRow
+	GatewayResource   types.NamespacedName
 }
 
-func listenerSetKeysFromAdmissionRows(rows []extdnssrc.AdmissionHostCacheRow) []types.NamespacedName {
-	seen := make(map[string]struct{})
-	var out []types.NamespacedName
-	for i := range rows {
-		row := rows[i]
-		if !row.FromListenerSet {
-			continue
-		}
-		k := row.ListenerSet.String()
-		if _, ok := seen[k]; ok {
-			continue
-		}
-		seen[k] = struct{}{}
-		out = append(out, row.ListenerSet)
+// gatewayListenerStatusesEqual compares the listener conditions used for DNS admission.
+func gatewayListenerStatusesEqual(a []gatewayv1.ListenerStatus, aGeneration int64, b []gatewayv1.ListenerStatus, bGeneration int64) bool {
+	type listenerState struct {
+		acceptance extdnssrc.AcceptanceState
+		kinds      []gatewayv1.RouteGroupKind
 	}
-	slices.SortFunc(out, func(a, b types.NamespacedName) int {
-		if c := cmp.Compare(a.Namespace, b.Namespace); c != 0 {
-			return c
+	states := func(list []gatewayv1.ListenerStatus, generation int64) map[gatewayv1.SectionName]listenerState {
+		out := make(map[gatewayv1.SectionName]listenerState, len(list))
+		for _, listener := range list {
+			out[listener.Name] = listenerState{extdnssrc.ListenerAcceptance(listener.Conditions, generation), listener.SupportedKinds}
 		}
-		return cmp.Compare(a.Name, b.Name)
-	})
-	return out
+		return out
+	}
+	return reflect.DeepEqual(states(a, aGeneration), states(b, bGeneration))
 }
 
-func reconcileListenerSetRootIndexLocked(lsToRoot map[string]types.NamespacedName, gwNN types.NamespacedName, prev, next []types.NamespacedName, hadPrev bool) {
-	nextKeep := make(map[string]struct{}, len(next))
-	for _, ls := range next {
-		nextKeep[ls.String()] = struct{}{}
+func gatewayDNSCacheEntryMatchesSnapshot(entry *gatewayDNSCacheEntry, gw *gatewayv1.Gateway) bool {
+	if entry == nil || gw == nil || entry.GatewayGeneration != gw.Generation || entry.Pending != gatewayProgrammedPending(gw) ||
+		!gatewayListenerStatusesEqual(entry.GatewayListeners, entry.GatewayGeneration, gw.Status.Listeners, gw.Generation) {
+		return false
 	}
-	if hadPrev {
-		for _, ls := range prev {
-			if _, still := nextKeep[ls.String()]; still {
-				continue
-			}
-			if lsToRoot[ls.String()] == gwNN {
-				delete(lsToRoot, ls.String())
-			}
-		}
-	}
-	for _, ls := range next {
-		lsToRoot[ls.String()] = gwNN
-	}
+	cachedIPs := slices.Clone(entry.IPs)
+	currentIPs := ipsToTargets(collectIPsFromGateway(gw))
+	slices.Sort(cachedIPs)
+	slices.Sort(currentIPs)
+	return slices.Equal(cachedIPs, currentIPs)
 }
 
 const gatewayIPCacheShards = 16
@@ -112,16 +110,12 @@ type gatewayIPCacheShard struct {
 
 // gatewayIPCache: sharded Gateway → IPs + admission rows; updated by Gateway reconcile for Route DNS.
 type gatewayIPCache struct {
-	shards     [gatewayIPCacheShards]gatewayIPCacheShard
-	lsRootMu   sync.RWMutex
-	lsToRootGw map[string]types.NamespacedName // ListenerSet NN string -> root Gateway NN
+	shards [gatewayIPCacheShards]gatewayIPCacheShard
 }
 
-// NewGatewayIPCache returns an initialized cache (zero value is invalid).
+// NewGatewayIPCache returns an initialized cache.
 func NewGatewayIPCache() *gatewayIPCache {
-	return &gatewayIPCache{
-		lsToRootGw: make(map[string]types.NamespacedName),
-	}
+	return &gatewayIPCache{}
 }
 
 func gatewayIPCacheShardIdx(key string) uint32 {
@@ -135,6 +129,14 @@ func (c *gatewayIPCache) shardForKey(key string) *gatewayIPCacheShard {
 }
 
 func (c *gatewayIPCache) put(nn types.NamespacedName, e *gatewayDNSCacheEntry) bool {
+	return c.putEntry(nn, e, false)
+}
+
+func (c *gatewayIPCache) putIfAbsent(nn types.NamespacedName, e *gatewayDNSCacheEntry) bool {
+	return c.putEntry(nn, e, true)
+}
+
+func (c *gatewayIPCache) putEntry(nn types.NamespacedName, e *gatewayDNSCacheEntry, onlyIfAbsent bool) bool {
 	key := nn.String()
 	s := c.shardForKey(key)
 
@@ -145,6 +147,9 @@ func (c *gatewayIPCache) put(nn types.NamespacedName, e *gatewayDNSCacheEntry) b
 		s.m = make(map[string]*gatewayDNSCacheEntry)
 	}
 	prev, had := s.m[key]
+	if had && onlyIfAbsent {
+		return false
+	}
 	var changed bool
 	if !had {
 		changed = true
@@ -152,21 +157,7 @@ func (c *gatewayIPCache) put(nn types.NamespacedName, e *gatewayDNSCacheEntry) b
 		changed = !gatewayDNSCacheEntryEqual(prev, e)
 	}
 
-	if changed {
-		var prevKeys []types.NamespacedName
-		if had {
-			prevKeys = listenerSetKeysFromAdmissionRows(prev.AdmissionRows)
-		}
-		nextKeys := listenerSetKeysFromAdmissionRows(e.AdmissionRows)
-		s.m[key] = e
-
-		c.lsRootMu.Lock()
-		reconcileListenerSetRootIndexLocked(c.lsToRootGw, nn, prevKeys, nextKeys, had)
-		c.lsRootMu.Unlock()
-	} else {
-		// Just update the entry without triggering index rebuild
-		s.m[key] = e
-	}
+	s.m[key] = e
 
 	return changed
 }
@@ -183,18 +174,9 @@ func (c *gatewayIPCache) delete(nn types.NamespacedName) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	prev, had := s.m[key]
-	if !had {
-		return false
-	}
-	prevKeys := listenerSetKeysFromAdmissionRows(prev.AdmissionRows)
+	_, had := s.m[key]
 	delete(s.m, key)
-
-	c.lsRootMu.Lock()
-	reconcileListenerSetRootIndexLocked(c.lsToRootGw, nn, prevKeys, nil, true)
-	c.lsRootMu.Unlock()
-
-	return true
+	return had
 }
 
 func (c *gatewayIPCache) get(nn types.NamespacedName) (*gatewayDNSCacheEntry, bool) {
@@ -207,22 +189,6 @@ func (c *gatewayIPCache) get(nn types.NamespacedName) (*gatewayDNSCacheEntry, bo
 	defer s.mu.RUnlock()
 	e, ok := s.m[key]
 	return e, ok
-}
-
-// lookupLSToRootGWLocked returns the root Gateway for lsNN from lsToRootGw. Caller must hold c.lsRootMu (RLock or Lock).
-func (c *gatewayIPCache) lookupLSToRootGWLocked(lsNN types.NamespacedName) (types.NamespacedName, bool) {
-	gw, ok := c.lsToRootGw[lsNN.String()]
-	return gw, ok
-}
-
-// rootGatewayForCachedListenerSet returns (rootGw, true) when lsNN is indexed in lsToRootGw as attached to a cached Gateway.
-func (c *gatewayIPCache) rootGatewayForCachedListenerSet(lsNN types.NamespacedName) (types.NamespacedName, bool) {
-	if c == nil {
-		return types.NamespacedName{}, false
-	}
-	c.lsRootMu.RLock()
-	defer c.lsRootMu.RUnlock()
-	return c.lookupLSToRootGWLocked(lsNN)
 }
 
 // listGatewayNamespacedNames returns cached Gateway NNs (unordered snapshot).

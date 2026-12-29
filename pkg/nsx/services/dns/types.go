@@ -39,6 +39,8 @@ type AggregatedDNSEndpoints struct {
 	Namespace string
 	Rows      []EndpointRow
 	Owner     *ResourceRef
+	// RetainExistingOnly removes owner records absent from Rows without creating or changing retained records.
+	RetainExistingOnly bool
 }
 
 type EndpointRow struct {

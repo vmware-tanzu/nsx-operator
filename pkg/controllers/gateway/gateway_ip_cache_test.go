@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -33,24 +35,6 @@ func TestGatewayIPCache(t *testing.T) {
 			name: "listGatewayNamespacedNames",
 			run: func(t *testing.T) {
 				assert.Nil(t, c.listGatewayNamespacedNames())
-			},
-		},
-		{
-			name: "reconcileListenerSetRootIndexLocked",
-			run: func(t *testing.T) {
-				lsToRoot := make(map[string]types.NamespacedName)
-				gwNN := types.NamespacedName{Name: "gw1"}
-				prev := []types.NamespacedName{{Name: "ls1"}, {Name: "ls2"}}
-				next := []types.NamespacedName{{Name: "ls2"}, {Name: "ls3"}}
-
-				reconcileListenerSetRootIndexLocked(lsToRoot, gwNN, prev, next, true)
-				assert.NotContains(t, lsToRoot, types.NamespacedName{Name: "ls1"}.String())
-				assert.Equal(t, gwNN, lsToRoot[types.NamespacedName{Name: "ls2"}.String()])
-				assert.Equal(t, gwNN, lsToRoot[types.NamespacedName{Name: "ls3"}.String()])
-
-				// Test deleting all
-				reconcileListenerSetRootIndexLocked(lsToRoot, gwNN, next, nil, true)
-				assert.Empty(t, lsToRoot)
 			},
 		},
 	}
@@ -114,4 +98,46 @@ func TestSortAdmissionRowsForCompare(t *testing.T) {
 	assert.Equal(t, "ns/ls2", sorted[4].ListenerSet.String())
 	assert.Equal(t, "sec1", string(sorted[4].Section))
 	assert.Equal(t, "b.com", sorted[4].Filter)
+}
+
+func TestGatewayDNSCacheEntryDetectsListenerPortAndProtocolChanges(t *testing.T) {
+	base := &gatewayDNSCacheEntry{AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Section: "web", Port: 80, Protocol: gatewayv1.HTTPProtocolType, Filter: "example.com"}}}
+	port := &gatewayDNSCacheEntry{AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Section: "web", Port: 8080, Protocol: gatewayv1.HTTPProtocolType, Filter: "example.com"}}}
+	protocol := &gatewayDNSCacheEntry{AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Section: "web", Port: 80, Protocol: gatewayv1.TLSProtocolType, Filter: "example.com"}}}
+	assert.False(t, gatewayDNSCacheEntryEqual(base, port))
+	assert.False(t, gatewayDNSCacheEntryEqual(base, protocol))
+	allow := gatewayv1.NamespacesFromAll
+	changedAllowedRoutes := &gatewayDNSCacheEntry{AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Section: "web", Port: 80, Protocol: gatewayv1.HTTPProtocolType, Filter: "example.com", AllowedRoutes: &gatewayv1.AllowedRoutes{Namespaces: &gatewayv1.RouteNamespaces{From: &allow}}}}}
+	assert.False(t, gatewayDNSCacheEntryEqual(base, changedAllowedRoutes))
+}
+
+func TestGatewayDNSCacheEntryEqualNilAndEmptyAdmissionRows(t *testing.T) {
+	withoutRows := &gatewayDNSCacheEntry{}
+	emptyRows := &gatewayDNSCacheEntry{AdmissionRows: []extdnssrc.AdmissionHostCacheRow{}}
+	assert.True(t, gatewayDNSCacheEntryEqual(withoutRows, emptyRows))
+	assert.True(t, gatewayDNSCacheEntryEqual(emptyRows, withoutRows))
+}
+func TestGatewayListenerStatusesEqualOrder(t *testing.T) {
+	first := []gatewayv1.ListenerStatus{
+		{Name: "http", Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, ObservedGeneration: 1}, {Type: "Programmed", Status: metav1.ConditionTrue, ObservedGeneration: 1}}},
+		{Name: "https", Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionFalse, ObservedGeneration: 1}}},
+	}
+	second := []gatewayv1.ListenerStatus{*first[1].DeepCopy(), *first[0].DeepCopy()}
+	second[1].Conditions[0], second[1].Conditions[1] = second[1].Conditions[1], second[1].Conditions[0]
+	assert.True(t, gatewayListenerStatusesEqual(first, 1, second, 1))
+	assert.False(t, gatewayListenerStatusesEqual(first, 1, first, 2))
+	second[1].Conditions[1].Status = metav1.ConditionFalse
+	assert.False(t, gatewayListenerStatusesEqual(first, 1, second, 1))
+}
+
+func TestGatewayIPCachePutIfAbsentKeepsReconciledEntry(t *testing.T) {
+	cache := NewGatewayIPCache()
+	key := types.NamespacedName{Namespace: "ns", Name: "gw"}
+	current := &gatewayDNSCacheEntry{GatewayResource: key, GatewayGeneration: 2}
+	old := &gatewayDNSCacheEntry{GatewayResource: key, GatewayGeneration: 1}
+	assert.True(t, cache.put(key, current))
+	assert.False(t, cache.putIfAbsent(key, old))
+	got, ok := cache.get(key)
+	require.True(t, ok)
+	assert.Equal(t, int64(2), got.GatewayGeneration)
 }

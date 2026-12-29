@@ -61,6 +61,30 @@ func buildGatewayDNSBatch(gw *gatewayv1.Gateway, w dns.DNSRecordProvider) (*dns.
 	return dns.NewOwnerScopedAggregatedRouteDNS(owner, rows), err
 }
 
+// prunePendingGatewayDNS removes obsolete Gateway records without publishing new names or targets.
+func (r *GatewayReconciler) prunePendingGatewayDNS(ctx context.Context, gw *gatewayv1.Gateway) error {
+	hostnames := parseDNSHostnamesFromAnnotation(gw.GetAnnotations())
+	if len(hostnames) == 0 {
+		return r.clearDNSAndConditionForGateway(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: gw.Name}, "stale DNS records")
+	}
+	owner := &dns.ResourceRef{Kind: dns.ResourceKindGateway, Object: gw.GetObjectMeta()}
+	var eps []*extdns.Endpoint
+	for _, host := range hostnames {
+		eps = append(eps, extdns.NewEndpoint(host, "A"), extdns.NewEndpoint(host, "AAAA"))
+	}
+	rows, _, validationErr := r.DNS.ValidateEndpointsByZone(gw.Namespace, owner, eps)
+	var zoneErr *dns.DNSZoneValidationError
+	if validationErr != nil && !errors.As(validationErr, &zoneErr) {
+		return validationErr
+	}
+	batch := dns.NewOwnerScopedAggregatedRouteDNS(owner, rows)
+	batch.RetainExistingOnly = true
+	if _, err := r.DNS.CreateOrUpdateRecords(ctx, batch); err != nil {
+		return err
+	}
+	return validationErr
+}
+
 // reconcileGatewayDNS applies DNS rows for the Gateway.
 func (r *GatewayReconciler) reconcileGatewayDNS(ctx context.Context, gw *gatewayv1.Gateway) error {
 	gwNN := types.NamespacedName{Namespace: gw.Namespace, Name: gw.Name}
