@@ -37,7 +37,7 @@ func TestStaticRouteBasic(t *testing.T) {
 	})
 	ips := createIpAddressAllocation(t, testNamespace, IpAddressAllocationName)
 	defer deferE2EResourceCleanup(t, func() {
-		_ = deleteIpAddressAllocation(t, testNamespace, IpAddressAllocationName)
+		deleteIpAddressAllocation(t, testNamespace, IpAddressAllocationName)
 	})
 
 	// SequentialTests: Create and Delete must run in sequence (Delete depends on Create)
