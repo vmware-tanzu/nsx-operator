@@ -3,24 +3,17 @@ package v1alpha1
 import (
 	"encoding/json"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestIPAddressAllocationUsedForJSON(t *testing.T) {
 	var allocation IPAddressAllocation
-	if err := json.Unmarshal([]byte(`{"spec":{"usedFor":"LB_FRONTEND"}}`), &allocation); err != nil {
-		t.Fatal(err)
-	}
-	if allocation.Spec.UsedFor != UsedForLBFrontend {
-		t.Fatalf("unexpected usedFor: %v", allocation.Spec.UsedFor)
-	}
+	const raw = `{"usedFor":"LB_FRONTEND"}`
+	require.NoError(t, json.Unmarshal([]byte(raw), &allocation.Spec))
+	require.Equal(t, UsedForLBFrontend, allocation.Spec.UsedFor)
 	encoded, err := json.Marshal(allocation.Spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(encoded) != `{"usedFor":"LB_FRONTEND"}` {
-		t.Fatalf("unexpected spec JSON: %s", encoded)
-	}
-	if err := json.Unmarshal([]byte(`{"spec":{"usedFor":["LB_FRONTEND"]}}`), &allocation); err == nil {
-		t.Fatal("array usedFor should be rejected")
-	}
+	require.NoError(t, err)
+	require.JSONEq(t, raw, string(encoded))
+	require.Error(t, json.Unmarshal([]byte(`{"usedFor":["LB_FRONTEND"]}`), &allocation.Spec))
 }

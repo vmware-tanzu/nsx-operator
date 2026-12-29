@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
@@ -130,7 +131,7 @@ func (service *IPAddressAllocationService) CreateOrUpdateIPAddressAllocation(obj
 		if !dnsEnabled {
 			nsxIPAddressAllocation.DnsHostname = existingIPAddressAllocation.DnsHostname
 		}
-		if existingIPAddressAllocation.AllocationIps != nil && existingIPAddressAllocation.AllocationSize == nil {
+		if !allocationPending(existingIPAddressAllocation) && existingIPAddressAllocation.AllocationSize == nil {
 			// For the restored NSX VPC IPAddressAllocation, its allocation_size is null.
 			// After the restore, if the built variable nsxIPAddressAllocation still has the nonempty
 			// allocation_size, we need to remove it from the parameters, otherwise the NSX operator
@@ -155,55 +156,19 @@ func (service *IPAddressAllocationService) CreateOrUpdateIPAddressAllocation(obj
 
 	if !ipAddressAllocationUpdated {
 		log.Info("IPAddressAllocation is not changed", "UID", obj.UID)
-		// Startup search can cache an allocation before NSX assigns its IP.
-		// Poll the existing allocation without issuing another PATCH.
-		if existingIPAddressAllocation.AllocationIps == nil || *existingIPAddressAllocation.AllocationIps == "" {
-			vpc := vpcInfo[0]
-			if existingIPAddressAllocation.Path != nil {
-				vpc, err = common.ParseVPCResourcePath(*existingIPAddressAllocation.Path)
-				if err != nil {
-					return false, err
-				}
-			}
-			current, err := service.NSXClient.IPAddressAllocationClient.Get(vpc.OrgID, vpc.ProjectID, vpc.VPCID, *existingIPAddressAllocation.Id)
-			if err != nil {
-				err = nsxutil.TransNSXApiError(err)
-				if !isIPAddressAllocationNotFound(err) {
-					return false, err
-				}
-				// The pending object disappeared from NSX. Evict it so the next
-				// reconcile can run the normal creation and ownership checks.
-				if err := service.ipAddressAllocationStore.Delete(existingIPAddressAllocation); err != nil {
-					return false, err
-				}
-				return false, ErrRealizationPending
-			}
-			if getOwnerUID(&current) != string(obj.UID) || (current.MarkedForDelete != nil && *current.MarkedForDelete) {
-				return false, fmt.Errorf("allocation %s is no longer active for IPAddressAllocation %s", *existingIPAddressAllocation.Id, obj.UID)
-			}
-			if current.AllocationIps == nil || *current.AllocationIps == "" {
-				return false, ErrRealizationPending
-			}
-			if err := service.ipAddressAllocationStore.Apply(&current); err != nil {
-				return false, err
-			}
-			existingIPAddressAllocation = &current
+		if !allocationPending(existingIPAddressAllocation) {
+			return updateAllocationIPs(obj, *existingIPAddressAllocation.AllocationIps, restoreMode)
 		}
-		// If nsx operator is stopped between IPAddressAllocation creation and CR status update,
-		// we need to trigger the status update when IPAddressAllocation matching the spec exists.
-		if obj.Status.AllocationIPs != *existingIPAddressAllocation.AllocationIps {
-			obj.Status.AllocationIPs = *existingIPAddressAllocation.AllocationIps
-			return true, nil
+		if err := service.pollAllocation(existingIPAddressAllocation, vpcInfo[0], string(obj.UID)); err != nil {
+			return false, err
 		}
-		return false, nil
-	}
-
-	if existingIPAddressAllocation != nil {
-		prepareExistingAllocationUpdate(nsxIPAddressAllocation, existingIPAddressAllocation, dnsEnabled)
-	}
-
-	if err := service.Apply(nsxIPAddressAllocation, vpcInfo); err != nil {
-		return false, err
+	} else {
+		if existingIPAddressAllocation != nil {
+			prepareExistingAllocationUpdate(nsxIPAddressAllocation, existingIPAddressAllocation, dnsEnabled)
+		}
+		if err := service.Apply(nsxIPAddressAllocation, vpcInfo); err != nil {
+			return false, err
+		}
 	}
 
 	createdIPAddressAllocation, err := service.indexedIPAddressAllocation(obj.UID)
@@ -214,25 +179,45 @@ func (service *IPAddressAllocationService) CreateOrUpdateIPAddressAllocation(obj
 	if createdIPAddressAllocation == nil {
 		return false, fmt.Errorf("created ipaddressallocation not found in cache for %s", obj.UID)
 	}
-	allocation_ips := createdIPAddressAllocation.AllocationIps
-	if allocation_ips == nil {
+	if allocationPending(createdIPAddressAllocation) {
 		return false, fmt.Errorf("ipaddressallocation %s didn't realize available allocation_ips", obj.UID)
 	}
+	return updateAllocationIPs(obj, *createdIPAddressAllocation.AllocationIps, restoreMode)
+}
+
+func updateAllocationIPs(obj *v1alpha1.IPAddressAllocation, ips string, restoreMode bool) (bool, error) {
+	if obj.Status.AllocationIPs == ips {
+		return false, nil
+	}
 	if restoreMode {
-		if obj.Status.AllocationIPs == *allocation_ips {
-			log.Info("Successfully restored IPAddressAllocation CR", "Name", obj.Name, "Namespace", obj.Namespace)
-			return false, nil
-		} else {
-			err = fmt.Errorf("IP mismatches for the restored IPAddressAllocation CR %s: got %s, expecting %s", obj.GetUID(), *allocation_ips, obj.Status.AllocationIPs)
-			return false, err
+		return false, fmt.Errorf("IP mismatches for the restored IPAddressAllocation CR %s: got %s, expecting %s", obj.UID, ips, obj.Status.AllocationIPs)
+	}
+	obj.Status.AllocationIPs = ips
+	return true, nil
+}
+
+// Poll an unchanged allocation without replaying PATCH.
+func (service *IPAddressAllocationService) pollAllocation(existing *model.VpcIpAddressAllocation, vpc common.VPCResourceInfo, owner string) error {
+	if existing.Path != nil {
+		var err error
+		vpc, err = common.ParseVPCResourcePath(*existing.Path)
+		if err != nil {
+			return err
 		}
 	}
-	if obj.Status.AllocationIPs != *allocation_ips {
-		log.Info("IPAddressAllocation IPs updated", "IPAddressAllocation", obj.UID, "OldIPs", obj.Status.AllocationIPs, "NewIPs", *allocation_ips)
-		obj.Status.AllocationIPs = *allocation_ips
-		return true, nil
+	current, err := service.NSXClient.IPAddressAllocationClient.Get(vpc.OrgID, vpc.ProjectID, vpc.VPCID, *existing.Id)
+	if err == nil {
+		return service.cacheOwnedAllocation(owner, *existing.Id, &current)
 	}
-	return false, nil
+	err = nsxutil.TransNSXApiError(err)
+	if !isIPAddressAllocationNotFound(err) {
+		return err
+	}
+	// Re-run creation and ownership checks on the next reconcile.
+	if err := service.ipAddressAllocationStore.Delete(existing); err != nil {
+		return err
+	}
+	return ErrRealizationPending
 }
 
 func isIPAddressAllocationNotFound(err error) bool {
@@ -244,9 +229,35 @@ func isIPAddressAllocationNotFound(err error) bool {
 		errors.As(err, &sdkNotFound) || errors.As(err, &sdkNotFoundPtr)
 }
 
+func allocationPending(a *model.VpcIpAddressAllocation) bool {
+	return ptr.Deref(a.AllocationIps, "") == ""
+}
+
+func (service *IPAddressAllocationService) cacheOwnedAllocation(owner, id string, current *model.VpcIpAddressAllocation) error {
+	if owner == "" {
+		// AddressBinding restoration has its own retry path.
+		return ErrRealizationPending
+	}
+	if getOwnerUID(current) != owner || ptr.Deref(current.Id, "") != id || ptr.Deref(current.MarkedForDelete, false) {
+		return fmt.Errorf("allocation %s is no longer active for owner %s", id, owner)
+	}
+	if ptr.Deref(current.Path, "") == "" {
+		return fmt.Errorf("allocation %s has no NSX path", id)
+	}
+	if err := service.ipAddressAllocationStore.Apply(current); err != nil {
+		return err
+	}
+	if allocationPending(current) {
+		return ErrRealizationPending
+	}
+	return nil
+}
+
 func prepareExistingAllocationUpdate(desired, existing *model.VpcIpAddressAllocation, dnsEnabled bool) {
 	// NSX rejects updates that omit an already allocated IP address.
-	desired.AllocationIps = existing.AllocationIps
+	if !allocationPending(existing) {
+		desired.AllocationIps = existing.AllocationIps
+	}
 	desired.AllocationIp = existing.AllocationIp
 	// An explicit empty hostname clears the field in NSX; nil may be omitted.
 	if dnsEnabled && desired.DnsHostname == nil && existing.DnsHostname != nil && *existing.DnsHostname != "" {
@@ -351,33 +362,16 @@ func (service *IPAddressAllocationService) Apply(nsxIPAddressAllocation *model.V
 		}
 		return errGet
 	}
-	if nsxIPAddressAllocationNew.AllocationIps == nil || *nsxIPAddressAllocationNew.AllocationIps == "" {
+	if allocationPending(&nsxIPAddressAllocationNew) || (errPatch != nil && len(nsxIPAddressAllocation.UsedFor) > 0) {
+		// A previous PATCH may have succeeded without a successful GET. Remember
+		// the actual immutable intent for retries, but still report a failed PATCH.
+		err := service.cacheOwnedAllocation(getOwnerUID(nsxIPAddressAllocation), *nsxIPAddressAllocation.Id, &nsxIPAddressAllocationNew)
 		if errPatch != nil {
 			return errPatch
 		}
-		owner := getOwnerUID(nsxIPAddressAllocation)
-		// AddressBinding restoration has its own retry path.
-		if owner == "" {
-			return ErrRealizationPending
-		}
-		if getOwnerUID(&nsxIPAddressAllocationNew) != owner ||
-			(nsxIPAddressAllocationNew.MarkedForDelete != nil && *nsxIPAddressAllocationNew.MarkedForDelete) {
-			return fmt.Errorf("pending allocation %s is no longer active for owner %s", *nsxIPAddressAllocation.Id, owner)
-		}
-		if nsxIPAddressAllocationNew.Path == nil || *nsxIPAddressAllocationNew.Path == "" {
-			return fmt.Errorf("pending allocation %s has no NSX path", *nsxIPAddressAllocation.Id)
-		}
-		if err := service.ipAddressAllocationStore.Apply(&nsxIPAddressAllocationNew); err != nil {
-			return err
-		}
-		return ErrRealizationPending
+		return err
 	}
-	// A cached allocation must not hide a failed VIP allocation update.
-	if errPatch != nil && len(nsxIPAddressAllocation.UsedFor) > 0 {
-		return errPatch
-	}
-	err := service.ipAddressAllocationStore.Apply(&nsxIPAddressAllocationNew)
-	if err != nil {
+	if err := service.ipAddressAllocationStore.Apply(&nsxIPAddressAllocationNew); err != nil {
 		return err
 	}
 	if nsxIPAddressAllocation.DnsHostname != nil {
@@ -464,6 +458,18 @@ func (service *IPAddressAllocationService) DeleteIPAddressAllocationByNamespaced
 func (service *IPAddressAllocationService) ListIPAddressAllocationID() sets.Set[string] {
 	ipAddressAllocationSet := service.ipAddressAllocationStore.ListIndexFuncValues(common.TagScopeIPAddressAllocationCRUID)
 	return ipAddressAllocationSet
+}
+
+// Restore must still verify pending allocations. Garbage collection needs all owners.
+func (service *IPAddressAllocationService) ListRealizedIPAddressAllocationIDs() sets.Set[string] {
+	ids := sets.New[string]()
+	for _, item := range service.ipAddressAllocationStore.List() {
+		alloc := item.(*model.VpcIpAddressAllocation)
+		if owner := getOwnerUID(alloc); owner != "" && !allocationPending(alloc) {
+			ids.Insert(owner)
+		}
+	}
+	return ids
 }
 
 func (service *IPAddressAllocationService) ListIPAddressAllocationWithAddressBinding() []*model.VpcIpAddressAllocation {

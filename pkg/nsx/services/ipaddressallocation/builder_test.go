@@ -728,33 +728,27 @@ func TestBuildVIPAllocationVersion(t *testing.T) {
 	for _, supported := range []bool{false, true} {
 		t.Run(map[bool]string{false: "before 9.2", true: "9.2 or later"}[supported], func(t *testing.T) {
 			vpcService, _, _ := createService(t)
-			lb := &corev1.Service{
-				ObjectMeta: v1.ObjectMeta{Name: "lb", Namespace: "test", UID: "svc-uid"},
-				Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer},
+			svc := func(name string, uid types.UID, kind corev1.ServiceType) *corev1.Service {
+				return &corev1.Service{
+					ObjectMeta: v1.ObjectMeta{Name: name, Namespace: "test", UID: uid},
+					Spec:       corev1.ServiceSpec{Type: kind},
+				}
 			}
-			recreated := lb.DeepCopy()
-			recreated.Name = "recreated"
-			stale := recreated.DeepCopy()
-			stale.UID = "old-uid"
-			internal := &corev1.Service{
-				ObjectMeta: v1.ObjectMeta{Name: "internal", Namespace: "test", UID: "internal-uid"},
-				Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP},
-			}
-			promoted := lb.DeepCopy()
-			promoted.Name = "promoted"
-			cachedInternal := promoted.DeepCopy()
-			cachedInternal.Spec.Type = corev1.ServiceTypeClusterIP
-			demoted := internal.DeepCopy()
-			demoted.Name = "demoted"
-			cachedLB := demoted.DeepCopy()
-			cachedLB.Spec.Type = corev1.ServiceTypeLoadBalancer
+			lb, internal := corev1.ServiceTypeLoadBalancer, corev1.ServiceTypeClusterIP
+			cached := fake.NewClientBuilder().WithObjects(
+				svc("recreated", "old-uid", lb), svc("promoted", "svc-uid", internal), svc("demoted", "internal-uid", lb),
+			).Build()
+			live := fake.NewClientBuilder().WithObjects(
+				svc("lb", "svc-uid", lb), svc("internal", "internal-uid", internal), svc("recreated", "svc-uid", lb),
+				svc("promoted", "svc-uid", lb), svc("demoted", "internal-uid", internal),
+			).Build()
 			service := &IPAddressAllocationService{
 				Service: common.Service{
-					Client:    fake.NewClientBuilder().WithObjects(internal, stale, cachedInternal, cachedLB).Build(),
+					Client:    cached,
 					NSXClient: &nsx.Client{},
 					NSXConfig: &config.NSXOperatorConfig{CoeConfig: &config.CoeConfig{Cluster: "test"}},
 				},
-				APIReader:                fake.NewClientBuilder().WithObjects(lb, internal, recreated, promoted, demoted).Build(),
+				APIReader:                live,
 				VPCService:               vpcService,
 				ipAddressAllocationStore: buildIPAddressAllocationStore(),
 			}
@@ -780,8 +774,8 @@ func TestBuildVIPAllocationVersion(t *testing.T) {
 				{name: "explicit", explicitIntent: true, wantIntent: true},
 				{name: "LoadBalancer owner", ownerName: "lb", ownerUID: "svc-uid", wantIntent: true},
 				{name: "recreated Service with stale cached UID", ownerName: "recreated", ownerUID: "svc-uid", wantIntent: true},
-				{name: "Service is now LoadBalancer", ownerName: "promoted", ownerUID: promoted.UID, wantIntent: true},
-				{name: "Service is now ClusterIP", ownerName: "demoted", ownerUID: demoted.UID},
+				{name: "Service is now LoadBalancer", ownerName: "promoted", ownerUID: "svc-uid", wantIntent: true},
+				{name: "Service is now ClusterIP", ownerName: "demoted", ownerUID: "internal-uid"},
 				{name: "stale owner reference", ownerName: "lb", ownerUID: "stale"},
 				{name: "missing owner", ownerName: "missing", ownerUID: "absent"},
 				{name: "ClusterIP owner", ownerName: "internal", ownerUID: "internal-uid"},
