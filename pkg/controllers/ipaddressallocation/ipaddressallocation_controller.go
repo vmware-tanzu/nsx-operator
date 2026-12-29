@@ -256,17 +256,18 @@ func (r *IPAddressAllocationReconciler) RestoreReconcile() error {
 }
 
 func (r *IPAddressAllocationReconciler) getRestoreList() ([]types.NamespacedName, error) {
-	ipAddressAllocationCRIDs := r.Service.ListRealizedIPAddressAllocationIDs()
+	realized := r.Service.RealizedIPsByOwner()
 
 	restoreList := []types.NamespacedName{}
 	ipAddressAllocationCRList := &v1alpha1.IPAddressAllocationList{}
 	if err := r.Client.List(context.TODO(), ipAddressAllocationCRList); err != nil {
 		return restoreList, err
 	}
-	for _, ipAddressAllocationCR := range ipAddressAllocationCRList.Items {
-		// Restore an IPAddressAllocation if IPAddressAllocation CR has status updated but no realized NSX allocation in cache
-		if len(ipAddressAllocationCR.Status.AllocationIPs) > 0 && !ipAddressAllocationCRIDs.Has(string(ipAddressAllocationCR.GetUID())) {
-			restoreList = append(restoreList, types.NamespacedName{Namespace: ipAddressAllocationCR.Namespace, Name: ipAddressAllocationCR.Name})
+	for i := range ipAddressAllocationCRList.Items {
+		cr := &ipAddressAllocationCRList.Items[i]
+		// An earlier restore may have cached a different IP before reporting a mismatch.
+		if ip := cr.Status.AllocationIPs; ip != "" && realized[string(cr.UID)] != ip {
+			restoreList = append(restoreList, client.ObjectKeyFromObject(cr))
 		}
 	}
 	return restoreList, nil

@@ -296,53 +296,27 @@ func TestIPAddressAllocationReconciler_RestoreReconcile(t *testing.T) {
 		Service: service,
 	}
 
-	patches := gomonkey.ApplyMethod(reflect.TypeOf(service), "ListRealizedIPAddressAllocationIDs",
-		func(_ *ipaddressallocation.IPAddressAllocationService) sets.Set[string] {
-			return sets.New[string]("ipa-uid-1")
-		})
-	defer patches.Reset()
-	ipAddressAllocationList := &v1alpha1.IPAddressAllocationList{}
-	k8sClient.EXPECT().List(gomock.Any(), ipAddressAllocationList).Return(nil).Do(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
-		a := list.(*v1alpha1.IPAddressAllocationList)
-		a.Items = []v1alpha1.IPAddressAllocation{
-			{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "ipa-1",
-					Namespace: "ns-1",
-					UID:       "ipa-uid-1",
-				},
-				Status: v1alpha1.IPAddressAllocationStatus{
-					AllocationIPs: "1.2.3.4/28",
-				},
-			},
-			{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "ipa-2",
-					Namespace: "ns-1",
-					UID:       "ipa-uid-2",
-				},
-				Status: v1alpha1.IPAddressAllocationStatus{
-					AllocationIPs: "5.6.7.8",
-				},
-			},
-			{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "ipa-3",
-					Namespace: "ns-1",
-					UID:       "ipa-uid-2",
-				},
-			},
-		}
-		return nil
+	patches := gomonkey.ApplyMethodReturn(service, "RealizedIPsByOwner", map[string]string{
+		"matching": "192.0.2.1", "mismatch": "192.0.2.2",
 	})
+	defer patches.Reset()
+	k8sClient.EXPECT().List(gomock.Any(), gomock.Any()).Do(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) {
+		allocations := list.(*v1alpha1.IPAddressAllocationList)
+		for name, ip := range map[string]string{"matching": "192.0.2.1", "mismatch": "192.0.2.3", "missing": "192.0.2.4", "empty": ""} {
+			allocations.Items = append(allocations.Items, v1alpha1.IPAddressAllocation{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns-1", UID: types.UID(name)},
+				Status:     v1alpha1.IPAddressAllocationStatus{AllocationIPs: ip},
+			})
+		}
+	}).Return(nil)
+	var restored []string
 	patches.ApplyFunc((*IPAddressAllocationReconciler).Reconcile, func(r *IPAddressAllocationReconciler, ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
-		assert.Equal(t, "ipa-2", req.Name)
+		restored = append(restored, req.Name)
 		assert.Equal(t, "ns-1", req.Namespace)
 		return ctlcommon.ResultNormal, nil
 	})
-	err := r.RestoreReconcile()
-	assert.Nil(t, err)
-
+	assert.NoError(t, r.RestoreReconcile())
+	assert.ElementsMatch(t, []string{"missing", "mismatch"}, restored)
 }
 
 func TestReconciler_GarbageCollector(t *testing.T) {

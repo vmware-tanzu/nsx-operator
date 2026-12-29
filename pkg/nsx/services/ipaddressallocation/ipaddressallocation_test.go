@@ -405,6 +405,30 @@ func TestIPAddressAllocationService_CreateOrUpdateIPAddressAllocation(t *testing
 		require.Equal(t, "192.0.2.1", cr.Status.AllocationIPs)
 	})
 
+	t.Run("poll validates the requested DNS hostname before reporting readiness", func(t *testing.T) {
+		defer gomonkey.ApplyFuncReturn(nsx.DNSAutoRecordFeatureEnabled, true).Reset()
+		cr := ipa1.DeepCopy()
+		cr.Status.AllocationIPs = ""
+		cr.Spec.DNSHostName = "new.example"
+		pending := pendingAllocation(t, cr)
+		require.NoError(t, returnservice.ipAddressAllocationStore.Apply(pending))
+		current := *pending
+		current.AllocationIps, current.DnsHostname = alloc.AllocationIps, String("old.example")
+		api.Get("default", "project-1", "vpc-1", *pending.Id).Return(current, nil)
+		changed, err := returnservice.CreateOrUpdateIPAddressAllocation(cr, false)
+		require.ErrorContains(t, err, "DNS hostname does not match")
+		require.False(t, changed)
+		require.Empty(t, cr.Status.AllocationIPs)
+
+		current.DnsHostname = String("NEW.example")
+		api.Patch("default", "project-1", "vpc-1", *pending.Id, gomock.Any())
+		api.Get("default", "project-1", "vpc-1", *pending.Id).Return(current, nil)
+		changed, err = returnservice.CreateOrUpdateIPAddressAllocation(cr, false)
+		require.NoError(t, err)
+		require.True(t, changed)
+		require.Equal(t, *alloc.AllocationIps, cr.Status.AllocationIPs)
+	})
+
 	t.Run("pending DNS update preserves a requested static IP", func(t *testing.T) {
 		defer gomonkey.ApplyFuncReturn(nsx.DNSAutoRecordFeatureEnabled, true).Reset()
 		cr := ipa1.DeepCopy()
@@ -621,7 +645,7 @@ func TestIPAddressAllocationService_ListIPAddressAllocationID(t *testing.T) {
 	assert.Equal(t, 2, idSet.Len())
 	assert.True(t, idSet.Has(string(ipa1.UID)))
 	assert.True(t, idSet.Has(string(ipa2.UID)))
-	assert.Equal(t, []string{string(ipa1.UID)}, returnService.ListRealizedIPAddressAllocationIDs().UnsortedList())
+	assert.Equal(t, map[string]string{string(ipa1.UID): "192.0.2.1"}, returnService.RealizedIPsByOwner())
 }
 
 func TestIPAddressAllocationService_ListIPAddressAllocationKeys(t *testing.T) {

@@ -182,7 +182,21 @@ func (service *IPAddressAllocationService) CreateOrUpdateIPAddressAllocation(obj
 	if allocationPending(createdIPAddressAllocation) {
 		return false, fmt.Errorf("ipaddressallocation %s didn't realize available allocation_ips", obj.UID)
 	}
+	if !ipAddressAllocationUpdated && dnsEnabled {
+		if err := validateDNSHostname(nsxIPAddressAllocation, createdIPAddressAllocation); err != nil {
+			return false, err
+		}
+	}
 	return updateAllocationIPs(obj, *createdIPAddressAllocation.AllocationIps, restoreMode)
+}
+
+func validateDNSHostname(desired, current *model.VpcIpAddressAllocation) error {
+	want := strings.TrimSpace(ptr.Deref(desired.DnsHostname, ""))
+	got := strings.TrimSpace(ptr.Deref(current.DnsHostname, ""))
+	if !strings.EqualFold(got, want) {
+		return fmt.Errorf("NSX IPAddressAllocation %s DNS hostname does not match the requested value", *desired.Id)
+	}
+	return nil
 }
 
 func updateAllocationIPs(obj *v1alpha1.IPAddressAllocation, ips string, restoreMode bool) (bool, error) {
@@ -375,13 +389,7 @@ func (service *IPAddressAllocationService) Apply(nsxIPAddressAllocation *model.V
 		return err
 	}
 	if nsxIPAddressAllocation.DnsHostname != nil {
-		actual := ""
-		if nsxIPAddressAllocationNew.DnsHostname != nil {
-			actual = *nsxIPAddressAllocationNew.DnsHostname
-		}
-		if !strings.EqualFold(strings.TrimSpace(actual), strings.TrimSpace(*nsxIPAddressAllocation.DnsHostname)) {
-			return fmt.Errorf("NSX IPAddressAllocation %s DNS hostname does not match the requested value", *nsxIPAddressAllocation.Id)
-		}
+		return validateDNSHostname(nsxIPAddressAllocation, &nsxIPAddressAllocationNew)
 	}
 	log.Debug("Successfully created or updated ipaddressallocation", "nsxIPAddressAllocation", nsxIPAddressAllocation)
 	return nil
@@ -461,15 +469,15 @@ func (service *IPAddressAllocationService) ListIPAddressAllocationID() sets.Set[
 }
 
 // Restore must still verify pending allocations. Garbage collection needs all owners.
-func (service *IPAddressAllocationService) ListRealizedIPAddressAllocationIDs() sets.Set[string] {
-	ids := sets.New[string]()
+func (service *IPAddressAllocationService) RealizedIPsByOwner() map[string]string {
+	ips := make(map[string]string)
 	for _, item := range service.ipAddressAllocationStore.List() {
 		alloc := item.(*model.VpcIpAddressAllocation)
 		if owner := getOwnerUID(alloc); owner != "" && !allocationPending(alloc) {
-			ids.Insert(owner)
+			ips[owner] = *alloc.AllocationIps
 		}
 	}
-	return ids
+	return ips
 }
 
 func (service *IPAddressAllocationService) ListIPAddressAllocationWithAddressBinding() []*model.VpcIpAddressAllocation {
