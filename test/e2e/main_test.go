@@ -81,6 +81,26 @@ func TrackTest(t *testing.T) {
 	})
 }
 
+func registerE2EResourceCleanup(t *testing.T, cleanup func()) {
+	t.Helper()
+	t.Cleanup(func() {
+		if testOptions.preserveResourcesOnFailure && t.Failed() {
+			log.Info("Preserving E2E resources after test failure", "test", t.Name())
+			return
+		}
+		cleanup()
+	})
+}
+
+func deferE2EResourceCleanup(t *testing.T, cleanup func()) {
+	t.Helper()
+	if testOptions.preserveResourcesOnFailure && t.Failed() {
+		log.Info("Preserving E2E resources after test failure", "test", t.Name())
+		return
+	}
+	cleanup()
+}
+
 // RunSubtest runs a subtest and automatically tracks its result.
 // Use this instead of t.Run() to include subtests in the test summary tree.
 //
@@ -255,6 +275,7 @@ func testMain(m *testing.M) int {
 	flag.StringVar(&testOptions.logsExportDir, "logs-export-dir", "", "Export directory for test logs")
 	flag.StringVar(&testOptions.operatorConfigPath, "operator-cfg-path", "/etc/nsx-ujo/ncp.ini", "config file for operator")
 	flag.BoolVar(&testOptions.logsExportOnSuccess, "logs-export-on-success", false, "Export logs even when a test is successful")
+	flag.BoolVar(&testOptions.preserveResourcesOnFailure, "preserve-resources-on-failure", false, "Preserve E2E resources when a test fails")
 	flag.StringVar(&testOptions.vcUser, "vc-user", "", "The username used to request vCenter API session")
 	flag.StringVar(&testOptions.vcPassword, "vc-password", "", "The password used by the user when requesting vCenter API session")
 	flag.BoolVar(&testOptions.debugLog, "debug", false, "")
@@ -301,7 +322,14 @@ func testMain(m *testing.M) int {
 		log.Error(err, "Error when creating client")
 		return 1
 	}
-	defer CleanupAllNamespaces()
+	preserveNamespacesAfterFailure := false
+	defer func() {
+		if preserveNamespacesAfterFailure {
+			log.Info("Skipping suite namespace cleanup after E2E failure")
+			return
+		}
+		CleanupAllNamespaces()
+	}()
 	if !suiteDeadline.IsZero() && !time.Now().Before(suiteDeadline) {
 		log.Error(nil, "E2E setup exhausted the test budget reserved for namespace cleanup")
 		return 1
@@ -312,8 +340,12 @@ func testMain(m *testing.M) int {
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		sig := <-sigChan
-		log.Info("Received signal, triggering cleanup", "signal", sig)
-		CleanupAllNamespaces()
+		log.Info("Received signal, ending E2E run", "signal", sig)
+		if !testOptions.preserveResourcesOnFailure {
+			CleanupAllNamespaces()
+		} else {
+			log.Info("Preserving E2E namespaces after interrupted debug run")
+		}
 		os.Exit(1)
 	}()
 
@@ -334,9 +366,13 @@ func testMain(m *testing.M) int {
 			return
 		case <-timeoutChannel:
 		}
-		log.Info("⚠️  WARNING: E2E test suite exceeded timeout, forcing cleanup", "deadline", suiteDeadline)
+		log.Info("⚠️  WARNING: E2E test suite exceeded its deadline", "deadline", suiteDeadline)
 		testResultTracker.PrintSummary()
-		CleanupAllNamespaces()
+		if !testOptions.preserveResourcesOnFailure {
+			CleanupAllNamespaces()
+		} else {
+			log.Info("Preserving E2E namespaces after debug run timeout")
+		}
 		os.Exit(1)
 	}()
 
@@ -387,6 +423,11 @@ func testMain(m *testing.M) int {
 
 	// Print test summary at the end
 	testResultTracker.PrintSummary()
+	if testOptions.preserveResourcesOnFailure && ret != 0 {
+		preserveNamespacesAfterFailure = true
+		log.Info("Preserving E2E namespaces after failed debug run")
+		return ret
+	}
 
 	if err := CleanupAllNamespaces(); err != nil {
 		log.Error(err, "Final namespace cleanup failed")

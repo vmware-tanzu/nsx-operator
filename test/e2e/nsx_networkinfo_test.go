@@ -81,7 +81,7 @@ func TestNetworkInfo(t *testing.T) {
 		err := createOwnedVPCNetworkConfiguration(customizeNetworkconfig)
 		require.NoError(t, err)
 
-		t.Cleanup(func() {
+		registerE2EResourceCleanup(t, func() {
 			cleanupOK := true
 			for _, namespace := range []string{e2eNetworkInfoNamespace, e2eNetworkInfoNamespaceShare0, e2eNetworkInfoNamespaceShare1} {
 				namespaceRegistry.Lock()
@@ -139,7 +139,7 @@ func testCustomizedNetworkInfo(t *testing.T) {
 		},
 	}
 	require.NoError(t, testData.createK8sNamespace(namespace))
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		if err := testData.deleteNamespace(ns); err != nil {
 			t.Errorf("delete Kubernetes namespace %q: %v", ns, err)
 		}
@@ -183,7 +183,9 @@ func testDefaultNetworkInfo(t *testing.T) {
 	// If no annotation on namespace, then NetworkInfo will use default network config to create vpc under each ns
 	ns := fmt.Sprintf("networkinfo-default-%s", getRandomString())
 	setupTest(t, ns)
-	defer teardownTest(t, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		teardownTest(t, ns)
+	})
 
 	// Check namespace cr existence
 	assureNamespace(t, ns)
@@ -222,7 +224,7 @@ func testSharedNSXVPC(t *testing.T) {
 		},
 	}
 	require.NoError(t, testData.createK8sNamespace(namespace))
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		if err := testData.deleteNamespace(ns); err != nil {
 			t.Errorf("delete namespace %q: %v", ns, err)
 		}
@@ -238,7 +240,7 @@ func testSharedNSXVPC(t *testing.T) {
 		},
 	}
 	require.NoError(t, testData.createK8sNamespace(namespace1))
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		if err := testData.deleteNamespace(ns1); err != nil {
 			t.Errorf("delete namespace %q: %v", ns1, err)
 		}
@@ -274,7 +276,7 @@ func testUpdateVPCNetworkconfigNetworkInfo(t *testing.T) {
 		},
 	}
 	require.NoError(t, testData.createK8sNamespace(namespace))
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		if err := testData.deleteNamespace(ns); err != nil {
 			t.Errorf("delete namespace %q: %v", ns, err)
 		}

@@ -88,15 +88,16 @@ type ClusterInfo struct {
 var clusterInfo ClusterInfo
 
 type TestOptions struct {
-	providerName        string
-	providerConfigPath  string
-	logsExportDir       string
-	operatorConfigPath  string
-	vcUser              string
-	vcPassword          string
-	logsExportOnSuccess bool
-	debugLog            bool
-	logLevel            int
+	providerName               string
+	providerConfigPath         string
+	logsExportDir              string
+	operatorConfigPath         string
+	vcUser                     string
+	vcPassword                 string
+	logsExportOnSuccess        bool
+	debugLog                   bool
+	logLevel                   int
+	preserveResourcesOnFailure bool
 }
 
 var testOptions TestOptions

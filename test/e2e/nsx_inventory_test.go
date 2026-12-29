@@ -19,7 +19,7 @@ func TestInventorySync(t *testing.T) {
 	StartParallel(t)
 
 	// Clean up namespace when all inventory tests complete
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		if err := CleanupVCNamespaces(NsInventorySync); err != nil {
 			t.Errorf("cleanup VC namespace: %v", err)
 		}

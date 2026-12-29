@@ -31,7 +31,7 @@ func TestDNSRecord(t *testing.T) {
 	StartParallel(t)
 
 	// Also clean up if fixture discovery fails before it registers its own cleanup.
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		if t.Skipped() && !t.Failed() {
 			// A skipped test has no functional assertions left to run. Keep the
 			// namespace tracked for the suite's final deletion request instead of
@@ -146,7 +146,7 @@ func createDNSRecordForTest(t *testing.T, obj *v1alpha1.DNSRecord) {
 	t.Helper()
 	_, err := testData.crdClientset.CrdV1alpha1().DNSRecords(obj.Namespace).Create(context.Background(), obj, v1.CreateOptions{})
 	require.NoError(t, err)
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		_ = testData.crdClientset.CrdV1alpha1().DNSRecords(obj.Namespace).Delete(context.Background(), obj.Name, v1.DeleteOptions{})
 	})
 }
@@ -304,7 +304,7 @@ func prepareDNSRecordNamespace(t *testing.T, ns string) string {
 	dnsRecordPrerequisite(t, err == nil, "prerequisite API operation failed: %v", err)
 	if serviceCreated {
 		id := strings.TrimPrefix(servicePath, projectPath+"/dns-services/")
-		t.Cleanup(func() {
+		registerE2EResourceCleanup(t, func() {
 			if !serviceSafeToDelete {
 				log.Info("Retaining test DNS Service because dependent resources could not be cleaned up", "path", servicePath)
 				return
@@ -324,7 +324,7 @@ func prepareDNSRecordNamespace(t *testing.T, ns string) string {
 	zoneCreated := false
 	// Subtest DNSRecords are cleaned up before this parent callback. Delete the
 	// Namespace before its network config and zone, so controllers can finish cleanup.
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		if !assertDNSRecordCleanup(t, testData.deleteVCNamespace(ns), "delete test Namespace") {
 			return
 		}

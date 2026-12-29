@@ -32,7 +32,9 @@ func testIPv6SecurityPolicy(t *testing.T) {
 	// Create security policy with IPv6 ipBlocks
 	yamlPath, _ := filepath.Abs("./manifest/testSecurityPolicy/ipv6-ipblock-policy.yaml")
 	require.NoError(t, applyYAML(yamlPath, ns))
-	defer deleteYAML(yamlPath, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(yamlPath, ns)
+	})
 
 	assureSecurityPolicyReady(t, ns, securityPolicyName)
 
@@ -66,7 +68,9 @@ func testIPv6NetworkPolicy(t *testing.T) {
 	// Create NetworkPolicy with IPv6 ipBlock and except
 	yamlPath, _ := filepath.Abs("./manifest/testNetworkPolicy/np_ipv6_ipblock.yaml")
 	require.NoError(t, applyYAML(yamlPath, ns))
-	defer deleteYAML(yamlPath, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(yamlPath, ns)
+	})
 
 	// The nsx-operator converts NetworkPolicy to SecurityPolicy internally.
 	// Verify that the corresponding NSX SecurityPolicy is created.
@@ -82,7 +86,9 @@ func testDualStackNetworkPolicy(t *testing.T) {
 	// Create NetworkPolicy with both IPv4 and IPv6 ipBlocks
 	yamlPath, _ := filepath.Abs("./manifest/testNetworkPolicy/np_dualstack_ipblock.yaml")
 	require.NoError(t, applyYAML(yamlPath, ns))
-	defer deleteYAML(yamlPath, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(yamlPath, ns)
+	})
 
 	assert.NoError(t, testData.waitForResourceExistOrNot(ns, common.ResourceTypeSecurityPolicy, npName, true))
 	log.Info("Verified dual-stack NetworkPolicy -> NSX SecurityPolicy exists", "name", npName)

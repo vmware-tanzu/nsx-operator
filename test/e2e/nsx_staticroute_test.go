@@ -32,9 +32,13 @@ func TestStaticRouteBasic(t *testing.T) {
 	StartParallel(t)
 	testNamespace := fmt.Sprintf("staticroute-%s", getRandomString())
 	setupTest(t, testNamespace)
-	defer teardownTest(t, testNamespace)
+	defer deferE2EResourceCleanup(t, func() {
+		teardownTest(t, testNamespace)
+	})
 	ips := createIpAddressAllocation(t, testNamespace, IpAddressAllocationName)
-	defer deleteIpAddressAllocation(t, testNamespace, IpAddressAllocationName)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteIpAddressAllocation(t, testNamespace, IpAddressAllocationName)
+	})
 
 	// SequentialTests: Create and Delete must run in sequence (Delete depends on Create)
 	RunSubtest(t, "SequentialTests", func(t *testing.T) {

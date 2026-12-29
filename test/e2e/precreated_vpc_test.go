@@ -127,7 +127,7 @@ func TestPreCreatedVPC(t *testing.T) {
 
 	err := testData.createVPCConnectivityProfileWithoutNat()
 	require.NoError(t, err, "Failed to create VPCConnectivityProfile without SNAT")
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		err := testData.nsxClient.VPCConnectivityProfilesClient.Delete(defaultOrg, defaultProject, noNatVPCProfile)
 		if err != nil {
 			log.Error(err, "Failed to delete VPC connectivity profile", "Name", noNatVPCProfile)
@@ -142,7 +142,7 @@ func TestPreCreatedVPC(t *testing.T) {
 				nsName := fmt.Sprintf("test-prevpc-%s", getRandomString())
 				projectPath := fmt.Sprintf(projectPathFormat, orgID, projectID)
 				namespaceSafe := true
-				t.Cleanup(func() {
+				registerE2EResourceCleanup(t, func() {
 					path := fmt.Sprintf(common.VPCKey, orgID, projectID, vpcID)
 					if !namespaceSafe {
 						t.Errorf("retain pre-created VPC %s because namespace cleanup failed", path)
@@ -190,7 +190,7 @@ func TestPreCreatedVPC(t *testing.T) {
 				}
 				require.NoError(t, err, "VPCNetworkConfiguration and Namespace should be created")
 				namespaceDeleted := false
-				t.Cleanup(func() {
+				registerE2EResourceCleanup(t, func() {
 					if !namespaceDeleted {
 						if cleanupErr := deleteVPCNamespace(nsName, vpcConfigName, useVCAPI); cleanupErr != nil {
 							t.Errorf("cleanup pre-created VPC namespace %q: %v", nsName, cleanupErr)

@@ -72,7 +72,7 @@ func TestSubnetSet(t *testing.T) {
 	StartParallel(t)
 	setupTest(t, subnetTestNamespace)
 	createdNamespaces := map[string]bool{subnetTestNamespace: true}
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		var cleanup sync.WaitGroup
 		for _, namespace := range []string{subnetTestNamespace, subnetTestNamespaceShared, subnetTestNamespaceTarget} {
 			if !createdNamespaces[namespace] {
@@ -142,7 +142,7 @@ func TestSubnetPrecreated(t *testing.T) {
 	precreatedSubnetNsTargetNs = NsSubnetPrecreatedTarget
 
 	// Clean up namespaces when all subnet tests complete
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		if err := CleanupVCNamespaces(NsSubnetPrecreated1, NsSubnetPrecreated2, NsSubnetPrecreatedTarget); err != nil {
 			t.Errorf("cleanup pre-created subnet VC namespaces: %v", err)
 		}
@@ -240,7 +240,9 @@ func defaultSubnetSet(t *testing.T) {
 	portPath, _ := filepath.Abs("./manifest/testSubnet/subnetport_1.yaml")
 	require.NoError(t, applyYAML(portPath, subnetTestNamespace))
 	assureSubnetPort(t, subnetTestNamespace, "port-e2e-test-1", conditionSubnetPortRealized)
-	defer deleteYAML(portPath, subnetTestNamespace)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(portPath, subnetTestNamespace)
+	})
 
 	// 3. Check SubnetSet CR status should be updated with NSX Subnet info.
 	subnetSet, err := testData.crdClientset.CrdV1alpha1().SubnetSets(subnetTestNamespace).Get(context.TODO(), common.DefaultPodSubnetSet, v1.GetOptions{})
@@ -395,7 +397,9 @@ func sharedSubnetSet(t *testing.T) {
 	require.NoError(t, applyYAML(portPath, subnetTestNamespaceShared))
 
 	assureSubnetPort(t, subnetTestNamespaceShared, "port-e2e-test-3", conditionSubnetPortRealized)
-	defer deleteYAML(portPath, subnetTestNamespaceShared)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(portPath, subnetTestNamespaceShared)
+	})
 
 	// 3. Check SubnetSet CR status should be updated with NSX Subnet info.
 	subnetSet, err := testData.crdClientset.CrdV1alpha1().SubnetSets(subnetTestNamespaceShared).Get(context.TODO(), common.DefaultVMSubnetSet, v1.GetOptions{})
@@ -2106,7 +2110,7 @@ func SubnetBindingManualVLANAllocation(t *testing.T) {
 	}
 	_, err := testData.crdClientset.CrdV1alpha1().SubnetConnectionBindingMaps(subnetTestNamespace).Create(context.TODO(), binding, v1.CreateOptions{})
 	require.NoError(t, err)
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		_ = testData.crdClientset.CrdV1alpha1().SubnetConnectionBindingMaps(subnetTestNamespace).Delete(context.TODO(), bindingName1, v1.DeleteOptions{})
 	})
 
@@ -2131,7 +2135,7 @@ func SubnetBindingBranchAssociation(t *testing.T) {
 	}
 	_, err := testData.crdClientset.CrdV1alpha1().SubnetConnectionBindingMaps(subnetTestNamespace).Create(context.TODO(), binding, v1.CreateOptions{})
 	require.NoError(t, err)
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		_ = testData.crdClientset.CrdV1alpha1().SubnetConnectionBindingMaps(subnetTestNamespace).Delete(context.TODO(), bindingName1, v1.DeleteOptions{})
 	})
 
@@ -2150,7 +2154,7 @@ func createBindingTestSubnets(t *testing.T, numChildren int) (parentSubnetName s
 	}
 	_, err := testData.crdClientset.CrdV1alpha1().Subnets(subnetTestNamespace).Create(context.TODO(), parentSubnet, v1.CreateOptions{})
 	require.NoError(t, err)
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		_ = testData.crdClientset.CrdV1alpha1().Subnets(subnetTestNamespace).Delete(context.TODO(), parentSubnetName, v1.DeleteOptions{})
 	})
 	require.NoError(t, waitForSubnetReady(subnetTestNamespace, parentSubnetName))
@@ -2164,7 +2168,7 @@ func createBindingTestSubnets(t *testing.T, numChildren int) (parentSubnetName s
 		}
 		_, err = testData.crdClientset.CrdV1alpha1().Subnets(subnetTestNamespace).Create(context.TODO(), childSubnet, v1.CreateOptions{})
 		require.NoError(t, err)
-		t.Cleanup(func() {
+		registerE2EResourceCleanup(t, func() {
 			_ = testData.crdClientset.CrdV1alpha1().Subnets(subnetTestNamespace).Delete(context.TODO(), childSubnetName, v1.DeleteOptions{})
 		})
 		require.NoError(t, waitForSubnetReady(subnetTestNamespace, childSubnetName))
@@ -2185,7 +2189,7 @@ func createBindingMapAndWaitForVlan(t *testing.T, bindingName, childSubnetName, 
 	}
 	_, err := testData.crdClientset.CrdV1alpha1().SubnetConnectionBindingMaps(subnetTestNamespace).Create(context.TODO(), binding, v1.CreateOptions{})
 	require.NoError(t, err)
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		_ = testData.crdClientset.CrdV1alpha1().SubnetConnectionBindingMaps(subnetTestNamespace).Delete(context.TODO(), bindingName, v1.DeleteOptions{})
 	})
 

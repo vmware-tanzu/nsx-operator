@@ -29,7 +29,7 @@ func TestIPAddressAllocation(t *testing.T) {
 	StartParallel(t)
 
 	// Clean up namespace when all IPAddressAllocation tests complete
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		if err := CleanupVCNamespaces(NsIPAddressAllocation); err != nil {
 			t.Errorf("cleanup VC namespace: %v", err)
 		}
