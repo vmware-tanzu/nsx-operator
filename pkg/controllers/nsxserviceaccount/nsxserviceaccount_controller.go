@@ -200,6 +200,10 @@ func (r *NSXServiceAccountReconciler) reconcile(ctx context.Context, req ctrl.Re
 		}
 
 		if nsxsasvc.IsNSXServiceAccountRealized(&obj.Status) {
+			if err := r.Service.MigrateRealizedNSXServiceAccount(ctx, obj); err != nil {
+				log.Error(err, "failed to migrate realized NSXServiceAccount", "nsxserviceaccount", req.NamespacedName)
+				return ResultNormal, err
+			}
 			var restoreDeferred error
 			var restoreResult ctrl.Result
 			if r.Service.NSXClient.NSXCheckVersion(nsx.ServiceAccountRestore) {

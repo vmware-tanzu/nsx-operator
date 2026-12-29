@@ -627,10 +627,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					Values: gomonkey.Params{"", "", fmt.Errorf("mock error")},
 					Times:  1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -759,10 +756,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					Values: gomonkey.Params{pi2, nil},
 					Times:  1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -876,10 +870,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					}, nil},
 					Times: 1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -993,10 +984,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					}, nil},
 					Times: 1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -1131,10 +1119,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					}, nil},
 					Times: 1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  2,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -1252,10 +1237,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					}, nil},
 					Times: 1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -1338,10 +1320,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					}, nil},
 					Times: 1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -1446,10 +1425,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					}, nil},
 					Times: 1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -1535,10 +1511,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 						ccp.Id = &id
 						return ccp, nil
 					})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -1630,10 +1603,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					}, nil},
 					Times: 1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -1702,10 +1672,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 						ccp.NodeId = nil
 						return ccp, nil
 					})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{

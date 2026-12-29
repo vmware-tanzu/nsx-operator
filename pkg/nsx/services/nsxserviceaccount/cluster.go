@@ -79,6 +79,7 @@ type NSXServiceAccountService struct {
 	VPCResolver              NamespaceVPCResolver
 	PrincipalIdentityStore   *PrincipalIdentityStore
 	ClusterControlPlaneStore *ClusterControlPlaneStore
+	accountLocks             [64]sync.Mutex
 }
 
 // InitializeNSXServiceAccount sync NSX resources
@@ -746,7 +747,7 @@ func (s *NSXServiceAccountService) findOwnedPrincipalIdentity(name string, obj *
 		match = &pi
 	}
 	if match == nil {
-		return nil, fmt.Errorf("principal identity %s was not found", name)
+		return nil, fmt.Errorf("principal identity %s was not found: %w", name, errPrincipalIdentityNotFound)
 	}
 	return match, nil
 }
@@ -939,6 +940,8 @@ func (s *NSXServiceAccountService) DeleteNSXServiceAccount(ctx context.Context, 
 // It also updates NSXServiceAccount.Status.NSXRestoreStatus
 func (s *NSXServiceAccountService) ValidateAndUpdateRealizedNSXServiceAccount(ctx context.Context, obj *v1alpha1.NSXServiceAccount, ca []byte,
 	nsxRestoreStatus *v1alpha1.NSXRestoreStatus) error {
+	unlock := s.lockAccount(obj.UID)
+	defer unlock()
 
 	clusterName := s.getClusterName(string(obj.UID), obj.Namespace, obj.Name)
 	normalizedClusterName := util.NormalizeId(clusterName)
@@ -1080,6 +1083,9 @@ func (s *NSXServiceAccountService) updateClusterControlPlane(name string, ccp mo
 	}
 	if updated.NodeId == nil {
 		updated.NodeId = ccp.NodeId
+	}
+	if updated.ScopePath == nil {
+		updated.ScopePath = ccp.ScopePath
 	}
 	if err := s.ClusterControlPlaneStore.Add(&updated); err != nil {
 		return model.ClusterControlPlane{}, err

@@ -288,7 +288,7 @@ func TestNSXServiceAccountReconciler_Reconcile(t *testing.T) {
 						Secrets:     []nsxvmwarecomv1alpha1.NSXSecret{{Name: "existing-secret", Namespace: "ns1"}},
 					},
 				}))
-				patches := gomonkey.ApplyMethodReturn(r.Service.NSXClient, "NSXCheckVersion", true)
+				patches := gomonkey.ApplyMethod(r.Service.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				patches.ApplyMethodReturn(r.Service, "RestoreRealizedNSXServiceAccount", nil)
 				return patches
 			},
@@ -633,7 +633,7 @@ func TestNSXServiceAccountReconciler_Reconcile_CapacityBackoff(t *testing.T) {
 			}
 			require.NoError(t, r.Client.Create(ctx, obj))
 			restoreCalls, connectionCalls := 0, 0
-			patches := gomonkey.ApplyMethod(&nsx.Client{}, "NSXCheckVersion", func(_ *nsx.Client, _ int) bool { return true })
+			patches := gomonkey.ApplyMethod(&nsx.Client{}, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 			patches.ApplyMethod(r.Service, "CreateOrUpdateNSXServiceAccount", func(_ *nsxsasvc.NSXServiceAccountService, _ context.Context, _ *nsxvmwarecomv1alpha1.NSXServiceAccount) error {
 				return nsxsasvc.CCPBackoffError{RequeueAfter: 5 * time.Minute}
 			})
@@ -681,7 +681,7 @@ func TestRestoreReconcileContinuesAfterCapacityDeferral(t *testing.T) {
 	}
 	code := int64(nsxutil.CCPConnectionCapacityFullErrorCode)
 	var restored, refreshed []string
-	patches := gomonkey.ApplyMethod(&nsx.Client{}, "NSXCheckVersion", func(_ *nsx.Client, _ int) bool { return true })
+	patches := gomonkey.ApplyMethod(&nsx.Client{}, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 	defer patches.Reset()
 	patches.ApplyMethod(r.Service, "RestoreRealizedNSXServiceAccount", func(_ *nsxsasvc.NSXServiceAccountService, _ context.Context, obj *nsxvmwarecomv1alpha1.NSXServiceAccount) error {
 		restored = append(restored, obj.Name)
@@ -1315,7 +1315,7 @@ func TestCapacityBackoffAfterRestartKeepsRealizedAccountUsable(t *testing.T) {
 	require.NoError(t, r.Client.Create(ctx, a))
 	require.NoError(t, r.Client.Create(ctx, b))
 	creationCalls, restoreCalls := 0, 0
-	patches := gomonkey.ApplyMethod(&nsx.Client{}, "NSXCheckVersion", func(_ *nsx.Client, _ int) bool { return true })
+	patches := gomonkey.ApplyMethod(&nsx.Client{}, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 	patches.ApplyMethod(r.Service, "CreateOrUpdateNSXServiceAccount", func(_ *nsxsasvc.NSXServiceAccountService, _ context.Context, _ *nsxvmwarecomv1alpha1.NSXServiceAccount) error {
 		creationCalls++
 		if _, active := nsxsasvc.CCPConnectionCapacityFullBackoffRequeue(time.Now()); active {
