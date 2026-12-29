@@ -321,7 +321,7 @@ func (service *IPAddressAllocationService) DeleteIPAddressAllocationByNSXResourc
 		return err
 	}
 	err = service.NSXClient.IPAddressAllocationClient.Delete(vpcResourceInfo.OrgID, vpcResourceInfo.ProjectID, vpcResourceInfo.VPCID, *nsxIPAddressAllocation.Id)
-	if err != nil {
+	if err != nil && !isIPAddressAllocationNotFound(nsxutil.TransNSXApiError(err)) {
 		return err
 	}
 	nsxIPAddressAllocation.MarkedForDelete = &MarkedForDelete

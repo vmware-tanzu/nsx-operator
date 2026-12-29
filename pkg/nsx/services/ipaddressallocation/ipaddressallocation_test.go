@@ -730,6 +730,33 @@ func TestIPAddressAllocationService_CreateOrUpdateIPAddressAllocation_Errors(t *
 	assert.Contains(t, err.Error(), "apply error")
 }
 
+func TestDeleteMissingPendingIPAddressAllocation(t *testing.T) {
+	service, _, api := createIPAddressAllocationService(t)
+	uid := types.UID("allocation-uid")
+	pending := &model.VpcIpAddressAllocation{
+		Id:   String("pending"),
+		Path: String("/orgs/default/projects/project-1/vpcs/vpc-1/ip-address-allocations/pending"),
+		Tags: []model.Tag{{Scope: String(common.TagScopeIPAddressAllocationCRUID), Tag: String(string(uid))}},
+	}
+	require.NoError(t, service.ipAddressAllocationStore.Apply(pending))
+	transientErr := errors.New("temporary NSX error")
+	gomock.InOrder(
+		api.EXPECT().Delete("default", "project-1", "vpc-1", "pending").Return(transientErr),
+		api.EXPECT().Delete("default", "project-1", "vpc-1", "pending").Return(*vapierrors.NewNotFound()),
+	)
+
+	require.ErrorIs(t, service.DeleteIPAddressAllocation(uid), transientErr)
+	cached, err := service.indexedIPAddressAllocation(uid)
+	require.NoError(t, err)
+	require.NotNil(t, cached)
+
+	require.NoError(t, service.DeleteIPAddressAllocation(uid))
+	cached, err = service.indexedIPAddressAllocation(uid)
+	require.NoError(t, err)
+	require.Nil(t, cached)
+	require.NoError(t, service.DeleteIPAddressAllocation(uid))
+}
+
 func TestIPAddressAllocationService_DeleteIPAddressAllocation_Errors(t *testing.T) {
 	service, mockController, mockVPCIPAddressAllocationclient := createIPAddressAllocationService(t)
 	defer mockController.Finish()
