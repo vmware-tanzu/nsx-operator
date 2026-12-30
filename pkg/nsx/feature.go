@@ -82,11 +82,18 @@ func NamespaceGroupFeatureEnabled(client *Client, operatorConfig *config.NSXOper
 	return operatorConfig.NsxConfig.VpcWcpEnhanceEnabled()
 }
 
-// RestoreVifFeatureEnabled requires NSX 9.2+.
+// RestoreVifFeatureEnabled is true when NSX supports restoring SubnetPort vif and
+// operator config set restore_vif to true.
 //
 //go:noinline
-func RestoreVifFeatureEnabled(client *Client) bool {
-	return client != nil && client.NSXCheckVersion(RestoreVIF)
+func RestoreVifFeatureEnabled(client *Client, operatorConfig *config.NSXOperatorConfig) bool {
+	if client == nil || !client.NSXCheckVersion(RestoreVIF) {
+		return false
+	}
+	if operatorConfig == nil || operatorConfig.NsxConfig == nil {
+		return false
+	}
+	return operatorConfig.NsxConfig.RestoreVifEnabled()
 }
 
 // PodV2FeatureEnabled is true when operator config sets pod_v2 to true.
