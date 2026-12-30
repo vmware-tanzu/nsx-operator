@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/orgs/projects/dns_services"
 
@@ -75,10 +76,11 @@ const (
 	DNSRecord
 	DNSAutoRecord
 	ServiceAccountMultiTenancy
+	VpcIngressEgressSeparation
 	AllFeatures
 )
 
-var FeaturesName = [AllFeatures]string{"VPC", "SECURITY_POLICY", "NSX_SERVICE_ACCOUNT", "NSX_SERVICE_ACCOUNT_RESTORE", "NSX_SERVICE_ACCOUNT_CERT_ROTATION", "STATIC_ROUTE", "VPC_PREFERRED_DEFAULT_SNAT_IP", "SUBNET_IP_RESERVATION", "SUBNET_MINIMAL_SIZE_8", "VTEP_LESS_MODE", "RESTORE_VIF", "STATIC_IP_RESERVATION", "STATEFULSET_POD", "IPV6", "SUBNET_ASSOCIATION", "NAMESPACE_GROUP", "SUBNET_PORT_SETTING", "DNS_RECORD", "DNS_AUTO_RECORD", "NSX_SERVICE_ACCOUNT_MULTI_TENANCY"}
+var FeaturesName = [AllFeatures]string{"VPC", "SECURITY_POLICY", "NSX_SERVICE_ACCOUNT", "NSX_SERVICE_ACCOUNT_RESTORE", "NSX_SERVICE_ACCOUNT_CERT_ROTATION", "STATIC_ROUTE", "VPC_PREFERRED_DEFAULT_SNAT_IP", "SUBNET_IP_RESERVATION", "SUBNET_MINIMAL_SIZE_8", "VTEP_LESS_MODE", "RESTORE_VIF", "STATIC_IP_RESERVATION", "STATEFULSET_POD", "IPV6", "SUBNET_ASSOCIATION", "NAMESPACE_GROUP", "SUBNET_PORT_SETTING", "DNS_RECORD", "DNS_AUTO_RECORD", "NSX_SERVICE_ACCOUNT_MULTI_TENANCY", "VPC_INGRESS_EGRESS_SEPARATION"}
 
 type Client struct {
 	NsxConfig     *config.NSXOperatorConfig
@@ -187,7 +189,9 @@ type NSXHealthChecker struct {
 
 type NSXVersionChecker struct {
 	cluster          *Cluster
+	mu               sync.RWMutex
 	featureSupported [AllFeatures]bool
+	cacheGeneration  uint64
 }
 
 func (ck *NSXHealthChecker) CheckNSXHealth(req *http.Request) error {
@@ -351,11 +355,6 @@ func NewClient(cf *config.NSXOperatorConfig) (*Client, error) {
 	nsxChecker := &NSXHealthChecker{
 		cluster: cluster,
 	}
-	nsxVersionChecker := &NSXVersionChecker{
-		cluster:          cluster,
-		featureSupported: [AllFeatures]bool{},
-	}
-
 	nsxClient := &Client{
 		NsxConfig:                  cf,
 		RestConnector:              connector,
@@ -407,7 +406,7 @@ func NewClient(cf *config.NSXOperatorConfig) (*Client, error) {
 		VpcAttachmentClient:                vpcAttachmentClient,
 		ProjectClient:                      projectClient,
 		NSXChecker:                         *nsxChecker,
-		NSXVerChecker:                      *nsxVersionChecker,
+		NSXVerChecker:                      NSXVersionChecker{cluster: cluster},
 		IPPoolClient:                       ipPoolClient,
 		IPAllocationClient:                 ipAllocationClient,
 		DhcpServerConfigStatsClient:        statsClient,
@@ -505,40 +504,61 @@ func CreateNsxtApiClient(config *config.NSXOperatorConfig, client *http.Client) 
 }
 
 func (client *Client) resetNSXVersionFeatureCache() {
-	for i := range client.NSXVerChecker.featureSupported {
-		client.NSXVerChecker.featureSupported[i] = false
-	}
+	checker := &client.NSXVerChecker
+	checker.mu.Lock()
+	defer checker.mu.Unlock()
+	clear(checker.featureSupported[:])
+	checker.cacheGeneration++
 }
 
 func (client *Client) NSXCheckVersion(feature int) bool {
-	if client == nil || client.NSXVerChecker.cluster == nil {
-		return false
+	supported, err := client.CheckVersion(feature)
+	if err != nil {
+		log.Error(err, "NSX version check failed")
 	}
-	if client.NSXVerChecker.featureSupported[feature] {
-		return true
+	return supported
+}
+
+// CheckVersion distinguishes an unsupported feature from a failed version lookup.
+func (client *Client) CheckVersion(feature int) (bool, error) {
+	if client == nil || client.NSXVerChecker.cluster == nil {
+		return false, errors.New("NSX version checker is unavailable")
+	}
+	checker := &client.NSXVerChecker
+	checker.mu.RLock()
+	cached, generation := checker.featureSupported[feature], checker.cacheGeneration
+	checker.mu.RUnlock()
+	if cached {
+		return true, nil
 	}
 
-	nsxVersion, err := client.NSXVerChecker.cluster.GetVersion()
+	nsxVersion, err := checker.cluster.GetVersion()
 	if err != nil {
-		log.Error(err, "Get version error")
-		return false
+		return false, fmt.Errorf("get NSX version: %w", err)
 	}
 	err = nsxVersion.Validate()
 	if err != nil {
-		log.Error(err, "Validate version error")
-		return false
+		return false, fmt.Errorf("validate NSX version: %w", err)
 	}
 
 	if !nsxVersion.featureSupported(feature) {
 		log.Warn(FeaturesName[feature]+" feature is not supported", "current NSX version", nsxVersion.ProductVersion)
-		return false
+		return false, nil
 	}
-	client.NSXVerChecker.featureSupported[feature] = true
-	return true
+	checker.mu.Lock()
+	// A version refresh may have invalidated the feature cache during lookup.
+	if checker.cacheGeneration == generation {
+		checker.featureSupported[feature] = true
+	}
+	checker.mu.Unlock()
+	return true, nil
 }
 
 func (client *Client) FeatureEnabled(feature int) bool {
-	return client.NSXVerChecker.featureSupported[feature]
+	checker := &client.NSXVerChecker
+	checker.mu.RLock()
+	defer checker.mu.RUnlock()
+	return checker.featureSupported[feature]
 }
 
 // ValidateLicense validates NSX license. init is used to indicate whether nsx-operator is init or not

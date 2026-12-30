@@ -85,7 +85,11 @@ func TestEngineSafetyGates(t *testing.T) {
 			_, err := e.Reconcile(context.Background(), Request{Stage: tc.stage, Action: tc.action, Generation: 2, Status: status})
 			require.NoError(t, err)
 			require.Equal(t, tc.last, status.LastAction)
-			require.Equal(t, "Blocked", status.Phase)
+			if status.IrreversibleAction == "" {
+				require.Equal(t, "Blocked", status.Phase)
+			} else {
+				require.Empty(t, status.Phase)
+			}
 			condition := meta.FindStatusCondition(status.Conditions, "Ready")
 			require.NotNil(t, condition)
 			require.Equal(t, tc.reason, condition.Reason)
@@ -622,7 +626,11 @@ func TestInfrastructureRollbackRejectedWithoutChangingCheckpoints(t *testing.T) 
 					result, err := engine.Reconcile(context.Background(), Request{Stage: Infrastructure, Action: api.ActionRollback, Generation: generation, Status: status})
 					require.NoError(t, err)
 					require.Zero(t, result)
-					require.Equal(t, "Blocked", status.Phase)
+					if status.IrreversibleAction == "" {
+						require.Equal(t, "Blocked", status.Phase)
+					} else {
+						require.Equal(t, before.Phase, status.Phase)
+					}
 					expectedReason := "InfrastructureRollbackUnsupported"
 					if last == api.ActionFinalize {
 						expectedReason = "MigrationFinalized"

@@ -105,6 +105,26 @@ func (client *Client) GetStatus(ctx context.Context, workflowID string) (model.D
 	return workflow, ctx.Err()
 }
 
+// CheckConversionForCommit verifies that the recorded workflow still exists
+// and its conversion and resources have completed. It does not wait or mutate.
+func (client *Client) CheckConversionForCommit(ctx context.Context, workflowID string) error {
+	workflow, err := client.GetStatus(ctx, workflowID)
+	if err != nil {
+		return err
+	}
+	if ptr.Deref(workflow.DesiredState, "") != DesiredStateConversion || !strings.EqualFold(workflowExecutionStatus(workflow), "SUCCESS") {
+		return fmt.Errorf("NSX workflow %q is not a successful conversion", workflowID)
+	}
+	complete, err := resourcesComplete(workflow, DesiredStateConversion)
+	if err != nil {
+		return err
+	}
+	if !complete {
+		return fmt.Errorf("NSX workflow %q conversion resources are not complete", workflowID)
+	}
+	return nil
+}
+
 // ListValidationResultsPage returns one page from NSX validation results.
 func (client *Client) ListValidationResultsPage(ctx context.Context, workflowID, cursor string, pageSize int) (model.DvpgValidationResultsList, error) {
 	if err := ctx.Err(); err != nil {
