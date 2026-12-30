@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/legacy/v1alpha1"
 	"github.com/vmware-tanzu/nsx-operator/pkg/config"
@@ -750,4 +751,37 @@ func getRuleServiceEntries(portStart, portEnd int, protocol string) *data.Struct
 		Port:     intstr.FromInt32(int32(portStart)),
 		EndPort:  portEnd,
 	})
+}
+
+func TestResolveNamedPortSkipsVMDestinations(t *testing.T) {
+	ns := &core_v1.Namespace{ObjectMeta: v1.ObjectMeta{Name: "ns1", Labels: map[string]string{"kubernetes.io/metadata.name": "ns1"}}}
+	pod := &core_v1.Pod{ObjectMeta: v1.ObjectMeta{Name: "other", Namespace: "ns1", Labels: map[string]string{"app": "other"}},
+		Spec:   core_v1.PodSpec{Containers: []core_v1.Container{{Ports: []core_v1.ContainerPort{{Name: "http", Protocol: "TCP", ContainerPort: 6001}}}}},
+		Status: core_v1.PodStatus{Phase: "Running", PodIP: "10.0.0.1"}}
+	selectedPod := pod.DeepCopy()
+	selectedPod.Name = "selected"
+	selectedPod.Labels = map[string]string{"app": "selected"}
+	selectedPod.Status.PodIP = "10.0.0.2"
+	selectedPod.Spec.Containers[0].Ports[0].ContainerPort = 8080
+	s := &SecurityPolicyService{Service: common.Service{Client: fake.NewClientBuilder().WithObjects(ns, pod, selectedPod).Build()}}
+	sp := &v1alpha1.SecurityPolicy{ObjectMeta: v1.ObjectMeta{Namespace: "ns1"}}
+	n := &v1.LabelSelector{MatchLabels: ns.Labels}
+	vm := v1alpha1.SecurityPolicyPeer{NamespaceSelector: n, VMSelector: &v1.LabelSelector{MatchLabels: map[string]string{"nptcp1": "tcp1"}}}
+	port := v1alpha1.SecurityPolicyPort{Protocol: "TCP", Port: intstr.FromString("http")}
+	for _, tc := range []struct {
+		name  string
+		peers []v1alpha1.SecurityPolicyPeer
+		want  []nsxutil.PortAddress
+	}{
+		{"vm", []v1alpha1.SecurityPolicyPeer{vm}, nil},
+		{"namespace", []v1alpha1.SecurityPolicyPeer{{NamespaceSelector: n}}, []nsxutil.PortAddress{{Port: 6001, IPs: []string{"10.0.0.1"}}, {Port: 8080, IPs: []string{"10.0.0.2"}}}},
+		{"mixed", []v1alpha1.SecurityPolicyPeer{vm, {PodSelector: &v1.LabelSelector{MatchLabels: map[string]string{"app": "selected"}}}}, []nsxutil.PortAddress{{Port: 8080, IPs: []string{"10.0.0.2"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := &v1alpha1.SecurityPolicyRule{Direction: &directionOut, To: tc.peers, Ports: []v1alpha1.SecurityPolicyPort{port}}
+			got, err := s.resolveNamedPort(sp, rule, port)
+			require.NoError(t, err)
+			require.ElementsMatch(t, tc.want, got)
+		})
+	}
 }

@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vm-port-server
+  labels:
+    vm-port-test: server
+    nptcp1: tcp1
+spec:
+  containers:
+    - name: vm-port-server
+      image: "netfvt-docker-local.packages.vcfd.broadcom.net/humanux/http_https_echo:latest"
+      ports:
+        - name: web-port
+          containerPort: 80
+          protocol: TCP
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vm-port-client
+  labels:
+    vm-port-test: client
+spec:
+  containers:
+    - name: vm-port-client
+      image: "netfvt-docker-local.packages.vcfd.broadcom.net/humanux/http_https_echo:latest"
