@@ -11,6 +11,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apimachineryruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -203,6 +204,11 @@ func (r *NSXServiceAccountReconciler) reconcile(ctx context.Context, req ctrl.Re
 			if r.Service.NSXClient.NSXCheckVersion(nsx.ServiceAccountRestore) {
 				if err := r.Service.RestoreRealizedNSXServiceAccount(ctx, obj); err != nil {
 					if backoff, skip := capacityBackoff(err); skip {
+						if nsxutil.IsCCPConnectionCapacityFullError(err) {
+							if statusErr := r.setCCPRestoreBlocked(ctx, obj, err); statusErr != nil {
+								log.Error(statusErr, "Failed to record NSXServiceAccount CCP restore failure", "nsxserviceaccount", req.NamespacedName)
+							}
+						}
 						log.Info("skipping NSX API calls while cluster control plane connection capacity backoff is active",
 							"nsxserviceaccount", req.NamespacedName, "requeueAfter", backoff.RequeueAfter)
 						restoreDeferred = backoff
@@ -210,6 +216,10 @@ func (r *NSXServiceAccountReconciler) reconcile(ctx context.Context, req ctrl.Re
 					} else {
 						log.Error(err, "update realized failed, would retry exponentially", "nsxserviceaccount", req.NamespacedName)
 						r.StatusUpdater.IncreaseDeleteFailTotal()
+						return ResultNormal, err
+					}
+				} else if meta.FindStatusCondition(obj.Status.Conditions, nsxvmwarecomv1alpha1.ConditionTypeCCPRestoreBlocked) != nil {
+					if err := r.setCCPRestoreBlocked(ctx, obj, nil); err != nil {
 						return ResultNormal, err
 					}
 				}
@@ -231,6 +241,9 @@ func (r *NSXServiceAccountReconciler) reconcile(ctx context.Context, req ctrl.Re
 		// existing CCP to proceed regardless of the account's recorded phase.
 		if err := r.Service.CreateOrUpdateNSXServiceAccount(ctx, obj); err != nil {
 			if backoff, skip := capacityBackoff(err); skip {
+				if nsxutil.IsCCPConnectionCapacityFullError(err) {
+					r.StatusUpdater.UpdateFail(ctx, obj, err, "", updateNSXServiceAccountStatuswithError)
+				}
 				return ctrl.Result{RequeueAfter: backoff.RequeueAfter}, backoff
 			}
 			r.StatusUpdater.UpdateFail(ctx, obj, err, "", updateNSXServiceAccountStatuswithError)
@@ -477,6 +490,33 @@ func (r *NSXServiceAccountReconciler) garbageCollector(nsxServiceAccountUIDSet s
 		}
 	}
 	return
+}
+
+// setCCPRestoreBlocked reports restore failures without changing the account's
+// realization state, which reconciliation uses to choose the restore path.
+func (r *NSXServiceAccountReconciler) setCCPRestoreBlocked(ctx context.Context, obj *nsxvmwarecomv1alpha1.NSXServiceAccount, capacityErr error) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &nsxvmwarecomv1alpha1.NSXServiceAccount{}
+		if err := r.Client.Get(ctx, client.ObjectKeyFromObject(obj), latest); err != nil {
+			return err
+		}
+		var changed bool
+		if capacityErr == nil {
+			changed = meta.RemoveStatusCondition(&latest.Status.Conditions, nsxvmwarecomv1alpha1.ConditionTypeCCPRestoreBlocked)
+		} else {
+			changed = meta.SetStatusCondition(&latest.Status.Conditions, metav1.Condition{
+				Type:               nsxvmwarecomv1alpha1.ConditionTypeCCPRestoreBlocked,
+				Status:             metav1.ConditionTrue,
+				Reason:             "CCPConnectionCapacityFull",
+				Message:            capacityErr.Error(),
+				ObservedGeneration: latest.Generation,
+			})
+		}
+		if changed {
+			return r.Client.Status().Update(ctx, latest)
+		}
+		return nil
+	})
 }
 
 func updateNSXServiceAccountStatuswithError(c client.Client, ctx context.Context, obj client.Object, _ metav1.Time, e error, _ ...interface{}) {

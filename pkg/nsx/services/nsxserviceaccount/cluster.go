@@ -21,6 +21,7 @@ import (
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -348,6 +349,7 @@ func (s *NSXServiceAccountService) CreateOrUpdateNSXServiceAccount(ctx context.C
 		}
 		latestObj.Status.Phase = v1alpha1.NSXServiceAccountPhaseRealized
 		latestObj.Status.Reason = "Success"
+		meta.RemoveStatusCondition(&latestObj.Status.Conditions, v1alpha1.ConditionTypeCCPRestoreBlocked)
 		latestObj.Status.Conditions = GenerateNSXServiceAccountConditions(
 			latestObj.Status.Conditions, latestObj.Generation, metav1.ConditionTrue,
 			v1alpha1.ConditionReasonRealizationSuccess, "Success.")
