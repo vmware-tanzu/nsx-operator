@@ -167,15 +167,13 @@ func (service *SubnetPortService) portAlreadyRealized(obj interface{}, nsxSubnet
 			}
 		}
 	case *v1.Pod:
-		annotations := o.GetAnnotations()
-		if annotations != nil {
-			// If annotation attachment ID is changed in restore mode, we need to update the annotation with the latest subnetport state
-			if value, exist := annotations[servicecommon.AnnotationAttachment]; exist {
-				if value == *nsxSubnetPort.Attachment.Id {
-					return true
-				}
-			}
+		attachment := nsxSubnetPort.Attachment
+		if attachment == nil || attachment.Id == nil || *attachment.Id == "" ||
+			o.Annotations[servicecommon.AnnotationAttachment] != *attachment.Id {
+			return false
 		}
+		// Revisit this if pod on dhcp subnet is supported
+		return strings.TrimSpace(o.Annotations[servicecommon.AnnotationPodMAC]) != ""
 	}
 	return false
 }

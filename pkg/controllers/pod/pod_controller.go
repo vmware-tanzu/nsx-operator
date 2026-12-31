@@ -310,6 +310,7 @@ func (r *PodReconciler) reconcileLegacy(ctx context.Context, req ctrl.Request, p
 		// Attachment id annotation will change in restore mode for NSX 9.1, we rely on operator in normal mode to update the annotation
 		if !r.restoreMode && nsxSubnetPortState != nil {
 			if err = updatePodAnnotationForPortState(ctx, r.Client, nsxSubnetPortState, pod); err != nil {
+				r.StatusUpdater.UpdateFail(ctx, pod, err, "", nil)
 				return common.ResultNormal, err
 			}
 		}
@@ -354,14 +355,27 @@ func (r *PodReconciler) reconcileLegacy(ctx context.Context, req ctrl.Request, p
 }
 
 func updatePodAnnotationForPortState(ctx context.Context, client client.Client, nsxSubnetPortState *model.SegmentPortState, pod *v1.Pod) error {
-	podAnnotationChanges := make(map[string]string)
-	if len(nsxSubnetPortState.RealizedBindings) > 0 &&
-		nsxSubnetPortState.RealizedBindings[0].Binding != nil &&
-		nsxSubnetPortState.RealizedBindings[0].Binding.MacAddress != nil {
-		podAnnotationChanges[servicecommon.AnnotationPodMAC] = strings.Trim(*nsxSubnetPortState.RealizedBindings[0].Binding.MacAddress, "\"")
+	var mac string
+	for _, binding := range nsxSubnetPortState.RealizedBindings {
+		if binding.Binding == nil || binding.Binding.MacAddress == nil {
+			continue
+		}
+		mac = strings.TrimSpace(strings.Trim(*binding.Binding.MacAddress, "\""))
+		if mac != "" {
+			break
+		}
 	}
-	if nsxSubnetPortState.Attachment != nil && nsxSubnetPortState.Attachment.Id != nil {
-		podAnnotationChanges[servicecommon.AnnotationAttachment] = *nsxSubnetPortState.Attachment.Id
+	if mac == "" {
+		// Revisit this if pod on dhcp subnet is supported
+		return fmt.Errorf("waiting for a realized MAC address for Pod %s/%s", pod.Namespace, pod.Name)
+	}
+	podAnnotationChanges := make(map[string]string)
+	if mac != pod.Annotations[servicecommon.AnnotationPodMAC] {
+		podAnnotationChanges[servicecommon.AnnotationPodMAC] = mac
+	}
+	if attachment := nsxSubnetPortState.Attachment; attachment != nil && attachment.Id != nil &&
+		*attachment.Id != pod.Annotations[servicecommon.AnnotationAttachment] {
+		podAnnotationChanges[servicecommon.AnnotationAttachment] = *attachment.Id
 	}
 	if len(podAnnotationChanges) > 0 {
 		err := util.UpdateK8sResourceAnnotation(client, ctx, pod, podAnnotationChanges)

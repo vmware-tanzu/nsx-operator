@@ -2702,10 +2702,12 @@ func TestSubnetPortService_portAlreadyRealized(t *testing.T) {
 	}
 	assert.True(t, service.portAlreadyRealized(pod, nsxSubnetPortWithBOTH))
 
-	// Pod: not realized (annotation missing)
 	podNoMAC := &corev1.Pod{}
-	podNoMAC.Annotations = map[string]string{"other": "value"}
+	podNoMAC.Annotations = map[string]string{common.AnnotationAttachment: "attachment-id"}
 	assert.False(t, service.portAlreadyRealized(podNoMAC, nsxSubnetPortWithBOTH))
+
+	pod.Annotations[common.AnnotationAttachment] = "old-attachment-id"
+	assert.False(t, service.portAlreadyRealized(pod, nsxSubnetPortWithBOTH))
 }
 
 func TestSubnetPortService_GetAllVIFs(t *testing.T) {
