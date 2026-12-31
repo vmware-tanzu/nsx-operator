@@ -38,7 +38,7 @@ func TestSecurityPolicy(t *testing.T) {
 	TrackTest(t)
 
 	// Clean up shared namespaces when all subtests complete
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		if err := CleanupVCNamespaces(
 			NsSecurityPolicyBasic,
 			NsSecurityPolicyAddDeleteRule,
@@ -145,7 +145,9 @@ func testSecurityPolicyBasicTraffic(t *testing.T) {
 	// Create security policy
 	nsIsolationPath, _ := filepath.Abs("./manifest/testSecurityPolicy/ns-isolation-policy.yaml")
 	require.NoError(t, applyYAML(nsIsolationPath, ns))
-	defer deleteYAML(nsIsolationPath, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(nsIsolationPath, ns)
+	})
 	assureSecurityPolicyReady(t, ns, securityPolicyName)
 
 	// Check nsx-t resource existing
@@ -197,7 +199,9 @@ func testSecurityPolicyAddDeleteRule(t *testing.T) {
 	// Create security policy
 	nsIsolationPath, _ := filepath.Abs("./manifest/testSecurityPolicy/ns-isolation-policy.yaml")
 	require.NoError(t, applyYAML(nsIsolationPath, ns))
-	defer deleteYAML(nsIsolationPath, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(nsIsolationPath, ns)
+	})
 	assureSecurityPolicyReady(t, ns, securityPolicyName)
 
 	// Check nsx-t resource existing
@@ -208,7 +212,9 @@ func testSecurityPolicyAddDeleteRule(t *testing.T) {
 	// Update security policy
 	nsIsolationPath, _ = filepath.Abs("./manifest/testSecurityPolicy/ns-isolation-policy-1.yaml")
 	require.NoError(t, applyYAML(nsIsolationPath, ns))
-	defer deleteYAML(nsIsolationPath, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(nsIsolationPath, ns)
+	})
 	assureSecurityPolicyReady(t, ns, securityPolicyName)
 
 	// Check nsx-t resource existing
@@ -249,7 +255,9 @@ func testSecurityPolicyMatchExpression(t *testing.T) {
 	// Create pods
 	podPath, _ := filepath.Abs("./manifest/testSecurityPolicy/allow-client-a-via-pod-selector-with-match-expressions.yaml")
 	require.NoError(t, applyYAML(podPath, ns))
-	defer deleteYAML(podPath, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(podPath, ns)
+	})
 
 	clientA := "client-a"
 	clientB := "client-b"
@@ -272,7 +280,9 @@ func testSecurityPolicyMatchExpression(t *testing.T) {
 	// Create security policy
 	nsIsolationPath, _ := filepath.Abs("./manifest/testSecurityPolicy/match-expression.yaml")
 	require.NoError(t, applyYAML(nsIsolationPath, ns))
-	defer deleteYAML(nsIsolationPath, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(nsIsolationPath, ns)
+	})
 	assureSecurityPolicyReady(t, ns, securityPolicyName)
 
 	// Check nsx-t resource existing
@@ -329,7 +339,9 @@ func testSecurityPolicyVPCFromFieldIngress(t *testing.T) {
 	policyPath, _ := filepath.Abs("./manifest/testSecurityPolicy/vpc-from-field-ingress-policy.yaml")
 
 	require.NoError(t, applyYAML(podsPath, ns))
-	defer deleteYAML(podsPath, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(podsPath, ns)
+	})
 
 	srvIP, err := testData.podWaitForIPs(podStartupTimeout, "fr-srv", ns)
 	require.NoError(t, err, "wait for fr-srv IP")
@@ -345,7 +357,9 @@ func testSecurityPolicyVPCFromFieldIngress(t *testing.T) {
 	require.True(t, checkTrafficByCurl(ns, "frclient-deny", "frclient-deny", srvIP.ipv4.String(), podPort, true), "deny client -> server before policy")
 
 	require.NoError(t, applyYAML(policyPath, ns))
-	defer deleteYAML(policyPath, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(policyPath, ns)
+	})
 
 	assureSecurityPolicyReady(t, ns, securityPolicyName)
 
@@ -389,7 +403,9 @@ func testSecurityPolicyVPCToFieldEgress(t *testing.T) {
 	policyPath, _ := filepath.Abs("./manifest/testSecurityPolicy/vpc-to-field-egress-policy.yaml")
 
 	require.NoError(t, applyYAML(podsPath, ns))
-	defer deleteYAML(podsPath, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(podsPath, ns)
+	})
 
 	srvIP, err := testData.podWaitForIPs(podStartupTimeout, "te-srv", ns)
 	require.NoError(t, err, "wait for te-srv IP")
@@ -406,7 +422,9 @@ func testSecurityPolicyVPCToFieldEgress(t *testing.T) {
 	require.True(t, checkTrafficByCurl(ns, "te-cli", "te-cli", otherIP.ipv4.String(), podPort, true), "client -> other before policy")
 
 	require.NoError(t, applyYAML(policyPath, ns))
-	defer deleteYAML(policyPath, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(policyPath, ns)
+	})
 
 	assureSecurityPolicyReady(t, ns, securityPolicyName)
 
@@ -454,7 +472,9 @@ func testSecurityPolicyNamedPortWithoutPod(t *testing.T) {
 	// Create all
 	yamlPath, _ := filepath.Abs("./manifest/testSecurityPolicy/named-port-without-pod.yaml")
 	require.NoError(t, applyYAML(yamlPath, nsWeb))
-	defer deleteYAML(yamlPath, nsWeb)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(yamlPath, nsWeb)
+	})
 
 	psb, err := testData.deploymentWaitForNames(defaultTimeout, nsWeb, labelWeb)
 	log.Trace("Pods", "pods", psb)
@@ -488,12 +508,16 @@ func testSecurityPolicyNamedPorWithPod(t *testing.T) {
 	yamlPath, err := filepath.Abs("./manifest/testSecurityPolicy/named-port-with-pod-client.yaml")
 	require.NoError(t, err, "resolve client Pod manifest path")
 	require.NoError(t, applyYAML(yamlPath, nsClient), "apply client Pod manifest")
-	defer deleteYAML(yamlPath, nsClient)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(yamlPath, nsClient)
+	})
 
 	yamlPath, err = filepath.Abs("./manifest/testSecurityPolicy/named-port-with-pod-web.yaml")
 	require.NoError(t, err, "resolve web Pod manifest path")
 	require.NoError(t, applyYAML(yamlPath, nsWeb), "apply web Pod manifest")
-	defer deleteYAML(yamlPath, nsWeb)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(yamlPath, nsWeb)
+	})
 
 	clientA := "client"
 	webA := "web"
@@ -610,7 +634,9 @@ func testNetworkPolicyMultipleIn(t *testing.T) {
 	// Create pods
 	podPath, _ := filepath.Abs("./manifest/testNetworkPolicy/np_multiple_in_pods.yaml")
 	require.NoError(t, applyYAML(podPath, ns))
-	defer deleteYAML(podPath, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(podPath, ns)
+	})
 
 	frontend := "frontend"
 	backend := "backend"
@@ -635,7 +661,9 @@ func testNetworkPolicyMultipleIn(t *testing.T) {
 	// Create NetworkPolicy
 	npPath, _ := filepath.Abs("./manifest/testNetworkPolicy/np_multiple_in.yaml")
 	require.NoError(t, applyYAML(npPath, ns))
-	defer deleteYAML(npPath, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(npPath, ns)
+	})
 
 	// Wait for NetworkPolicy -> SecurityPolicy to be created
 	assert.NoError(t, testData.waitForResourceExistOrNot(ns, common.ResourceTypeSecurityPolicy, npName, true))
@@ -688,7 +716,9 @@ func testSecurityPolicyNativeInventoryGroup(t *testing.T) {
 	policyPath, _ := filepath.Abs("./manifest/testSecurityPolicy/native-inventory-group-policy.yaml")
 
 	require.NoError(t, applyYAML(podsPath, ns))
-	defer deleteYAML(podsPath, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(podsPath, ns)
+	})
 
 	srvIP, err := testData.podWaitForIPs(podStartupTimeout, "native-inv-srv", ns)
 	require.NoError(t, err, "wait for native-inv-srv IP")
@@ -704,7 +734,9 @@ func testSecurityPolicyNativeInventoryGroup(t *testing.T) {
 	require.True(t, checkTrafficByCurl(ns, "native-inv-client-deny", "native-inv-client-deny", srvIP.ipv4.String(), podPort, true), "deny client -> server before policy")
 
 	require.NoError(t, applyYAML(policyPath, ns))
-	defer deleteYAML(policyPath, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(policyPath, ns)
+	})
 
 	assureSecurityPolicyReady(t, ns, securityPolicyName)
 

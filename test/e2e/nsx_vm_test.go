@@ -19,7 +19,7 @@ func TestCreateVM(t *testing.T) {
 	StartParallel(t)
 
 	// Clean up namespace when VM tests complete
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		if err := CleanupVCNamespaces(NsCreateVM); err != nil {
 			t.Errorf("cleanup VC namespace: %v", err)
 		}
@@ -67,7 +67,9 @@ func testCreateVMBasic(t *testing.T) {
 	}
 
 	require.NoError(t, applyYAML(publicVMPath, ns))
-	defer deleteYAML(publicVMPath, ns)
+	defer deferE2EResourceCleanup(t, func() {
+		_ = deleteYAML(publicVMPath, ns)
+	})
 	// creating vm takes time
 	log.Info("Waiting for VM to get IP", "vmName", "public-vm", "namespace", ns, "timeout", resourceReadyTime*2)
 	ipv4, err := testData.vmWaitFor(resourceReadyTime*2, ns, "public-vm")

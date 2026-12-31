@@ -46,7 +46,7 @@ func TestLoadBalancer(t *testing.T) {
 	podNs := NsLoadBalancerPod
 
 	// Clean up namespaces when test completes to release resources early
-	t.Cleanup(func() {
+	registerE2EResourceCleanup(t, func() {
 		if err := CleanupVCNamespaces(lbNs, podNs); err != nil {
 			t.Errorf("cleanup VC namespaces: %v", err)
 		}

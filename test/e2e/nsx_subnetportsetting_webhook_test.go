@@ -66,7 +66,7 @@ func newPortSettingWebhookFixture(t *testing.T, ctx context.Context) *portSettin
 	require.NoError(t, err)
 	f := &portSettingWebhookFixture{namespace: namespace, operator: operatorCRDs.CrdV1alpha1().SubnetPortSettings(namespace.Name)}
 	// Cleanup must remain usable after an assertion or the test context fails.
-	t.Cleanup(func() { f.cleanup(t) })
+	registerE2EResourceCleanup(t, func() { f.cleanup(t) })
 	account, err := testData.clientset.CoreV1().ServiceAccounts(namespace.Name).Create(ctx, &corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{Name: "setting-user"},
 	}, metav1.CreateOptions{})
