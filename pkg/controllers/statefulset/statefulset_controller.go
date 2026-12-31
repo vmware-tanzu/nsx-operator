@@ -460,15 +460,16 @@ var PredicateFuncsForStatefulSet = predicate.Funcs{
 			newStart = newSts.Spec.Ordinals.Start
 		}
 
-		// If either has nil replicas, don't trigger.
-		if oldSts.Spec.Replicas == nil || newSts.Spec.Replicas == nil {
-			return false
+		oldRepl := int32(1)
+		if oldSts.Spec.Replicas != nil {
+			oldRepl = *oldSts.Spec.Replicas
+		}
+		newRepl := int32(1)
+		if newSts.Spec.Replicas != nil {
+			newRepl = *newSts.Spec.Replicas
 		}
 
-		oldRepl := *oldSts.Spec.Replicas
 		oldEnd := oldStart + oldRepl - 1
-
-		newRepl := *newSts.Spec.Replicas
 		newEnd := newStart + newRepl - 1
 
 		// Shrink of desired ordinal range: dropped lower indices and/or dropped upper indices.
