@@ -68,6 +68,30 @@ func (writer fakeStatusWriter) Apply(ctx context.Context, obj runtime.ApplyConfi
 	return nil
 }
 
+func TestUpdatePodAnnotationForPortStateWaitsForMAC(t *testing.T) {
+	ctx := context.Background()
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns-1", Name: "pod-1"}}
+	client := fake.NewClientBuilder().WithObjects(pod).Build()
+	state := &model.SegmentPortState{
+		Attachment: &model.SegmentPortAttachmentState{Id: servicecommon.String("attachment-id")},
+	}
+
+	err := updatePodAnnotationForPortState(ctx, client, state, pod)
+	assert.ErrorContains(t, err, "waiting for a realized MAC address")
+	assert.NoError(t, client.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}, pod))
+	assert.NotContains(t, pod.Annotations, servicecommon.AnnotationAttachment)
+	assert.NotContains(t, pod.Annotations, servicecommon.AnnotationPodMAC)
+
+	state.RealizedBindings = []model.AddressBindingEntry{
+		{Binding: &model.PacketAddressClassifier{IpAddress: servicecommon.String("10.0.0.20")}},
+		{Binding: &model.PacketAddressClassifier{MacAddress: servicecommon.String("aa:bb:cc:dd:ee:ff")}},
+	}
+	assert.NoError(t, updatePodAnnotationForPortState(ctx, client, state, pod))
+	assert.NoError(t, client.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}, pod))
+	assert.Equal(t, "attachment-id", pod.Annotations[servicecommon.AnnotationAttachment])
+	assert.Equal(t, "aa:bb:cc:dd:ee:ff", pod.Annotations[servicecommon.AnnotationPodMAC])
+}
+
 func TestPodReconciler_Reconcile(t *testing.T) {
 	mockCtl := gomock.NewController(t)
 	k8sClient := mock_client.NewMockClient(mockCtl)
