@@ -6,9 +6,12 @@ package gateway
 import (
 	"cmp"
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,6 +24,7 @@ import (
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -28,7 +32,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	crmanager "sigs.k8s.io/controller-runtime/pkg/manager"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -80,15 +83,20 @@ type GatewayReconciler struct {
 	DNS           dns.DNSRecordProvider
 	StatusUpdater StatusUpdater
 
-	apiResources           gatewayAPIResources // from discovery: which Gateway API kinds exist
-	discoveryClient        discovery.DiscoveryInterface
-	ipCache                *gatewayIPCache
-	gatewayResyncCh        chan event.GenericEvent
-	ipCacheWarmedOnStartup atomic.Bool // set after startup warm; Route DNS waits on this
+	apiResources            gatewayAPIResources // from discovery: which Gateway API kinds exist
+	discoveryClient         discovery.DiscoveryInterface
+	ipCache                 *gatewayIPCache
+	gatewayResyncCh         chan event.GenericEvent
+	ipCacheWarmedOnStartup  atomic.Bool // set after startup warm; Route DNS waits on this
+	startupCacheMu          sync.RWMutex
+	routeDNSResyncQueue     workqueue.TypedRateLimitingInterface[types.NamespacedName]
+	routeDNSResyncQueueOnce sync.Once
 }
 
 // Reconcile syncs Gateway → ipCache, direct DNS from annotations, store GC, and Route resync triggers.
 func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	r.startupCacheMu.RLock()
+	defer r.startupCacheMu.RUnlock()
 	startTime := time.Now()
 	defer func() {
 		log.Debug("Finished reconciling Gateway", "Gateway", req.NamespacedName, "duration(ms)", time.Since(startTime).Milliseconds())
@@ -132,6 +140,27 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return handleGatewayCleanup("Reconciling Gateway deletion")
 	}
 
+	if gatewayProgrammedPending(gw) && !isGatewayOwnedByService(gw) {
+		if err := r.prunePendingGatewayDNS(ctx, gw); err != nil {
+			log.Error(err, "Failed to prune Gateway DNS while programming is pending", "Gateway", req.NamespacedName)
+			r.StatusUpdater.UpdateFail(ctx, gw, err, "reconciling DNS record failed", nil)
+		} else if len(parseDNSHostnamesFromAnnotation(gw.Annotations)) == 0 {
+			r.StatusUpdater.UpdateSuccess(ctx, gw, nil)
+		}
+		var ls []gatewayv1.ListenerSet
+		if r.apiResources.listenerSetEnabled {
+			var err error
+			ls, err = r.listSortedListenerSetsForGateway(ctx, req.NamespacedName)
+			if err != nil {
+				return common.ResultRequeueAfter10sec, nil
+			}
+		}
+		_, changed := r.upsertGatewayIPCache(gw, ls)
+		if changed {
+			r.enqueueRouteDNSResync(req.NamespacedName)
+		}
+		return common.ResultRequeueAfter10sec, nil
+	}
 	if !shouldProcessGateway(gw) {
 		return handleGatewayCleanup("Gateway is not in a valid management status (either unsupported GatewayClass, not programmed, or DNS is ignored), deleting DNS records")
 	}
@@ -152,16 +181,22 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		ls, err = r.listSortedListenerSetsForGateway(ctx, nn)
 		if err != nil {
 			log.Error(err, "Failed to list ListenerSets for Gateway DNS cache", "Gateway", nn.String())
+			r.StatusUpdater.IncreaseUpdateTotal()
+			if dnsErr := r.reconcileGatewayDNS(ctx, gw); dnsErr != nil {
+				log.Error(dnsErr, "Failed to reconcile DNS for Gateway", "Gateway", nn)
+				r.StatusUpdater.UpdateFail(ctx, gw, dnsErr, "reconciling DNS record failed", nil)
+			} else {
+				r.StatusUpdater.UpdateSuccess(ctx, gw, nil)
+			}
 			return common.ResultRequeueAfter10sec, nil
 		}
 	}
 
 	r.StatusUpdater.IncreaseUpdateTotal()
 
-	entry, gatewayDNSCacheChanged := r.upsertGatewayIPCache(gw, ls)
-	// Trigger Route DNS resyncs whenever the ipCache entry changes.
-	if gatewayDNSCacheChanged {
-		r.enqueueAttachedRoutesForGatewayDNSFromAPI(ctx, nn)
+	entry, changed := r.upsertGatewayIPCache(gw, ls)
+	if changed {
+		r.enqueueRouteDNSResync(nn)
 	}
 
 	if err := r.reconcileGatewayDNS(ctx, gw); err != nil {
@@ -178,9 +213,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 func (r *GatewayReconciler) clearGatewayDNSRecordsAndCache(ctx context.Context, gw *gatewayv1.Gateway, req ctrl.Request, logPrefix string) (ctrl.Result, error) {
 	log.Info(logPrefix, "Gateway", req.NamespacedName)
 	gwNN := types.NamespacedName{Namespace: gw.Namespace, Name: gw.Name}
-	hadIPCacheEntry := r.ipCache.delete(gwNN)
-	if hadIPCacheEntry {
-		r.enqueueAttachedRoutesForGatewayDNSFromAPI(ctx, gwNN)
+	deleted := r.ipCache.delete(gwNN)
+	if deleted {
+		r.enqueueRouteDNSResync(gwNN)
 	}
 
 	r.StatusUpdater.IncreaseDeleteTotal()
@@ -193,25 +228,76 @@ func (r *GatewayReconciler) clearGatewayDNSRecordsAndCache(ctx context.Context, 
 		log.Error(uerr, "Failed to clear Gateway DNSRecordReady condition", "Gateway", req.NamespacedName)
 		return common.ResultRequeueAfter10sec, uerr
 	}
-
 	r.StatusUpdater.DeleteSuccess(req.NamespacedName, gw)
+
 	return common.ResultNormal, nil
 }
 
+func (r *GatewayReconciler) enqueueRouteDNSResync(gwNN types.NamespacedName) {
+	r.ensureRouteDNSResyncQueue().Add(gwNN)
+}
+
+func (r *GatewayReconciler) ensureRouteDNSResyncQueue() workqueue.TypedRateLimitingInterface[types.NamespacedName] {
+	r.routeDNSResyncQueueOnce.Do(func() {
+		if r.routeDNSResyncQueue == nil {
+			r.routeDNSResyncQueue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[types.NamespacedName]())
+		}
+	})
+	return r.routeDNSResyncQueue
+}
+
+func (r *GatewayReconciler) runRouteDNSResyncQueue(ctx context.Context) error {
+	queue := r.ensureRouteDNSResyncQueue()
+	go func() {
+		<-ctx.Done()
+		queue.ShutDown()
+	}()
+
+	workerCount := common.NumReconcile()
+	if workerCount < 1 {
+		workerCount = 1
+	}
+	var workers sync.WaitGroup
+	workers.Add(workerCount)
+	for i := 0; i < workerCount; i++ {
+		go func() {
+			defer workers.Done()
+			for {
+				gwNN, shutdown := queue.Get()
+				if shutdown {
+					return
+				}
+				err := r.enqueueAttachedRoutesForGatewayDNSFromAPI(ctx, gwNN)
+				if err != nil && ctx.Err() == nil {
+					log.Error(err, "Failed to enqueue Route DNS resync; retrying", "Gateway", gwNN)
+					queue.AddRateLimited(gwNN)
+				} else {
+					queue.Forget(gwNN)
+				}
+				queue.Done(gwNN)
+			}
+		}()
+	}
+	workers.Wait()
+	return nil
+}
+
 // enqueueAttachedRoutesForGatewayDNSFromAPI enqueues Route DNS resyncs for Routes attached to gwNN.
-func (r *GatewayReconciler) enqueueAttachedRoutesForGatewayDNSFromAPI(ctx context.Context, gwNN types.NamespacedName) {
+func (r *GatewayReconciler) enqueueAttachedRoutesForGatewayDNSFromAPI(ctx context.Context, gwNN types.NamespacedName) error {
 	var lsList []gatewayv1.ListenerSet
 	if r.apiResources.listenerSetEnabled {
 		var err error
 		lsList, err = r.listSortedListenerSetsForGateway(ctx, gwNN)
 		if err != nil {
-			log.Error(err, "Failed to list ListenerSets for Route DNS resync", "Gateway", gwNN.String())
+			return fmt.Errorf("list ListenerSets for Gateway %s: %w", gwNN, err)
 		}
 	}
 
+	var resyncErr error
 	for _, rr := range r.apiResources.routeReconcilers {
-		rr.resyncRouteDNS(ctx, gwNN, lsList)
+		resyncErr = errors.Join(resyncErr, rr.resyncRouteDNS(ctx, gwNN, lsList))
 	}
+	return resyncErr
 }
 
 func buildDNSRecordReadyCondition(err error) metav1.Condition {
@@ -281,15 +367,26 @@ func ipsToTargets(ips []net.IP) extdns.Targets {
 	return extdns.NewTargets(s...)
 }
 
-func (r *GatewayReconciler) upsertGatewayIPCache(gw *gatewayv1.Gateway, ls []gatewayv1.ListenerSet) (*gatewayDNSCacheEntry, bool) {
+func gatewayCacheEntry(gw *gatewayv1.Gateway, ls []gatewayv1.ListenerSet) *gatewayDNSCacheEntry {
 	nn := types.NamespacedName{Namespace: gw.Namespace, Name: gw.Name}
-	entry := &gatewayDNSCacheEntry{
-		IPs:             ipsToTargets(collectIPsFromGateway(gw)),
-		AdmissionRows:   extdnssrc.BuildAdmissionHostCacheRows(gw, ls),
-		GatewayResource: nn,
+	setsByName := make(map[types.NamespacedName][]extdnssrc.AdmissionHostCacheRow, len(ls))
+	for i := range ls {
+		setsByName[client.ObjectKeyFromObject(&ls[i])] = extdnssrc.ListenerSetAdmissionRows(&ls[i])
 	}
+	return &gatewayDNSCacheEntry{
+		ListenerSets:      setsByName,
+		GatewayGeneration: gw.Generation,
+		GatewayListeners:  gw.DeepCopy().Status.Listeners,
+		Pending:           gatewayProgrammedPending(gw),
+		IPs:               ipsToTargets(collectIPsFromGateway(gw)),
+		AdmissionRows:     extdnssrc.BuildAdmissionHostCacheRows(gw, nil),
+		GatewayResource:   nn,
+	}
+}
 
-	changed := r.ipCache.put(nn, entry)
+func (r *GatewayReconciler) upsertGatewayIPCache(gw *gatewayv1.Gateway, ls []gatewayv1.ListenerSet) (*gatewayDNSCacheEntry, bool) {
+	entry := gatewayCacheEntry(gw, ls)
+	changed := r.ipCache.put(entry.GatewayResource, entry)
 	return entry, changed
 }
 
@@ -317,27 +414,31 @@ func collectIPsFromGateway(gw *gatewayv1.Gateway) []net.IP {
 	var ips []net.IP
 	gwNamespaceName := types.NamespacedName{Namespace: gw.Namespace, Name: gw.Name}
 	for _, addr := range gw.Status.Addresses {
+		ip := gatewayAddressIP(addr)
+		if ip != nil {
+			ips = append(ips, ip)
+			continue
+		}
 		if addr.Type != nil && *addr.Type != gatewayv1.IPAddressType {
 			log.Info("Ignore the unsupported K8s Gateway address type for DNS records", "Gateway", gwNamespaceName.String(), "address type", *addr.Type)
 			continue
 		}
-		value := strings.TrimSpace(addr.Value)
-		if ip := net.ParseIP(value); ip != nil {
-			ips = append(ips, ip)
-		} else {
-			log.Warn("Invalid Gateway address for DNS records (parse failed)", "Gateway", gwNamespaceName.String(), "value", value)
-		}
+		log.Warn("Invalid Gateway address for DNS records (parse failed)", "Gateway", gwNamespaceName.String(), "value", strings.TrimSpace(addr.Value))
 	}
 	return ips
+}
+
+func gatewayAddressIP(addr gatewayv1.GatewayStatusAddress) net.IP {
+	if addr.Type != nil && *addr.Type != gatewayv1.IPAddressType {
+		return nil
+	}
+	return net.ParseIP(strings.TrimSpace(addr.Value))
 }
 
 // hasUsableGatewayIP reports whether Gateway status has at least one parseable IP address.
 func hasUsableGatewayIP(gw *gatewayv1.Gateway) bool {
 	for _, addr := range gw.Status.Addresses {
-		if addr.Type != nil && *addr.Type != gatewayv1.IPAddressType {
-			continue
-		}
-		if net.ParseIP(strings.TrimSpace(addr.Value)) != nil {
+		if gatewayAddressIP(addr) != nil {
 			return true
 		}
 	}
@@ -413,9 +514,26 @@ func (r *GatewayReconciler) StartController(mgr ctrl.Manager, _ webhook.Server) 
 		log.Error(setupErr, "Failed to create controller", "controller", "Gateway")
 		return setupErr
 	}
+	if addErr := mgr.Add(crmanager.RunnableFunc(r.runRouteDNSResyncQueue)); addErr != nil {
+		log.Error(addErr, "Failed to register Route DNS resync worker")
+		return addErr
+	}
 
 	if addErr := mgr.Add(crmanager.RunnableFunc(func(ctx context.Context) error {
-		return r.warmGatewayIPCacheOnStartup(ctx)
+		for {
+			if err := r.warmGatewayIPCacheOnStartup(ctx); err == nil {
+				return nil
+			} else {
+				log.Error(err, "Failed to warm Gateway DNS cache or enqueue Routes; retrying")
+			}
+			timer := time.NewTimer(10 * time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			}
+		}
 	})); addErr != nil {
 		log.Error(addErr, "Failed to register Gateway ipCache startup sync")
 		return addErr
@@ -481,7 +599,7 @@ func (r *GatewayReconciler) setupWithManager(mgr ctrl.Manager) error {
 	b.WatchesRawSource(source.Channel(r.gatewayResyncCh, &handler.EnqueueRequestForObject{}))
 
 	if r.apiResources.listenerSetEnabled {
-		b = b.Watches(&gatewayv1.ListenerSet{}, r.listenerSetEnqueueHandler(), builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+		b = b.Watches(&gatewayv1.ListenerSet{}, r.listenerSetEnqueueHandler(), builder.WithPredicates(predicateFuncsListenerSet()))
 	}
 
 	if err := r.registerRouteWatchers(mgr); err != nil {
@@ -496,6 +614,15 @@ func (r *GatewayReconciler) warmGatewayIPCacheOnStartup(ctx context.Context) err
 	if !r.apiResources.gatewayEnabled {
 		return nil // runnable registered only when Gateway API present
 	}
+	if err := r.populateGatewayIPCacheOnStartup(ctx); err != nil {
+		return err
+	}
+	return r.enqueueAllRoutesForDNSResyncOnStartup(ctx)
+}
+
+func (r *GatewayReconciler) populateGatewayIPCacheOnStartup(ctx context.Context) error {
+	r.startupCacheMu.Lock()
+	defer r.startupCacheMu.Unlock()
 	gwList := &gatewayv1.GatewayList{}
 	if err := r.Client.List(ctx, gwList); err != nil {
 		return err
@@ -510,19 +637,25 @@ func (r *GatewayReconciler) warmGatewayIPCacheOnStartup(ctx context.Context) err
 				return err
 			}
 		}
-		r.upsertGatewayIPCache(gw, ls)
+		entry := gatewayCacheEntry(gw, ls)
+		r.ipCache.putIfAbsent(nn, entry)
 		return nil
 	}); err != nil {
 		return err
 	}
 	r.ipCacheWarmedOnStartup.Store(true)
-	r.enqueueAllRoutesForDNSResyncOnStartup(ctx)
 	return nil
 }
 
 func filterUsableGatewayCRs(gwList *gatewayv1.GatewayList, mutateFn func(gw *gatewayv1.Gateway) error) error {
 	for i := range gwList.Items {
 		gw := &gwList.Items[i]
+		if gatewayProgrammedPending(gw) && !isGatewayOwnedByService(gw) {
+			if err := mutateFn(gw); err != nil {
+				return err
+			}
+			continue
+		}
 		if !shouldProcessGateway(gw) {
 			continue
 		}
@@ -536,10 +669,14 @@ func filterUsableGatewayCRs(gwList *gatewayv1.GatewayList, mutateFn func(gw *gat
 	return nil
 }
 
-func (r *GatewayReconciler) enqueueAllRoutesForDNSResyncOnStartup(ctx context.Context) {
-	for _, gwNN := range r.ipCache.listGatewayNamespacedNames() {
-		r.enqueueAttachedRoutesForGatewayDNSFromAPI(ctx, gwNN)
+func (r *GatewayReconciler) enqueueAllRoutesForDNSResyncOnStartup(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	for _, gwNN := range r.ipCache.listGatewayNamespacedNames() {
+		r.enqueueRouteDNSResync(gwNN)
+	}
+	return nil
 }
 
 func (r *GatewayReconciler) RestoreReconcile() error {

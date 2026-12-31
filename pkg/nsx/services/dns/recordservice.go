@@ -287,7 +287,7 @@ func (s *DNSRecordService) CreateOrUpdateRecords(ctx context.Context, batch *Agg
 			upsertPaths.Insert(*rec.Path)
 		}
 	}
-	if planErr == nil {
+	if planErr == nil && !batch.RetainExistingOnly {
 		for _, row := range batch.Rows {
 			_, path, _ := getRecordIDAndPathAndType(row.nsxRecordName, row.RecordType, row.zonePath)
 			// Upserts are checked against the NSX response after the write.
@@ -618,6 +618,9 @@ func (s *DNSRecordService) applyDNSUpsertRows(batch *AggregatedDNSEndpoints) ([]
 		if err := s.classifyOwnerRemoval(rec, ownerNNKey, &toRemove, &cleanupUpdates); err != nil {
 			return nil, nil, err
 		}
+	}
+	if batch.RetainExistingOnly {
+		return cleanupUpdates, toRemove, nil
 	}
 
 	desiredRecs := make([]*model.DnsRecord, 0, len(batch.Rows))

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,6 +18,8 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -26,8 +29,21 @@ import (
 	mockgateway "github.com/vmware-tanzu/nsx-operator/pkg/mock/gateway"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/dns"
 	nsxutil "github.com/vmware-tanzu/nsx-operator/pkg/nsx/util"
+	extann "github.com/vmware-tanzu/nsx-operator/pkg/third_party/externaldns/annotations"
 	extdns "github.com/vmware-tanzu/nsx-operator/pkg/third_party/externaldns/endpoint"
 )
+
+type listenerSetListErrorClient struct {
+	client.Client
+	err error
+}
+
+func (c listenerSetListErrorClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*gatewayv1.ListenerSetList); ok {
+		return c.err
+	}
+	return c.Client.List(ctx, list, opts...)
+}
 
 func TestGatewayReconciler_updateGatewayDNSReadyCondition(t *testing.T) {
 	ctx := context.Background()
@@ -657,6 +673,128 @@ func TestGatewayReconciler_Reconcile(t *testing.T) {
 	}
 }
 
+func TestGatewayReconcileKeepsGatewayDNSIndependentFromRouteFanout(t *testing.T) {
+	ctx := context.Background()
+	gw := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "gw", Annotations: map[string]string{extann.HostnameKey: "direct.example.com"}},
+		Spec:       gatewayv1.GatewaySpec{GatewayClassName: gatewayv1.ObjectName(common.ManagedK8sGatewayClassAviLB)},
+		Status: gatewayv1.GatewayStatus{
+			Addresses:  []gatewayv1.GatewayStatusAddress{{Type: ptrGatewayAddressType(gatewayv1.IPAddressType), Value: "192.0.2.1"}},
+			Conditions: []metav1.Condition{{Type: string(gatewayv1.GatewayConditionProgrammed), Status: metav1.ConditionTrue}},
+		},
+	}
+	c := fakeclient.NewClientBuilder().WithScheme(getTestScheme()).WithObjects(gw).WithStatusSubresource(gw).Build()
+	ctrlMock := gomock.NewController(t)
+	d := mockdns.NewMockDNSRecordProvider(ctrlMock)
+	status := mockgateway.NewMockStatusUpdater(ctrlMock)
+	d.EXPECT().ValidateEndpointsByZone("ns", gomock.Any(), gomock.Any()).DoAndReturn(func(_ string, _ *dns.ResourceRef, eps []*extdns.Endpoint) ([]dns.EndpointRow, map[string]string, error) {
+		require.Len(t, eps, 1)
+		return []dns.EndpointRow{*dns.NewEndpointRow(eps[0], "zone", "direct")}, nil, nil
+	})
+	d.EXPECT().CreateOrUpdateRecords(ctx, gomock.Any()).DoAndReturn(func(_ context.Context, batch *dns.AggregatedDNSEndpoints) (bool, error) {
+		require.Len(t, batch.Rows, 1)
+		assert.Equal(t, "direct.example.com", batch.Rows[0].DNSName)
+		return true, nil
+	})
+	status.EXPECT().IncreaseSyncTotal()
+	status.EXPECT().IncreaseUpdateTotal()
+	status.EXPECT().UpdateSuccess(gomock.Any(), gomock.Any(), gomock.Any())
+	r := &GatewayReconciler{
+		Client:        c,
+		DNS:           d,
+		StatusUpdater: status,
+		ipCache:       NewGatewayIPCache(),
+	}
+	sub := newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, "HTTPRoute", newHTTPRoute, func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })
+	r.apiResources.routeReconcilers = []routeReconciler{sub}
+
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "gw"}})
+	assert.NoError(t, err)
+	assert.Equal(t, ctrl.Result{}, res, "Gateway reconcile should not wait for Route fanout")
+	assert.Equal(t, 1, r.ensureRouteDNSResyncQueue().Len())
+}
+
+func TestGatewayPendingClearsDNSWhenHostnameAnnotationWasRemoved(t *testing.T) {
+	ctx := context.Background()
+	gw := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "gw", Generation: 2},
+		Spec:       gatewayv1.GatewaySpec{GatewayClassName: gatewayv1.ObjectName(common.ManagedK8sGatewayClassAviLB)},
+		Status: gatewayv1.GatewayStatus{
+			Addresses:  []gatewayv1.GatewayStatusAddress{{Type: ptrGatewayAddressType(gatewayv1.IPAddressType), Value: "192.0.2.1"}},
+			Conditions: []metav1.Condition{{Type: string(gatewayv1.GatewayConditionProgrammed), Status: metav1.ConditionUnknown, ObservedGeneration: 1}},
+		},
+	}
+	c := fakeclient.NewClientBuilder().WithScheme(getTestScheme()).WithObjects(gw).WithStatusSubresource(gw).Build()
+	ctrlMock := gomock.NewController(t)
+	d := mockdns.NewMockDNSRecordProvider(ctrlMock)
+	status := mockgateway.NewMockStatusUpdater(ctrlMock)
+	d.EXPECT().DeleteRecordByOwnerNN(ctx, dns.ResourceKindGateway, "ns", "gw").Return(true, nil)
+	status.EXPECT().IncreaseSyncTotal()
+	status.EXPECT().UpdateSuccess(gomock.Any(), gomock.Any(), gomock.Any())
+	r := &GatewayReconciler{Client: c, DNS: d, StatusUpdater: status, ipCache: NewGatewayIPCache()}
+
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "gw"}})
+	assert.NoError(t, err)
+	assert.Equal(t, common.ResultRequeueAfter10sec, res)
+}
+
+func TestGatewayReconcileAppliesGatewayDNSWhenListenerSetListFails(t *testing.T) {
+	ctx := context.Background()
+	gw := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "gw", Annotations: map[string]string{extann.HostnameKey: "direct.example.com"}},
+		Spec:       gatewayv1.GatewaySpec{GatewayClassName: gatewayv1.ObjectName(common.ManagedK8sGatewayClassAviLB)},
+		Status: gatewayv1.GatewayStatus{
+			Addresses:  []gatewayv1.GatewayStatusAddress{{Type: ptrGatewayAddressType(gatewayv1.IPAddressType), Value: "192.0.2.1"}},
+			Conditions: []metav1.Condition{{Type: string(gatewayv1.GatewayConditionProgrammed), Status: metav1.ConditionTrue}},
+		},
+	}
+	baseClient := fakeclient.NewClientBuilder().WithScheme(getTestScheme()).WithObjects(gw).WithStatusSubresource(gw).Build()
+	c := listenerSetListErrorClient{Client: baseClient, err: errors.New("ListenerSet list failed")}
+	ctrlMock := gomock.NewController(t)
+	d := mockdns.NewMockDNSRecordProvider(ctrlMock)
+	status := mockgateway.NewMockStatusUpdater(ctrlMock)
+	d.EXPECT().ValidateEndpointsByZone("ns", gomock.Any(), gomock.Any()).DoAndReturn(func(_ string, _ *dns.ResourceRef, eps []*extdns.Endpoint) ([]dns.EndpointRow, map[string]string, error) {
+		require.Len(t, eps, 1)
+		return []dns.EndpointRow{*dns.NewEndpointRow(eps[0], "zone", "direct")}, nil, nil
+	})
+	d.EXPECT().CreateOrUpdateRecords(ctx, gomock.Any()).Return(true, nil)
+	status.EXPECT().IncreaseSyncTotal()
+	status.EXPECT().IncreaseUpdateTotal()
+	status.EXPECT().UpdateSuccess(gomock.Any(), gomock.Any(), gomock.Any())
+	r := &GatewayReconciler{Client: c, DNS: d, StatusUpdater: status, ipCache: NewGatewayIPCache(), apiResources: gatewayAPIResources{listenerSetEnabled: true}}
+
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "gw"}})
+	assert.NoError(t, err)
+	assert.Equal(t, common.ResultRequeueAfter10sec, res, "ListenerSet cache retry must not block Gateway-owned DNS")
+}
+
+func TestGatewayCleanupDeletesGatewayDNSDespiteRouteFanoutFailure(t *testing.T) {
+	ctx := context.Background()
+	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "gw"}, Spec: gatewayv1.GatewaySpec{GatewayClassName: "unmanaged"}}
+	c := fakeclient.NewClientBuilder().WithScheme(getTestScheme()).WithObjects(gw).WithStatusSubresource(gw).Build()
+	ctrlMock := gomock.NewController(t)
+	d := mockdns.NewMockDNSRecordProvider(ctrlMock)
+	status := mockgateway.NewMockStatusUpdater(ctrlMock)
+	d.EXPECT().DeleteRecordByOwnerNN(ctx, dns.ResourceKindGateway, "ns", "gw").Return(true, nil)
+	status.EXPECT().IncreaseSyncTotal()
+	status.EXPECT().IncreaseDeleteTotal()
+	status.EXPECT().DeleteSuccess(types.NamespacedName{Namespace: "ns", Name: "gw"}, gomock.Any())
+	r := &GatewayReconciler{
+		Client:        c,
+		DNS:           d,
+		StatusUpdater: status,
+		ipCache:       NewGatewayIPCache(),
+	}
+	sub := newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, "HTTPRoute", newHTTPRoute, func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })
+	r.apiResources.routeReconcilers = []routeReconciler{sub}
+	r.ipCache.put(types.NamespacedName{Namespace: "ns", Name: "gw"}, &gatewayDNSCacheEntry{IPs: extdns.Targets{"192.0.2.1"}})
+
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "gw"}})
+	assert.NoError(t, err)
+	assert.Equal(t, ctrl.Result{}, res, "Gateway cleanup should not wait for Route fanout")
+	assert.Equal(t, 1, r.ensureRouteDNSResyncQueue().Len())
+}
+
 func TestSetupWithManager(t *testing.T) {
 	ctrlMock := gomock.NewController(t)
 	c := mockclient.NewMockClient(ctrlMock)
@@ -669,4 +807,44 @@ func TestSetupWithManager(t *testing.T) {
 	// but it should return an error gracefully rather than panicking.
 	err := r.setupWithManager(setupMockManager(ctrlMock, nil))
 	assert.NoError(t, err)
+}
+
+func TestWarmGatewayCacheReleasesLockBeforeRouteFanout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := mockclient.NewMockClient(gomock.NewController(t))
+	gw := testRouteGateway("ns", "gw")
+	listed := make(chan struct{})
+	ch := make(chan event.TypedGenericEvent[*gatewayv1.HTTPRoute])
+	sub := &genericRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute]{client: c, kind: "HTTPRoute", newList: func() client.ObjectList { return &gatewayv1.HTTPRouteList{} }, objCreator: newHTTPRoute, resyncCh: ch}
+	r := &GatewayReconciler{Client: c, ipCache: NewGatewayIPCache(), apiResources: gatewayAPIResources{gatewayEnabled: true, routeReconcilers: []routeReconciler{sub}}}
+	c.EXPECT().List(ctx, gomock.Any()).DoAndReturn(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
+		list.(*gatewayv1.GatewayList).Items = []gatewayv1.Gateway{*gw}
+		return nil
+	})
+	c.EXPECT().List(ctx, gomock.Any(), client.MatchingFields{routeParentGatewayIndex: "ns/gw"}).DoAndReturn(func(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
+		list.(*gatewayv1.HTTPRouteList).Items = []gatewayv1.HTTPRoute{{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "route"}}}
+		close(listed)
+		return nil
+	})
+	workerDone := make(chan error, 1)
+	go func() { workerDone <- r.runRouteDNSResyncQueue(ctx) }()
+	done := make(chan error, 1)
+	go func() { done <- r.warmGatewayIPCacheOnStartup(ctx) }()
+	select {
+	case <-listed:
+	case <-time.After(time.Second):
+		t.Fatal("startup did not begin route fan-out")
+	}
+	require.True(t, r.startupCacheMu.TryRLock(), "route fan-out must not hold the startup cache lock")
+	r.startupCacheMu.RUnlock()
+	select {
+	case item := <-ch:
+		assert.Equal(t, "route", item.Object.Name)
+	case <-time.After(time.Second):
+		t.Fatal("startup did not send route resync")
+	}
+	require.NoError(t, <-done)
+	cancel()
+	require.NoError(t, <-workerDone)
 }

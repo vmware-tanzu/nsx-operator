@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,12 +21,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	"github.com/vmware-tanzu/nsx-operator/pkg/controllers/common"
 	mockclient "github.com/vmware-tanzu/nsx-operator/pkg/mock/controller-runtime/client"
 	mockdns "github.com/vmware-tanzu/nsx-operator/pkg/mock/dnsrecordprovider"
 	mockgateway "github.com/vmware-tanzu/nsx-operator/pkg/mock/gateway"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/dns"
 	extdns "github.com/vmware-tanzu/nsx-operator/pkg/third_party/externaldns/endpoint"
-	extdnssrc "github.com/vmware-tanzu/nsx-operator/pkg/third_party/externaldns/source"
 )
 
 type staleRouteListClient struct{ client.Client }
@@ -89,11 +90,18 @@ func TestRouteCreateWithoutHostnameEnqueues(t *testing.T) {
 
 type failRouteListClient struct {
 	client.Client
-	fail bool
+	fail   atomic.Bool
+	failed chan struct{}
 }
 
 func (c *failRouteListClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
-	if _, ok := list.(*gatewayv1.HTTPRouteList); ok && c.fail {
+	if _, ok := list.(*gatewayv1.HTTPRouteList); ok && c.fail.Load() {
+		if c.failed != nil {
+			select {
+			case c.failed <- struct{}{}:
+			default:
+			}
+		}
 		return errors.New("injected route list failure")
 	}
 	return c.Client.List(ctx, list, opts...)
@@ -114,6 +122,21 @@ func gcTestHTTPRoute(name string) *gatewayv1.HTTPRoute {
 		Status: gatewayv1.HTTPRouteStatus{RouteStatus: gatewayv1.RouteStatus{Parents: []gatewayv1.RouteParentStatus{{ParentRef: ref, Conditions: []metav1.Condition{{Type: string(gatewayv1.RouteConditionAccepted), Status: metav1.ConditionTrue}}}}}}}
 }
 
+func gcTestGateway() *gatewayv1.Gateway {
+	hostname := gatewayv1.Hostname("shared.example.com")
+	return &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "gw"},
+		Spec: gatewayv1.GatewaySpec{GatewayClassName: "istio", Listeners: []gatewayv1.Listener{{
+			Name: "web", Port: 80, Protocol: gatewayv1.HTTPProtocolType, Hostname: &hostname,
+		}}},
+		Status: gatewayv1.GatewayStatus{
+			Addresses:  []gatewayv1.GatewayStatusAddress{{Value: "192.0.2.1"}},
+			Conditions: []metav1.Condition{{Type: string(gatewayv1.GatewayConditionProgrammed), Status: metav1.ConditionTrue}},
+			Listeners:  []gatewayv1.ListenerStatus{{Name: "web", Conditions: []metav1.Condition{{Type: string(gatewayv1.ListenerConditionAccepted), Status: metav1.ConditionTrue}}}},
+		},
+	}
+}
+
 func gcTestValidateEndpoints(_ string, _ *dns.ResourceRef, eps []*extdns.Endpoint) ([]dns.EndpointRow, map[string]string, error) {
 	if len(eps) == 0 {
 		return nil, nil, nil
@@ -124,7 +147,8 @@ func gcTestValidateEndpoints(_ string, _ *dns.ResourceRef, eps []*extdns.Endpoin
 func TestGCRequeuesRecreatedContributor(t *testing.T) {
 	ctx := context.Background()
 	route := gcTestHTTPRoute("contributor")
-	base := fake.NewClientBuilder().WithScheme(getTestScheme()).WithObjects(route).WithStatusSubresource(&gatewayv1.HTTPRoute{}).Build()
+	gw := gcTestGateway()
+	base := fake.NewClientBuilder().WithScheme(getTestScheme()).WithObjects(route, gw).WithStatusSubresource(&gatewayv1.HTTPRoute{}, &gatewayv1.Gateway{}).Build()
 	c := staleRouteListClient{Client: base}
 	mc := gomock.NewController(t)
 	d := mockdns.NewMockDNSRecordProvider(mc)
@@ -143,7 +167,7 @@ func TestGCRequeuesRecreatedContributor(t *testing.T) {
 	s.EXPECT().UpdateSuccess(gomock.Any(), gomock.Any(), gomock.Any())
 	r := &GatewayReconciler{Client: c, DNS: d, StatusUpdater: s, ipCache: NewGatewayIPCache()}
 	r.ipCacheWarmedOnStartup.Store(true)
-	r.ipCache.put(types.NamespacedName{Namespace: "ns", Name: "gw"}, &gatewayDNSCacheEntry{IPs: extdns.Targets{"192.0.2.1"}, AdmissionRows: []extdnssrc.AdmissionHostCacheRow{{Filter: "shared.example.com"}}})
+	r.ipCache.put(types.NamespacedName{Namespace: "ns", Name: "gw"}, gatewayCacheEntry(gw, nil))
 	sub := newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, dns.ResourceKindHTTPRoute, newHTTPRoute, func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })
 	r.apiResources.routeReconcilers = []routeReconciler{sub}
 	deleted := make(map[string]sets.Set[types.NamespacedName])
@@ -176,27 +200,27 @@ func TestGCCompensationEnqueueHonorsCancellation(t *testing.T) {
 func TestRouteCompensationBeforeGatewayRecovery(t *testing.T) {
 	ctx := context.Background()
 	route := gcTestHTTPRoute("route")
-	hostname := gatewayv1.Hostname("shared.example.com")
-	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "gw"},
-		Spec:   gatewayv1.GatewaySpec{GatewayClassName: "istio", Listeners: []gatewayv1.Listener{{Name: "web", Hostname: &hostname}}},
-		Status: gatewayv1.GatewayStatus{Addresses: []gatewayv1.GatewayStatusAddress{{Value: "192.0.2.1"}}, Conditions: []metav1.Condition{{Type: string(gatewayv1.GatewayConditionProgrammed), Status: metav1.ConditionTrue}}}}
+	gw := gcTestGateway()
 	index := (&genericRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute]{}).routeParentGatewayIndexFunc
 	c := fake.NewClientBuilder().WithScheme(getTestScheme()).WithObjects(route, gw).
 		WithStatusSubresource(route, gw).WithIndex(&gatewayv1.HTTPRoute{}, routeParentGatewayIndex, index).Build()
 	mc := gomock.NewController(t)
 	d := mockdns.NewMockDNSRecordProvider(mc)
 	s := setupMockStatusUpdater(mc)
-	d.EXPECT().DeleteRecordByOwnerNN(ctx, dns.ResourceKindHTTPRoute, "ns", "route").Return(true, nil)
 	d.EXPECT().DeleteRecordByOwnerNN(ctx, dns.ResourceKindGateway, "ns", "gw").Return(false, nil)
-	d.EXPECT().ValidateEndpointsByZone("ns", gomock.Any(), gomock.Any()).DoAndReturn(gcTestValidateEndpoints).Times(2)
+	d.EXPECT().DeleteRecordByOwnerNN(ctx, dns.ResourceKindHTTPRoute, "ns", "route").Return(true, nil)
+	d.EXPECT().ValidateEndpointsByZone("ns", gomock.Any(), gomock.Any()).DoAndReturn(gcTestValidateEndpoints)
 	d.EXPECT().CreateOrUpdateRecords(ctx, gomock.Any()).Return(true, nil)
 	r := &GatewayReconciler{Client: c, DNS: d, StatusUpdater: s, ipCache: NewGatewayIPCache()}
 	r.ipCacheWarmedOnStartup.Store(true)
 	sub := newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, dns.ResourceKindHTTPRoute, newHTTPRoute, func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })
 	r.apiResources.routeReconcilers = []routeReconciler{sub}
+	workerCtx, cancelWorker := context.WithCancel(ctx)
+	defer cancelWorker()
+	go func() { _ = r.runRouteDNSResyncQueue(workerCtx) }()
 	result, err := sub.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)})
 	require.NoError(t, err)
-	require.Equal(t, ctrl.Result{}, result)
+	require.Equal(t, common.ResultRequeueAfter10sec, result)
 	_, ok := r.ipCache.get(client.ObjectKeyFromObject(gw))
 	require.False(t, ok)
 	result, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gw)})
@@ -217,24 +241,19 @@ func TestRouteCompensationBeforeGatewayRecovery(t *testing.T) {
 func TestGatewayRecoveryLostRouteResync(t *testing.T) {
 	ctx := context.Background()
 	route := gcTestHTTPRoute("route")
-	hostname := gatewayv1.Hostname("shared.example.com")
-	gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "gw"},
-		Spec:   gatewayv1.GatewaySpec{GatewayClassName: "istio", Listeners: []gatewayv1.Listener{{Name: "web", Hostname: &hostname}}},
-		Status: gatewayv1.GatewayStatus{Addresses: []gatewayv1.GatewayStatusAddress{{Value: "192.0.2.1"}}, Conditions: []metav1.Condition{{Type: string(gatewayv1.GatewayConditionProgrammed), Status: metav1.ConditionTrue}}}}
+	gw := gcTestGateway()
 	index := (&genericRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute]{}).routeParentGatewayIndexFunc
 	base := fake.NewClientBuilder().WithScheme(getTestScheme()).WithObjects(route, gw).
 		WithStatusSubresource(route, gw).WithIndex(&gatewayv1.HTTPRoute{}, routeParentGatewayIndex, index).Build()
-	c := &failRouteListClient{Client: base}
+	failed := make(chan struct{}, 1)
+	c := &failRouteListClient{Client: base, failed: failed}
 	mc := gomock.NewController(t)
 	d := mockdns.NewMockDNSRecordProvider(mc)
 	s := setupMockStatusUpdater(mc)
 	hasDNS := true
-	d.EXPECT().DeleteRecordByOwnerNN(ctx, dns.ResourceKindHTTPRoute, "ns", "route").DoAndReturn(func(context.Context, string, string, string) (bool, error) {
-		hasDNS = false
-		return true, nil
-	})
-	d.EXPECT().DeleteRecordByOwnerNN(ctx, dns.ResourceKindGateway, "ns", "gw").Return(false, nil).Times(2)
-	d.EXPECT().ValidateEndpointsByZone("ns", gomock.Any(), gomock.Any()).DoAndReturn(gcTestValidateEndpoints).Times(2)
+	d.EXPECT().DeleteRecordByOwnerNN(ctx, dns.ResourceKindHTTPRoute, "ns", "route").DoAndReturn(func(context.Context, string, string, string) (bool, error) { hasDNS = false; return true, nil })
+	d.EXPECT().DeleteRecordByOwnerNN(ctx, dns.ResourceKindGateway, "ns", "gw").Return(false, nil).Times(1)
+	d.EXPECT().ValidateEndpointsByZone("ns", gomock.Any(), gomock.Any()).DoAndReturn(gcTestValidateEndpoints)
 	d.EXPECT().CreateOrUpdateRecords(ctx, gomock.Any()).DoAndReturn(func(context.Context, *dns.AggregatedDNSEndpoints) (bool, error) {
 		hasDNS = true
 		return true, nil
@@ -243,32 +262,44 @@ func TestGatewayRecoveryLostRouteResync(t *testing.T) {
 	r.ipCacheWarmedOnStartup.Store(true)
 	sub := newRouteReconciler[*HTTPRoute, gatewayv1.HTTPRoute, *gatewayv1.HTTPRoute](r, dns.ResourceKindHTTPRoute, newHTTPRoute, func() client.ObjectList { return &gatewayv1.HTTPRouteList{} })
 	r.apiResources.routeReconcilers = []routeReconciler{sub}
+	workerCtx, cancelWorker := context.WithCancel(ctx)
+	workerDone := make(chan error, 1)
+	go func() { workerDone <- r.runRouteDNSResyncQueue(workerCtx) }()
+	defer func() {
+		cancelWorker()
+		require.NoError(t, <-workerDone)
+	}()
 
 	// GC has removed the Gateway cache; a Route reconcile runs before recovery.
 	result, err := sub.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)})
 	require.NoError(t, err)
-	require.Equal(t, ctrl.Result{}, result)
-	require.False(t, hasDNS)
+	require.Equal(t, common.ResultRequeueAfter10sec, result)
+	require.False(t, hasDNS, "Route DNS is removed while its parent cache is unavailable")
 
-	// Gateway recovery succeeds even though listing its Routes fails.
-	c.fail = true
+	// Gateway recovery schedules Route fan-out without waiting for its Route list.
+	c.fail.Store(true)
 	result, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gw)})
 	require.NoError(t, err)
 	require.Equal(t, ctrl.Result{}, result)
 	_, ok := r.ipCache.get(client.ObjectKeyFromObject(gw))
 	require.True(t, ok)
-	require.Empty(t, sub.resyncCh)
 
-	// A later Gateway reconcile does not resend the notification when its cache is unchanged.
-	c.fail = false
-	result, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gw)})
-	require.NoError(t, err)
-	require.Equal(t, ctrl.Result{}, result)
-	require.Empty(t, sub.resyncCh)
-	require.False(t, hasDNS)
+	// The independent worker retries the failed list even without another Gateway event.
+	select {
+	case <-failed:
+	case <-time.After(time.Second):
+		t.Fatal("Route fan-out worker did not attempt the indexed Route list")
+	}
+	c.fail.Store(false)
 
-	// A separate Route event is sufficient to restore the missing DNS record.
-	result, err = sub.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)})
+	// The retried fan-out restores the Route DNS record.
+	var e event.TypedGenericEvent[*gatewayv1.HTTPRoute]
+	select {
+	case e = <-sub.resyncCh:
+	case <-time.After(time.Second):
+		t.Fatal("Route fan-out worker did not retry after the list failure")
+	}
+	result, err = sub.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(e.Object)})
 	require.NoError(t, err)
 	require.Equal(t, ctrl.Result{}, result)
 	require.True(t, hasDNS)

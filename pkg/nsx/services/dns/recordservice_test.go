@@ -672,6 +672,28 @@ func Test_CreateOrUpdateRecords_Service_DeleteByOwnerNN(t *testing.T) {
 	assert.Empty(t, env.DNSRecordStore.GetByOwnerResourceNamespacedName(ResourceKindService, "ns1", "lbsvc"))
 }
 
+func TestPendingGatewayRetainsExistingRecordsWithoutUpserting(t *testing.T) {
+	store := BuildDNSRecordStore()
+	env := newTestDNSRecordService(t, store)
+	owner := &ResourceRef{Kind: ResourceKindGateway, Object: &metav1.ObjectMeta{Name: "gw", Namespace: "ns", UID: "gw-uid"}}
+	row := func(name, ip string) EndpointRow {
+		return *NewEndpointRow(extdns.NewEndpoint(name+".example.com", extdns.RecordTypeA, ip), testDNSZonePathZ, name)
+	}
+	for _, name := range []string{"keep", "removed"} {
+		rec, err := env.BuildDnsRecord(owner, row(name, "192.0.2.1"))
+		require.NoError(t, err)
+		require.NoError(t, store.Add(rec))
+	}
+	batch := NewOwnerScopedAggregatedRouteDNS(owner, []EndpointRow{row("keep", "192.0.2.2"), row("new", "192.0.2.2")})
+	batch.RetainExistingOnly = true
+	updates, deletes, err := env.applyDNSUpsertRows(batch)
+	require.NoError(t, err)
+	assert.Empty(t, updates, "retained records must keep their old targets and new names must not be created")
+	require.Len(t, deletes, 1)
+	assert.Equal(t, "removed", *deletes[0].RecordName)
+	assert.Equal(t, []string{"192.0.2.1"}, store.GetByKey(recordStoreKey(testDNSZonePathZ, "keep", "A")).RecordValues)
+}
+
 func TestParseDnsRecordPolicyPath_table(t *testing.T) {
 	tests := []struct {
 		name    string

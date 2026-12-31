@@ -21,11 +21,17 @@ type retryNamespaceHandler struct {
 	mu     sync.RWMutex
 	target workqueue.TypedRateLimitingInterface[reconcile.Request]
 	list   func(context.Context, string) ([]reconcile.Request, error)
+	key    func(client.Object) string
 }
 
 // NewRetryingNamespaceHandler creates a managed handler that retries failed namespace fan-out.
 func NewRetryingNamespaceHandler(mgr manager.Manager, list func(context.Context, string) ([]reconcile.Request, error)) (handler.EventHandler, error) {
-	h := &retryNamespaceHandler{queue: workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]()), list: list}
+	return NewRetryingKeyHandler(mgr, func(obj client.Object) string { return obj.GetNamespace() }, list)
+}
+
+// NewRetryingKeyHandler retries fan-out using a key derived from the event object.
+func NewRetryingKeyHandler(mgr manager.Manager, key func(client.Object) string, list func(context.Context, string) ([]reconcile.Request, error)) (handler.EventHandler, error) {
+	h := &retryNamespaceHandler{queue: workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]()), list: list, key: key}
 	if err := mgr.Add(h); err != nil {
 		return nil, err
 	}
@@ -33,13 +39,20 @@ func NewRetryingNamespaceHandler(mgr manager.Manager, list func(context.Context,
 }
 
 func (h *retryNamespaceHandler) enqueue(obj client.Object, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	if obj == nil || obj.GetNamespace() == "" {
+	if obj == nil {
+		return
+	}
+	key := obj.GetNamespace()
+	if h.key != nil {
+		key = h.key(obj)
+	}
+	if key == "" {
 		return
 	}
 	h.mu.Lock()
 	h.target = q
 	h.mu.Unlock()
-	h.queue.Add(obj.GetNamespace())
+	h.queue.Add(key)
 }
 func (h *retryNamespaceHandler) Create(_ context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 	h.enqueue(e.Object, q)
@@ -62,7 +75,7 @@ func (h *retryNamespaceHandler) Start(ctx context.Context) error {
 		}
 		reqs, err := h.list(ctx, ns)
 		if err != nil && ctx.Err() == nil {
-			log.Error(err, "Failed to list resources for namespace fan-out", "Namespace", ns)
+			log.Error(err, "Failed to list resources for event fan-out", "Key", ns)
 			h.queue.AddRateLimited(ns)
 		} else {
 			if err == nil {

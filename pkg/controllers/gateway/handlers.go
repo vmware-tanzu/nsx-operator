@@ -13,7 +13,7 @@ import (
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -46,13 +46,14 @@ func (r *GatewayReconciler) listenerSetToGatewayMapFunc(ctx context.Context, obj
 		return requests
 	}
 
+	// This lookup is best-effort filtering; the known parent is still enqueued if it fails.
 	gw := &gatewayv1.Gateway{}
 	if err := r.Client.Get(ctx, *parent, gw); err != nil {
 		log.Error(err, "Failed to fetch the parent Gateway", "Gateway", parent.String())
-		return requests
+		return []reconcile.Request{{NamespacedName: *parent}}
 	}
 
-	if !shouldProcessGateway(gw) {
+	if !shouldProcessGateway(gw) && (!gatewayProgrammedPending(gw) || isGatewayOwnedByService(gw)) {
 		log.Debug("Skipping ListenerSet enqueue: Parent Gateway is not managed", "Gateway", parent.String(),
 			"ListenerSet", fmt.Sprintf("%s/%s", ls.Namespace, ls.Name))
 		return requests
@@ -94,11 +95,18 @@ func listenerSetParentGatewayIndexFunc(obj client.Object) []string {
 }
 
 func isGatewayProgrammed(gw *gatewayv1.Gateway) bool {
-	cond := meta.FindStatusCondition(gw.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
-	if cond == nil {
+	return gatewayProgrammedAcceptance(gw) == extdnssrc.AcceptanceAccepted
+}
+
+func gatewayProgrammedPending(gw *gatewayv1.Gateway) bool {
+	if !filteredGatewayClasses.Has(string(gw.Spec.GatewayClassName)) || gatewayDNSIgnored(gw) {
 		return false
 	}
-	return cond.Status == metav1.ConditionTrue && cond.ObservedGeneration == gw.Generation
+	return gatewayProgrammedAcceptance(gw) == extdnssrc.AcceptancePending
+}
+
+func gatewayProgrammedAcceptance(gw *gatewayv1.Gateway) extdnssrc.AcceptanceState {
+	return extdnssrc.ConditionAcceptance(gw.Status.Conditions, gw.Generation, string(gatewayv1.GatewayConditionProgrammed))
 }
 
 // shouldProcessGateway: managed GatewayClass, gateway is programed and not DNS-ignore annotation.
@@ -116,6 +124,10 @@ func dnsSkipEnabled(annotations map[string]string) bool {
 }
 
 func getRouteParentKey(routeNamespace string, parentRef gatewayv1.ParentReference) string {
+	group := gatewayv1.GroupName
+	if parentRef.Group != nil {
+		group = string(*parentRef.Group)
+	}
 	kind := "Gateway"
 	if parentRef.Kind != nil {
 		kind = string(*parentRef.Kind)
@@ -124,23 +136,14 @@ func getRouteParentKey(routeNamespace string, parentRef gatewayv1.ParentReferenc
 	if parentRef.Namespace != nil {
 		ns = string(*parentRef.Namespace)
 	}
-	key := fmt.Sprintf("%s:%s/%s", kind, ns, parentRef.Name)
+	key := fmt.Sprintf("%s/%s:%s/%s", group, kind, ns, parentRef.Name)
 	if parentRef.SectionName != nil {
 		key += fmt.Sprintf(":%s", string(*parentRef.SectionName))
 	}
-	return key
-}
-
-// routeParentAcceptedByKey: gateway NN string → RouteConditionAccepted status ("" if missing).
-func routeParentAcceptedByKey(routeNamespace string, parents []gatewayv1.RouteParentStatus) map[string]bool {
-	out := make(map[string]bool)
-	for i := range parents {
-		ps := parents[i]
-		parentRef := ps.ParentRef
-		parentKey := getRouteParentKey(routeNamespace, parentRef)
-		out[parentKey] = extdnssrc.RouteAcceptedForParentRef(parents, routeNamespace, parentRef)
+	if parentRef.Port != nil {
+		key += fmt.Sprintf(":port=%d", *parentRef.Port)
 	}
-	return out
+	return key
 }
 
 // isGatewayOwnedByService reports whether any ownerReference on the Gateway has Kind == "Service".
@@ -155,30 +158,24 @@ func isGatewayOwnedByService(gw *gatewayv1.Gateway) bool {
 	return false
 }
 
-// routeDNSRequestsForListenerSet maps a ListenerSet to reconcile.Requests for Routes indexed on that LS.
+// reconcileRequestsFromRouteList maps supported Route list items to reconcile requests.
 func reconcileRequestsFromRouteList(list client.ObjectList) []reconcile.Request {
-	switch l := list.(type) {
-	case *gatewayv1.HTTPRouteList:
-		out := make([]reconcile.Request, 0, len(l.Items))
-		for i := range l.Items {
-			out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&l.Items[i])})
-		}
-		return out
-	case *gatewayv1.GRPCRouteList:
-		out := make([]reconcile.Request, 0, len(l.Items))
-		for i := range l.Items {
-			out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&l.Items[i])})
-		}
-		return out
-	case *gatewayv1.TLSRouteList:
-		out := make([]reconcile.Request, 0, len(l.Items))
-		for i := range l.Items {
-			out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&l.Items[i])})
-		}
-		return out
+	switch list.(type) {
+	case *gatewayv1.HTTPRouteList, *gatewayv1.GRPCRouteList, *gatewayv1.TLSRouteList:
 	default:
 		return nil
 	}
+
+	var out []reconcile.Request
+	if err := meta.EachListItem(list, func(obj runtime.Object) error {
+		if route, ok := obj.(client.Object); ok {
+			out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(route)})
+		}
+		return nil
+	}); err != nil {
+		return nil
+	}
+	return out
 }
 
 func parentGatewaysFromParentRefs(routeNamespace string, refs []gatewayv1.ParentReference) []types.NamespacedName {
@@ -230,7 +227,120 @@ func parentRefKeys(routeNamespace string, refs []gatewayv1.ParentReference) []st
 	return keys
 }
 
-// predicateFuncsRouteDNS: hostnames, parents, annos, or per-parent RouteConditionAccepted changed.
+type routeParentKey struct {
+	kind                string
+	name                types.NamespacedName
+	section             gatewayv1.SectionName
+	port                gatewayv1.PortNumber
+	hasSection, hasPort bool
+}
+
+func routeParentKeyForRef(namespace string, ref *gatewayv1.ParentReference) (routeParentKey, bool) {
+	key := routeParentKey{}
+	if nn, ok := extdnssrc.GatewayNamespacedNameFromParentRef(ref, namespace); ok {
+		key.kind, key.name = "Gateway", nn
+	} else if nn, ok := extdnssrc.ListenerSetNamespacedNameFromParentRef(ref, namespace); ok {
+		key.kind, key.name = "ListenerSet", nn
+	} else {
+		return key, false
+	}
+	if ref.SectionName != nil {
+		key.hasSection, key.section = true, *ref.SectionName
+	}
+	if ref.Port != nil {
+		key.hasPort, key.port = true, *ref.Port
+	}
+	return key, true
+}
+
+func routeAdmissionStates(namespace string, generation int64, parents []gatewayv1.RouteParentStatus) map[routeParentKey]extdnssrc.AcceptanceState {
+	states := make(map[routeParentKey]extdnssrc.AcceptanceState)
+	for _, parent := range parents {
+		if parent.ControllerName == nsxOperatorGatewayDNSController {
+			continue
+		}
+		key, ok := routeParentKeyForRef(namespace, &parent.ParentRef)
+		if !ok {
+			continue
+		}
+		state := extdnssrc.ConditionAcceptance(parent.Conditions, generation, string(gatewayv1.RouteConditionAccepted))
+		if previous, exists := states[key]; exists {
+			if previous == extdnssrc.AcceptanceAccepted || state == extdnssrc.AcceptanceAccepted {
+				state = extdnssrc.AcceptanceAccepted
+			} else if previous == extdnssrc.AcceptancePending || state == extdnssrc.AcceptancePending {
+				state = extdnssrc.AcceptancePending
+			}
+		}
+		states[key] = state
+	}
+	return states
+}
+
+func routeBackendRefsOnlyChanged(oldObj, newObj client.Object) bool {
+	switch oldRoute := oldObj.(type) {
+	case *gatewayv1.HTTPRoute:
+		newRoute, ok := newObj.(*gatewayv1.HTTPRoute)
+		if !ok || reflect.DeepEqual(oldRoute.Spec, newRoute.Spec) {
+			return false
+		}
+		oldCopy, newCopy := oldRoute.DeepCopy(), newRoute.DeepCopy()
+		for i := range oldCopy.Spec.Rules {
+			oldCopy.Spec.Rules[i].BackendRefs = nil
+		}
+		for i := range newCopy.Spec.Rules {
+			newCopy.Spec.Rules[i].BackendRefs = nil
+		}
+		return reflect.DeepEqual(oldCopy.Spec, newCopy.Spec)
+	case *gatewayv1.GRPCRoute:
+		newRoute, ok := newObj.(*gatewayv1.GRPCRoute)
+		if !ok || reflect.DeepEqual(oldRoute.Spec, newRoute.Spec) {
+			return false
+		}
+		oldCopy, newCopy := oldRoute.DeepCopy(), newRoute.DeepCopy()
+		for i := range oldCopy.Spec.Rules {
+			oldCopy.Spec.Rules[i].BackendRefs = nil
+		}
+		for i := range newCopy.Spec.Rules {
+			newCopy.Spec.Rules[i].BackendRefs = nil
+		}
+		return reflect.DeepEqual(oldCopy.Spec, newCopy.Spec)
+	case *gatewayv1.TLSRoute:
+		newRoute, ok := newObj.(*gatewayv1.TLSRoute)
+		if !ok || reflect.DeepEqual(oldRoute.Spec, newRoute.Spec) {
+			return false
+		}
+		oldCopy, newCopy := oldRoute.DeepCopy(), newRoute.DeepCopy()
+		for i := range oldCopy.Spec.Rules {
+			oldCopy.Spec.Rules[i].BackendRefs = nil
+		}
+		for i := range newCopy.Spec.Rules {
+			newCopy.Spec.Rules[i].BackendRefs = nil
+		}
+		return reflect.DeepEqual(oldCopy.Spec, newCopy.Spec)
+	default:
+		return false
+	}
+}
+
+func routeAdmissionHasRejection(states map[routeParentKey]extdnssrc.AcceptanceState) bool {
+	for _, state := range states {
+		if state == extdnssrc.AcceptanceRejected {
+			return true
+		}
+	}
+	return false
+}
+
+func routeAdmissionHasNewAcceptance(oldStates, newStates map[routeParentKey]extdnssrc.AcceptanceState) bool {
+	for key, state := range newStates {
+		if state == extdnssrc.AcceptanceAccepted && oldStates[key] != extdnssrc.AcceptanceAccepted {
+			return true
+		}
+	}
+	return false
+}
+
+// predicateFuncsRouteDNS enqueues DNS-relevant Route changes and admission status updates.
 func (r *genericRouteReconciler[PT, T, PI]) predicateFuncsRouteDNS() predicate.Funcs {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
@@ -258,10 +368,17 @@ func (r *genericRouteReconciler[PT, T, PI]) predicateFuncsRouteDNS() predicate.F
 			if !slices.Equal(oldHostnames, newHostnames) {
 				return true
 			}
-			ns := newRoute.GetNamespace() // Accepted only; matches IsParentReady
-			return !maps.Equal(
-				routeParentAcceptedByKey(ns, oldRoute.GetRouteParentStatus()),
-				routeParentAcceptedByKey(ns, newRoute.GetRouteParentStatus()))
+			oldAdmission := routeAdmissionStates(oldRoute.GetNamespace(), oldRoute.GetObjectMeta().Generation, oldRoute.GetRouteParentStatus())
+			newAdmission := routeAdmissionStates(newRoute.GetNamespace(), newRoute.GetObjectMeta().Generation, newRoute.GetRouteParentStatus())
+			if maps.Equal(oldAdmission, newAdmission) {
+				return false
+			}
+			if routeBackendRefsOnlyChanged(oldRoute.GetObject(), newRoute.GetObject()) &&
+				!routeAdmissionHasRejection(newAdmission) &&
+				!routeAdmissionHasNewAcceptance(oldAdmission, newAdmission) {
+				return false
+			}
+			return true
 		},
 		DeleteFunc: func(_ event.DeleteEvent) bool {
 			return true
@@ -284,13 +401,19 @@ func listenersSortedByName(ls []gatewayv1.Listener) []gatewayv1.Listener {
 var predicateFuncsGateway = predicate.Funcs{
 	CreateFunc: func(e event.CreateEvent) bool {
 		gw := e.Object.(*gatewayv1.Gateway)
-		return shouldProcessGateway(gw) && hasUsableGatewayIP(gw)
+		return gatewayProgrammedPending(gw) || (shouldProcessGateway(gw) && hasUsableGatewayIP(gw))
 	},
 	UpdateFunc: func(e event.UpdateEvent) bool {
 		oldObj := e.ObjectOld.(*gatewayv1.Gateway)
 		newObj := e.ObjectNew.(*gatewayv1.Gateway)
-		if !shouldProcessGateway(oldObj) && !shouldProcessGateway(newObj) {
+		if !shouldProcessGateway(oldObj) && !shouldProcessGateway(newObj) && !gatewayProgrammedPending(oldObj) && !gatewayProgrammedPending(newObj) {
 			return false
+		}
+		if oldObj.Generation != newObj.Generation {
+			return true
+		}
+		if gatewayProgrammedPending(oldObj) != gatewayProgrammedPending(newObj) || !gatewayListenerStatusesEqual(oldObj.Status.Listeners, oldObj.Generation, newObj.Status.Listeners, newObj.Generation) {
+			return true
 		}
 		if isGatewayProgrammed(oldObj) != isGatewayProgrammed(newObj) {
 			return true
@@ -318,8 +441,19 @@ var predicateFuncsGateway = predicate.Funcs{
 	},
 }
 
-// predicateNetworkInfoAllowedDNSRecordDomainsChanged triggers when NetworkInfo.AllowedDNSRecordDomains changes on update, or on create when domains are non-empty.
-// Requeue the K8s Gateway resources to ensure the latest allowed DNS domains are used to validate the FQDNs claimed in the Gateway resources.
+// predicateNamespaceLabelsChanged requeues Routes when namespace selectors may change.
+func predicateNamespaceLabelsChanged() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return e.ObjectOld != nil && e.ObjectNew != nil && !maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels())
+		},
+	}
+}
+
+// predicateNetworkInfoAllowedDNSRecordDomainsChanged triggers when allowed DNS domains change.
 func predicateNetworkInfoAllowedDNSRecordDomainsChanged() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
@@ -346,6 +480,48 @@ func predicateNetworkInfoAllowedDNSRecordDomainsChanged() predicate.Predicate {
 	}
 }
 
+func listenerSetDNSRelevantUpdate(oldLS, newLS *gatewayv1.ListenerSet) bool {
+	sortedEntries := func(entries []gatewayv1.ListenerEntry) []gatewayv1.ListenerEntry {
+		out := slices.Clone(entries)
+		slices.SortFunc(out, func(a, b gatewayv1.ListenerEntry) int { return strings.Compare(string(a.Name), string(b.Name)) })
+		return out
+	}
+	listenerStatuses := func(entries []gatewayv1.ListenerEntryStatus) []gatewayv1.ListenerStatus {
+		out := make([]gatewayv1.ListenerStatus, 0, len(entries))
+		for _, entry := range entries {
+			out = append(out, gatewayv1.ListenerStatus{Name: entry.Name, Conditions: entry.Conditions, SupportedKinds: entry.SupportedKinds})
+		}
+		return out
+	}
+	if oldLS.DeletionTimestamp.IsZero() != newLS.DeletionTimestamp.IsZero() ||
+		!reflect.DeepEqual(oldLS.Spec.ParentRef, newLS.Spec.ParentRef) ||
+		!reflect.DeepEqual(sortedEntries(oldLS.Spec.Listeners), sortedEntries(newLS.Spec.Listeners)) {
+		return true
+	}
+	oldAccepted := extdnssrc.ConditionAcceptance(oldLS.Status.Conditions, oldLS.Generation, string(gatewayv1.ListenerSetConditionAccepted))
+	newAccepted := extdnssrc.ConditionAcceptance(newLS.Status.Conditions, newLS.Generation, string(gatewayv1.ListenerSetConditionAccepted))
+	return oldAccepted != newAccepted || !gatewayListenerStatusesEqual(listenerStatuses(oldLS.Status.Listeners), oldLS.Generation, listenerStatuses(newLS.Status.Listeners), newLS.Generation)
+}
+
+func predicateFuncsListenerSet() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			_, ok := e.Object.(*gatewayv1.ListenerSet)
+			return ok
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldLS, oldOK := e.ObjectOld.(*gatewayv1.ListenerSet)
+			newLS, newOK := e.ObjectNew.(*gatewayv1.ListenerSet)
+			return oldOK && newOK && listenerSetDNSRelevantUpdate(oldLS, newLS)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			_, ok := e.Object.(*gatewayv1.ListenerSet)
+			return ok
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
 func (r *GatewayReconciler) listGatewayDNSRequests(ctx context.Context, namespace string) ([]reconcile.Request, error) {
 	gwList := &gatewayv1.GatewayList{}
 	if err := r.Client.List(ctx, gwList, client.InNamespace(namespace)); err != nil {
@@ -354,7 +530,7 @@ func (r *GatewayReconciler) listGatewayDNSRequests(ctx context.Context, namespac
 	var reqs []reconcile.Request
 	for i := range gwList.Items {
 		gw := &gwList.Items[i]
-		if !shouldProcessGateway(gw) || !hasUsableGatewayIP(gw) {
+		if !gatewayProgrammedPending(gw) && (!shouldProcessGateway(gw) || !hasUsableGatewayIP(gw)) {
 			continue
 		}
 		if len(parseDNSHostnamesFromAnnotation(gw.Annotations)) == 0 {
