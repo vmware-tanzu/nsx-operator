@@ -3944,7 +3944,9 @@ func TestSubnetPortService_buildReusedSubnetPort(t *testing.T) {
 
 	// Test valid port
 	vmLabels := &map[string]string{
-		"role": "control-plane",
+		"role":        "control-plane",
+		"ncp/cluster": "forged-cluster",
+		"ncp/project": "forged-project",
 	}
 	reused, err := service.buildReusedSubnetPort(subnetPort, existingPort, nsxSubnet, vmLabels)
 	assert.NoError(t, err)
@@ -3967,6 +3969,10 @@ func TestSubnetPortService_buildReusedSubnetPort(t *testing.T) {
 	assert.Equal(t, "new-namespace", tagMap[common.TagScopeVMNamespace])
 	assert.Equal(t, "new-namespace", tagMap[common.TagScopeVMNamespaceUID])
 	assert.Equal(t, "control-plane", tagMap["role"])
+	_, hasNCPClusterTag := tagMap["ncp/cluster"]
+	assert.False(t, hasNCPClusterTag)
+	_, hasNCPProjectTag := tagMap["ncp/project"]
+	assert.False(t, hasNCPProjectTag)
 	_, hasPodNs := tagMap[common.TagScopeNamespace]
 	assert.False(t, hasPodNs)
 

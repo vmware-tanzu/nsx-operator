@@ -171,6 +171,44 @@ func TestSegmentPortStore(t *testing.T) {
 	assert.Nil(t, store.GetByKey(portID))
 }
 
+func TestBuildSegmentPortFiltersNCPReservedLabelScopes(t *testing.T) {
+	service := &SubnetPortService{
+		Service: common.Service{
+			Client: fake.NewClientBuilder().WithObjects(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+				Name: "ns",
+				UID:  "ns-uid",
+			}}).Build(),
+			NSXClient: &nsx.Client{},
+			NSXConfig: &config.NSXOperatorConfig{CoeConfig: &config.CoeConfig{Cluster: "cluster"}},
+		},
+	}
+	labels := map[string]string{
+		"app":         "test-port",
+		"ncp/cluster": "user-cluster",
+		"ncp/project": "user-project",
+	}
+	port, err := service.buildSegmentPort(
+		&v1alpha1.SubnetPort{ObjectMeta: metav1.ObjectMeta{
+			Name:      "port",
+			Namespace: "ns",
+			UID:       "00000000-0000-0000-0000-000000000001",
+		}},
+		"/infra/segments/segment",
+		"",
+		&labels,
+		true,
+		false,
+	)
+	require.NoError(t, err)
+	var tagScopes []string
+	for _, tag := range port.Tags {
+		tagScopes = append(tagScopes, *tag.Scope)
+	}
+	assert.Contains(t, tagScopes, "app")
+	assert.NotContains(t, tagScopes, "ncp/cluster")
+	assert.NotContains(t, tagScopes, "ncp/project")
+}
+
 func TestGetSegmentTrackingPath(t *testing.T) {
 	service := &SubnetPortService{}
 

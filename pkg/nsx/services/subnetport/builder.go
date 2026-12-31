@@ -228,6 +228,9 @@ func (service *SubnetPortService) buildSubnetPort(obj interface{}, nsxSubnet *mo
 		}
 		sort.Strings(labelKeys)
 		for _, k := range labelKeys {
+			if common.IsNCPReservedTagScope(k) {
+				continue
+			}
 			tagsFiltered = append(tagsFiltered, model.Tag{Scope: common.String(k), Tag: common.String((*labelTags)[k])})
 		}
 	}
@@ -620,6 +623,9 @@ func (service *SubnetPortService) buildReusedSubnetPort(subnetPort *v1alpha1.Sub
 		}
 		sort.Strings(labelKeys)
 		for _, k := range labelKeys {
+			if common.IsNCPReservedTagScope(k) {
+				continue
+			}
 			tagsFiltered = append(tagsFiltered, model.Tag{
 				Scope: common.String(k),
 				Tag:   common.String((*labels)[k]),

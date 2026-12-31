@@ -26,6 +26,7 @@ const (
 	VPCLbResourcePathMinSegments       int    = 8
 	PriorityNetworkPolicyAllowRule     int    = 2010
 	PriorityNetworkPolicyIsolationRule int    = 2090
+	TagScopeNCPPrefix                  string = "ncp/"
 	TagScopeNCPCluster                 string = "ncp/cluster"
 	TagScopeNCPProjectUID              string = "ncp/project_uid"
 	TagScopeNCPCreateFor               string = "ncp/created_for"
