@@ -130,7 +130,14 @@ func run() error {
 			KubernetesReader:     mgr.GetAPIReader(),
 			NetOperatorNamespace: opts.netOperatorNS,
 		}
-		return migration.SetupWithEvaluateHandler(mgr, evaluateHandler)
+		discoverer := migration.RuntimeTopologyDiscoverer{
+			Reader:            mgr.GetAPIReader(),
+			Client:            mgr.GetClient(),
+			LoadClients:       loadClients,
+			SupervisorID:      opts.supervisorID,
+			OperatorNamespace: opts.operatorNamespace,
+		}
+		return migration.SetupWithEvaluateHandlerAndTopologyDiscoverer(mgr, evaluateHandler, discoverer)
 	}
 	return startManager(ctx, opts, managerDependencies{
 		loadConfig:       ctrl.GetConfig,
