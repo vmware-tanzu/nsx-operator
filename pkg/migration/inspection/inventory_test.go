@@ -123,6 +123,23 @@ func TestKubernetesInventory(t *testing.T) {
 	require.Equal(t, vlanID, *resolvedSource.VLANID)
 	require.Len(t, resolvedSource.Topologies, 1)
 	require.Equal(t, "dvportgroup-1", resolvedSource.Topologies[0].PortGroupID)
+	vdnResource.Spec.PortGroupID = ""
+	vdnResource.Spec.PortGroupIDs = []string{"dvportgroup-2"}
+	require.NoError(t, kubeClient.Update(ctx, vdnResource))
+	resolvedSource, err = inventory.Resolve(ctx, "a")
+	require.NoError(t, err)
+	require.Len(t, resolvedSource.Topologies, 1)
+	require.Equal(t, "dvportgroup-2", resolvedSource.Topologies[0].PortGroupID)
+	vdnResource.Spec.PortGroupID = "dvportgroup-1"
+	vdnResource.Spec.PortGroupIDs = []string{"dvportgroup-1", "dvportgroup-2"}
+	require.NoError(t, kubeClient.Update(ctx, vdnResource))
+	_, err = inventory.Resolve(ctx, "a")
+	require.ErrorContains(t, err, "multiple backing port groups")
+	require.ErrorAs(t, err, new(*ConfigurationError))
+	vdnResource.Spec.PortGroupIDs = []string{"dvportgroup-2"}
+	require.NoError(t, kubeClient.Update(ctx, vdnResource))
+	_, err = inventory.Resolve(ctx, "a")
+	require.ErrorContains(t, err, "inconsistent backing port group identities")
 	_, err = inventory.NamespaceVDNs(ctx, []string{"missing"})
 	require.ErrorAs(t, err, new(*ConfigurationError))
 	vdnResource.Spec = netop.VSphereDistributedNetworkSpec{PortGroupID: "dvportgroup-1", Gateway: "192.168.10.1", SubnetMask: "255.255.255.0", IPPools: []netop.IPPoolReference{{Name: "pool-high"}, {Name: "pool-low"}}}

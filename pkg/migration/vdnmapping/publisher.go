@@ -14,15 +14,11 @@ import (
 	netop "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-const (
-	sourceKind = "VSphereDistributedNetwork"
-	linkKind   = "VDNSubnetLink"
-)
+const sourceKind = "VSphereDistributedNetwork"
 
 var (
 	subnetPathPattern = regexp.MustCompile(`^/orgs/default/projects/[^/[:space:]?#:]+/vpcs/[^/[:space:]?#:]+/subnets/[^/[:space:]?#:]+$`)
@@ -51,7 +47,7 @@ type Publisher struct {
 // Reconcile shares the target Subnet with staging and publishes its VDN link.
 // A nil link and nil error mean the staging share is still pending. Net Operator
 // publishes link readiness independently after the link has been created.
-func (p Publisher) Reconcile(ctx context.Context, mapping Mapping) (*unstructured.Unstructured, error) {
+func (p Publisher) Reconcile(ctx context.Context, mapping Mapping) (*netop.VDNSubnetLink, error) {
 	if p.Reader == nil || p.Writer == nil {
 		return nil, fmt.Errorf("VDN mapping publisher requires a reader and writer")
 	}
@@ -88,7 +84,7 @@ func (p Publisher) Reconcile(ctx context.Context, mapping Mapping) (*unstructure
 	return p.findLink(ctx, mapping)
 }
 
-func newLink(mapping Mapping) (*unstructured.Unstructured, error) {
+func newLink(mapping Mapping) (*netop.VDNSubnetLink, error) {
 	if mapping.SourceName == "" || mapping.SourceUID == "" {
 		return nil, fmt.Errorf("source VDN name and UID are required")
 	}
@@ -98,7 +94,7 @@ func newLink(mapping Mapping) (*unstructured.Unstructured, error) {
 	if len(mapping.PortSettings) == 0 || len(mapping.PortSettings) > 64 {
 		return nil, fmt.Errorf("VDN %s requires 1 to 64 DVPG mappings", mapping.SourceName)
 	}
-	mappings := make([]any, 0, len(mapping.PortSettings))
+	mappings := make([]netop.VDNSubnetLinkDVPGMapping, 0, len(mapping.PortSettings))
 	paths := make(map[string]string, len(mapping.PortSettings))
 	for _, id := range slices.Sorted(maps.Keys(mapping.PortSettings)) {
 		path := mapping.PortSettings[id]
@@ -109,22 +105,15 @@ func newLink(mapping Mapping) (*unstructured.Unstructured, error) {
 			return nil, fmt.Errorf("DVPGs %q and %q share PortSetting %q", previous, id, path)
 		}
 		paths[path] = id
-		mappings = append(mappings, map[string]any{"portGroupID": id, "portSettingPath": path})
+		mappings = append(mappings, netop.VDNSubnetLinkDVPGMapping{PortGroupID: id, PortSettingPath: path})
 	}
-	// The pinned net-operator-api module predates this CRD. Keep the wire fields
-	// aligned with the published CRD until the typed API is available upstream.
 	link := linkForSource(mapping)
-	link.Object["spec"] = map[string]any{
-		"sourceVDN":    map[string]any{"name": mapping.SourceName},
-		"subnetPath":   mapping.SubnetPath,
-		"dvpgMappings": mappings,
-	}
+	link.Spec = netop.VDNSubnetLinkSpec{SourceVDN: netop.VSphereDistributedNetworkRef{Name: mapping.SourceName}, SubnetPath: mapping.SubnetPath, DVPGMappings: mappings}
 	return link, nil
 }
 
-func linkForSource(mapping Mapping) *unstructured.Unstructured {
-	link := &unstructured.Unstructured{}
-	link.SetGroupVersionKind(netop.SchemeGroupVersion.WithKind(linkKind))
+func linkForSource(mapping Mapping) *netop.VDNSubnetLink {
+	link := &netop.VDNSubnetLink{}
 	link.SetName(fmt.Sprintf("vdn-subnet-link-%x", sha256.Sum256([]byte(mapping.SourceUID))))
 	link.SetOwnerReferences([]metav1.OwnerReference{{
 		APIVersion: netop.SchemeGroupVersion.String(), Kind: sourceKind, Name: mapping.SourceName, UID: mapping.SourceUID,
@@ -133,30 +122,27 @@ func linkForSource(mapping Mapping) *unstructured.Unstructured {
 }
 
 func (p Publisher) checkSource(ctx context.Context, mapping Mapping) error {
-	// The pinned API predates the multi-DVPG spec.portGroupIDs field.
-	var source unstructured.Unstructured
-	source.SetGroupVersionKind(netop.SchemeGroupVersion.WithKind(sourceKind))
+	// Read the source VDN independently to verify its live backing set.
+	var source netop.VSphereDistributedNetwork
 	if err := p.Reader.Get(ctx, client.ObjectKey{Name: mapping.SourceName}, &source); err != nil {
 		return fmt.Errorf("reading source VDN %s: %w", mapping.SourceName, err)
 	}
 	if source.GetUID() != mapping.SourceUID || !source.GetDeletionTimestamp().IsZero() {
 		return fmt.Errorf("source VDN %s was replaced or is being deleted", mapping.SourceName)
 	}
-	ids, _, err := unstructured.NestedStringSlice(source.Object, "spec", "portGroupIDs")
-	if err != nil {
-		return fmt.Errorf("reading DVPGs for VDN %s: %w", mapping.SourceName, err)
-	}
-	if len(ids) == 0 {
-		id, _, err := unstructured.NestedString(source.Object, "spec", "portGroupID")
-		if err != nil || id == "" {
-			return fmt.Errorf("source VDN %s has no valid DVPG identity", mapping.SourceName)
-		}
-		ids = []string{id}
+	ids := source.Spec.EffectivePortGroupIDs()
+	if len(source.Spec.PortGroupIDs) == 0 && source.Spec.PortGroupID == "" {
+		return fmt.Errorf("source VDN %s has no valid DVPG identity", mapping.SourceName)
 	}
 	if len(ids) != len(mapping.PortSettings) {
 		return fmt.Errorf("VDN %s requires mappings for all %d backing DVPGs", mapping.SourceName, len(ids))
 	}
+	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
+		if id == "" || seen[id] {
+			return fmt.Errorf("source VDN %s has an empty or duplicate DVPG identity", mapping.SourceName)
+		}
+		seen[id] = true
 		if _, ok := mapping.PortSettings[id]; !ok {
 			return fmt.Errorf("mapping for VDN %s omits its current DVPG %q", mapping.SourceName, id)
 		}
@@ -164,17 +150,16 @@ func (p Publisher) checkSource(ctx context.Context, mapping Mapping) error {
 	return nil
 }
 
-func (p Publisher) findLink(ctx context.Context, mapping Mapping) (*unstructured.Unstructured, error) {
+func (p Publisher) findLink(ctx context.Context, mapping Mapping) (*netop.VDNSubnetLink, error) {
 	desired := linkForSource(mapping)
-	var links unstructured.UnstructuredList
-	links.SetGroupVersionKind(netop.SchemeGroupVersion.WithKind(linkKind + "List"))
+	var links netop.VDNSubnetLinkList
 	// Custom-resource fields are not selectable by default on the API server.
 	// List broadly and verify source ownership from the returned objects.
 	if err := p.Reader.List(ctx, &links); err != nil {
 		return nil, fmt.Errorf("listing VDNSubnetLinks for %s: %w", mapping.SourceName, err)
 	}
 	owner := desired.GetOwnerReferences()[0]
-	var current *unstructured.Unstructured
+	var current *netop.VDNSubnetLink
 	terminating := false
 	for i := range links.Items {
 		link := &links.Items[i]
@@ -200,8 +185,7 @@ func (p Publisher) findLink(ctx context.Context, mapping Mapping) (*unstructured
 		return current, nil
 	}
 	// A name collision can be outside the source-name selector.
-	var other unstructured.Unstructured
-	other.SetGroupVersionKind(desired.GroupVersionKind())
+	var other netop.VDNSubnetLink
 	if err := p.Reader.Get(ctx, client.ObjectKeyFromObject(desired), &other); apierrors.IsNotFound(err) {
 		return nil, nil
 	} else if err != nil {
@@ -213,19 +197,18 @@ func (p Publisher) findLink(ctx context.Context, mapping Mapping) (*unstructured
 	return &other, nil
 }
 
-func hasOwner(link *unstructured.Unstructured, owner metav1.OwnerReference) bool {
+func hasOwner(link *netop.VDNSubnetLink, owner metav1.OwnerReference) bool {
 	return slices.ContainsFunc(link.GetOwnerReferences(), func(ref metav1.OwnerReference) bool {
 		return ref.APIVersion == owner.APIVersion && ref.Kind == owner.Kind && ref.Name == owner.Name && ref.UID == owner.UID
 	})
 }
 
-func matchesMapping(link *unstructured.Unstructured, mapping Mapping) bool {
+func matchesMapping(link *netop.VDNSubnetLink, mapping Mapping) bool {
 	return link.GetDeletionTimestamp().IsZero() && matchesMappingContents(link, mapping)
 }
 
-func matchesMappingContents(link *unstructured.Unstructured, mapping Mapping) bool {
-	sourceName, _, _ := unstructured.NestedString(link.Object, "spec", "sourceVDN", "name")
-	path, _, _ := unstructured.NestedString(link.Object, "spec", "subnetPath")
+func matchesMappingContents(link *netop.VDNSubnetLink, mapping Mapping) bool {
+	sourceName, path := link.Spec.SourceVDN.Name, link.Spec.SubnetPath
 	if sourceName != mapping.SourceName || path != mapping.SubnetPath {
 		return false
 	}
@@ -243,20 +226,14 @@ func matchesMappingContents(link *unstructured.Unstructured, mapping Mapping) bo
 	return true
 }
 
-func mappedPortSettings(link *unstructured.Unstructured) map[string]string {
+func mappedPortSettings(link *netop.VDNSubnetLink) map[string]string {
 	if link == nil {
 		return nil
 	}
-	entries, _, _ := unstructured.NestedSlice(link.Object, "spec", "dvpgMappings")
-	actual := make(map[string]string, len(entries))
-	paths := make(map[string]bool, len(entries))
-	for _, value := range entries {
-		entry, ok := value.(map[string]any)
-		if !ok {
-			return nil
-		}
-		id, _, _ := unstructured.NestedString(entry, "portGroupID")
-		setting, _, _ := unstructured.NestedString(entry, "portSettingPath")
+	actual := make(map[string]string, len(link.Spec.DVPGMappings))
+	paths := make(map[string]bool, len(link.Spec.DVPGMappings))
+	for _, entry := range link.Spec.DVPGMappings {
+		id, setting := entry.PortGroupID, entry.PortSettingPath
 		if _, duplicate := actual[id]; duplicate || paths[setting] {
 			return nil
 		}

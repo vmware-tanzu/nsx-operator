@@ -5,6 +5,7 @@ package vdnmapping
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"testing"
 
@@ -32,6 +33,7 @@ func testPublisher(t *testing.T, objects ...client.Object) (Publisher, client.Cl
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, vpc.AddToScheme(scheme))
+	require.NoError(t, netop.AddToScheme(scheme))
 	namespace := &unstructured.Unstructured{}
 	namespace.SetGroupVersionKind(supervisorNamespaceGVK)
 	namespace.SetName(StagingNamespace)
@@ -41,10 +43,17 @@ func testPublisher(t *testing.T, objects ...client.Object) (Publisher, client.Cl
 			"path": "/orgs/default/projects/workload/vpcs/target/subnets/other", "name": "existing", "vmDefault": "True",
 		}},
 	}, "spec", "networking", "vpcNetworkConfig"))
-	link := &unstructured.Unstructured{}
-	link.SetGroupVersionKind(netop.SchemeGroupVersion.WithKind(linkKind))
-	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append(objects, namespace, link)...).Build()
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append(objects, namespace)...).Build()
 	return Publisher{Reader: kube, Writer: kube}, kube, namespace
+}
+
+func TestNewLinkWireSpec(t *testing.T) {
+	mapping := Mapping{SourceName: "source", SourceUID: "source-uid", SubnetPath: targetPath, PortSettings: map[string]string{"dvpg-1": targetPath + "/port-settings/first"}}
+	link, err := newLink(mapping)
+	require.NoError(t, err)
+	data, err := json.Marshal(link.Spec)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"sourceVDN":{"name":"source"},"subnetPath":"/orgs/default/projects/workload/vpcs/target/subnets/vlan-120","dvpgMappings":[{"portGroupID":"dvpg-1","portSettingPath":"/orgs/default/projects/workload/vpcs/target/subnets/vlan-120/port-settings/first"}]}`, string(data))
 }
 
 func TestPublisherWaitsForTerminatingOwnedLink(t *testing.T) {
@@ -66,16 +75,21 @@ func TestPublisherWaitsForTerminatingOwnedLink(t *testing.T) {
 	require.Nil(t, actual)
 }
 
-func testSourceVDN(t *testing.T, name string, uid types.UID, dvpgs ...string) *unstructured.Unstructured {
+func testSourceVDN(t *testing.T, name string, uid types.UID, dvpgs ...string) *netop.VSphereDistributedNetwork {
 	t.Helper()
-	vdn := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"portGroupID": dvpgs[0]}}}
-	vdn.SetGroupVersionKind(netop.SchemeGroupVersion.WithKind(sourceKind))
-	vdn.SetName(name)
-	vdn.SetUID(uid)
+	vdn := &netop.VSphereDistributedNetwork{ObjectMeta: metav1.ObjectMeta{Name: name, UID: uid}}
+	vdn.Spec.PortGroupID = dvpgs[0]
 	if len(dvpgs) > 1 {
-		require.NoError(t, unstructured.SetNestedStringSlice(vdn.Object, dvpgs, "spec", "portGroupIDs"))
+		vdn.Spec.PortGroupIDs = dvpgs
 	}
 	return vdn
+}
+
+func TestPublisherRejectsDuplicateSourceDVPGs(t *testing.T) {
+	source := testSourceVDN(t, "source", "uid", "dvpg-1", "dvpg-1")
+	publisher, _, _ := testPublisher(t, source)
+	mapping := Mapping{SourceName: source.Name, SourceUID: source.UID, PortSettings: map[string]string{"dvpg-1": "one", "dvpg-2": "two"}}
+	require.ErrorContains(t, publisher.checkSource(context.Background(), mapping), "duplicate DVPG identity")
 }
 
 func subnetShares(t *testing.T, ns *unstructured.Unstructured) []any {

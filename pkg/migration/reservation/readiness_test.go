@@ -19,7 +19,6 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 	nsx "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
@@ -54,11 +53,8 @@ func reservationClient(t *testing.T, objects ...client.Object) *fake.ClientBuild
 	require.NoError(t, netop.AddToScheme(scheme))
 	require.NoError(t, vmapi.AddToScheme(scheme))
 	require.NoError(t, vpc.AddToScheme(scheme))
-	link := &unstructured.Unstructured{}
-	link.SetGroupVersionKind(netop.SchemeGroupVersion.WithKind("VDNSubnetLink"))
-	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithIndex(link, linkSourceVDNName, func(obj client.Object) []string {
-		name, _, _ := unstructured.NestedString(obj.(*unstructured.Unstructured).Object, "spec", "sourceVDN", "name")
-		return []string{name}
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithIndex(&netop.VDNSubnetLink{}, linkSourceVDNName, func(obj client.Object) []string {
+		return []string{obj.(*netop.VDNSubnetLink).Spec.SourceVDN.Name}
 	})
 }
 
@@ -312,23 +308,8 @@ func TestReservationGateChecksCurrentMultiDVPGLink(t *testing.T) {
 	workload := Workload{Reservation: types.NamespacedName{Namespace: StagingNamespace, Name: "reservation"},
 		UID: "reservation", Source: source, IPs: []string{"192.0.2.10"},
 		owner: stagingSource{Kind: "NetworkInterface", Namespace: "tenant", Name: "nic", UID: "nic-uid"}}
-	// The pinned typed fake would drop spec.portGroupIDs on conversion. Serve
-	// the same unstructured wire object that a direct API reader would receive.
-	wire := &unstructured.Unstructured{}
-	wire.SetGroupVersionKind(netop.SchemeGroupVersion.WithKind(sourceVDNKind))
-	wire.SetName(source.VDN)
-	wire.SetUID(source.VDNUID)
-	require.NoError(t, unstructured.SetNestedStringSlice(wire.Object, []string{vdn.Spec.PortGroupID, "dvportgroup-200"}, "spec", "portGroupIDs"))
-	require.NoError(t, unstructured.SetNestedField(wire.Object, vdn.Spec.PortGroupID, "spec", "portGroupID"))
-	reader := reservationClient(t, link).WithInterceptorFuncs(interceptor.Funcs{
-		Get: func(ctx context.Context, underlying client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if vdnObject, ok := obj.(*unstructured.Unstructured); ok && vdnObject.GetKind() == sourceVDNKind {
-				*vdnObject = *wire.DeepCopy()
-				return nil
-			}
-			return underlying.Get(ctx, key, obj, opts...)
-		},
-	}).Build()
+	vdn.Spec.PortGroupIDs = []string{vdn.Spec.PortGroupID, "dvportgroup-200"}
+	reader := reservationClient(t, vdn, link).Build()
 	check := func(ref types.NamespacedName, reason string) {
 		t.Helper()
 		blockers, err := Check(ctx, reader, Inventory{Workloads: []Workload{workload}})

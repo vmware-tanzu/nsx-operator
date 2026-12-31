@@ -10,7 +10,6 @@ import (
 
 	netapi "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	vpc "github.com/vmware-tanzu/nsx-operator/pkg/apis/vpc/v1alpha1"
 )
@@ -24,7 +23,7 @@ type CutoverEvidence struct {
 	SourceVDN           *netapi.VSphereDistributedNetwork
 	SourceDVPGID        string
 	OriginalNetworkName string
-	Link                *unstructured.Unstructured
+	Link                *netapi.VDNSubnetLink
 	Mapping             LinkMapping
 	PortBinding         IdentityBinding
 	PortNamespace       *corev1.Namespace

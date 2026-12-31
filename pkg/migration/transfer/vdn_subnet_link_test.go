@@ -4,76 +4,66 @@
 package transfer
 
 import (
-	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	netapi "github.com/vmware-tanzu/net-operator-api/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 func TestObserveVDNSubnetLink(t *testing.T) {
 	subnet := "/orgs/default/projects/project/vpcs/vpc/subnets/subnet"
 	mapping := LinkMapping{SubnetPath: subnet, DVPGMappings: map[string]string{"dvpg-a": subnet + "/port-settings/a", "dvpg-b": subnet + "/port-settings/b"}}
 	source := &netapi.VSphereDistributedNetwork{ObjectMeta: metav1.ObjectMeta{Name: "vdn", UID: "source-uid"}}
-	newLink := func() *unstructured.Unstructured {
-		return &unstructured.Unstructured{Object: map[string]interface{}{
-			"apiVersion": vdnSubnetLinkAPIVersion, "kind": vdnSubnetLinkKind,
-			"metadata": map[string]interface{}{"name": "link", "uid": "link-uid", "generation": int64(2), "ownerReferences": []interface{}{map[string]interface{}{"apiVersion": vdnSubnetLinkAPIVersion, "kind": "VSphereDistributedNetwork", "name": "vdn", "uid": "source-uid"}}},
-			"spec":     map[string]interface{}{"sourceVDN": map[string]interface{}{"name": "vdn"}, "subnetPath": subnet, "dvpgMappings": []interface{}{map[string]interface{}{"portGroupID": "dvpg-a", "portSettingPath": mapping.DVPGMappings["dvpg-a"]}, map[string]interface{}{"portGroupID": "dvpg-b", "portSettingPath": mapping.DVPGMappings["dvpg-b"]}}},
-			"status":   map[string]interface{}{"conditions": []interface{}{map[string]interface{}{"type": "Ready", "status": "True", "observedGeneration": int64(2)}}},
-		}}
+	newLink := func() *netapi.VDNSubnetLink {
+		return &netapi.VDNSubnetLink{
+			TypeMeta:   metav1.TypeMeta{APIVersion: vdnSubnetLinkAPIVersion, Kind: vdnSubnetLinkKind},
+			ObjectMeta: metav1.ObjectMeta{Name: "link", UID: "link-uid", Generation: 2, OwnerReferences: []metav1.OwnerReference{{APIVersion: vdnSubnetLinkAPIVersion, Kind: "VSphereDistributedNetwork", Name: "vdn", UID: "source-uid"}}},
+			Spec:       netapi.VDNSubnetLinkSpec{SourceVDN: netapi.VSphereDistributedNetworkRef{Name: "vdn"}, SubnetPath: subnet, DVPGMappings: []netapi.VDNSubnetLinkDVPGMapping{{PortGroupID: "dvpg-a", PortSettingPath: mapping.DVPGMappings["dvpg-a"]}, {PortGroupID: "dvpg-b", PortSettingPath: mapping.DVPGMappings["dvpg-b"]}}},
+			Status:     &netapi.VDNSubnetLinkStatus{Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, ObservedGeneration: 2}}},
+		}
 	}
-	observe := func(link *unstructured.Unstructured, vdn *netapi.VSphereDistributedNetwork) (LinkObservation, error) {
+	observe := func(link *netapi.VDNSubnetLink, vdn *netapi.VSphereDistributedNetwork) (LinkObservation, error) {
 		return ObserveVDNSubnetLink(link, vdn, mapping)
 	}
 	got, err := observe(newLink(), source)
 	require.NoError(t, err)
 	require.True(t, got.Ready)
+	// Typed clients may omit TypeMeta after decoding; the Go type still identifies the resource.
+	withoutTypeMeta := newLink()
+	withoutTypeMeta.TypeMeta = metav1.TypeMeta{}
+	got, err = observe(withoutTypeMeta, source)
+	require.NoError(t, err)
+	require.True(t, got.Ready)
+	wrongType := newLink()
+	wrongType.Kind = "Other"
+	_, err = observe(wrongType, source)
+	require.ErrorContains(t, err, "invalid VDNSubnetLink identity")
 	missingUID := newLink()
 	missingUID.SetUID("")
 	_, err = observe(missingUID, source)
 	require.ErrorContains(t, err, "invalid VDNSubnetLink identity")
-	for _, generation := range []interface{}{int64(2), float64(2), json.Number("2")} {
+	for _, generation := range []int64{0, 1} {
 		link := newLink()
-		link.Object["metadata"].(map[string]interface{})["generation"] = generation
-		link.Object["status"].(map[string]interface{})["conditions"].([]interface{})[0].(map[string]interface{})["observedGeneration"] = generation
-		got, err = observe(link, source)
-		require.NoError(t, err)
-		require.True(t, got.Ready)
-	}
-	linkWithNullGeneration := newLink()
-	linkWithNullGeneration.Object["status"].(map[string]interface{})["conditions"].([]interface{})[0].(map[string]interface{})["observedGeneration"] = nil
-	got, err = observe(linkWithNullGeneration, source)
-	require.NoError(t, err)
-	require.False(t, got.Ready)
-	require.NotEmpty(t, got.Pending)
-	for _, generation := range []interface{}{nil, float64(2.5), json.Number("not-a-number"), int64(0)} {
-		link := newLink()
-		link.Object["metadata"].(map[string]interface{})["generation"] = generation
-		got, err = observe(link, source)
-		require.NoError(t, err)
-		require.False(t, got.Ready)
-		require.NotEmpty(t, got.Pending)
-	}
-	for _, generation := range []interface{}{nil, int64(1), int64(0)} {
-		link := newLink()
-		condition := link.Object["status"].(map[string]interface{})["conditions"].([]interface{})[0].(map[string]interface{})
-		if generation == nil {
-			delete(condition, "observedGeneration")
-		} else {
-			condition["observedGeneration"] = generation
-		}
+		link.Status.Conditions[0].ObservedGeneration = generation
 		got, err = observe(link, source)
 		require.NoError(t, err)
 		require.False(t, got.Ready)
 	}
 	link := newLink()
-	link.Object["status"].(map[string]interface{})["conditions"].([]interface{})[0].(map[string]interface{})["observedGeneration"] = float64(2.5)
+	link.Generation = 0
+	got, err = observe(link, source)
+	require.NoError(t, err)
+	require.False(t, got.Ready)
+	link = newLink()
+	link.Status.Conditions[0].ObservedGeneration = -1
 	_, err = observe(link, source)
 	require.ErrorContains(t, err, "observedGeneration")
+	link = newLink()
+	link.Status.Conditions = append(link.Status.Conditions, link.Status.Conditions[0])
+	_, err = observe(link, source)
+	require.ErrorContains(t, err, "duplicate Ready")
 	replacement := source.DeepCopy()
 	replacement.UID = "replacement"
 	_, err = observe(newLink(), replacement)
@@ -92,11 +82,11 @@ func TestObserveVDNSubnetLink(t *testing.T) {
 	_, err = observe(newLink(), deleting)
 	require.ErrorContains(t, err, "source VDN is deleting")
 	link = newLink()
-	link.Object["spec"].(map[string]interface{})["dvpgMappings"].([]interface{})[1].(map[string]interface{})["portSettingPath"] = mapping.DVPGMappings["dvpg-a"]
+	link.Spec.DVPGMappings[1].PortSettingPath = mapping.DVPGMappings["dvpg-a"]
 	_, err = observe(link, source)
 	require.ErrorContains(t, err, "mapping mismatch")
 	link = newLink()
-	link.Object["spec"].(map[string]interface{})["dvpgMappings"] = link.Object["spec"].(map[string]interface{})["dvpgMappings"].([]interface{})[:1]
+	link.Spec.DVPGMappings = link.Spec.DVPGMappings[:1]
 	_, err = observe(link, source)
 	require.ErrorContains(t, err, "count mismatch")
 	got, err = observe(nil, source)
