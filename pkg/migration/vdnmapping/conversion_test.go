@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	vapierrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
+	"github.com/vmware/vsphere-automation-sdk-go/runtime/data"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -58,12 +59,12 @@ func TestConverterHandlesValueNotFound(t *testing.T) {
 	}
 }
 
-func TestConverterRejectsTagWithoutConversionEvidence(t *testing.T) {
+func TestConverterReusesVerifiedTaggedPortSetting(t *testing.T) {
 	workflows := &conversionWorkflows{}
 	settings := &conversionSettings{tagged: true, path: targetPath + "/port-settings/dvpg-1"}
 	result, err := (&Converter{Workflows: workflows, PortSettings: settings}).Reconcile(context.Background(), conversionRequest())
-	require.ErrorContains(t, err, "no conversion workflow or published mapping")
-	require.Empty(t, result.PortSettingPath)
+	require.NoError(t, err)
+	require.Equal(t, settings.path, result.PortSettingPath)
 	require.Empty(t, workflows.puts)
 }
 
@@ -273,7 +274,7 @@ func (s settingsByDVPG) EnsureTag(ctx context.Context, path, dvc string, tag mod
 	return s[*tag.Tag].EnsureTag(ctx, path, dvc, tag, write)
 }
 
-func TestPreparerRejectsTagOnlyMultiDVPG(t *testing.T) {
+func TestPreparerReusesTaggedDVPGBeforeConvertingNext(t *testing.T) {
 	ctx := context.Background()
 	first, second := conversionRequest(), conversionRequest()
 	second.PortGroupID = "dvportgroup-2"
@@ -293,8 +294,8 @@ func TestPreparerRejectsTagOnlyMultiDVPG(t *testing.T) {
 	plan := VDNPlan{SourceName: source.GetName(), SourceUID: source.GetUID(), DVPGs: []DVPGConversion{first, second}}
 	preparer := Preparer{Publisher: publisher, Converter: &Converter{Workflows: workflows, PortSettings: settings}}
 	_, err := preparer.Reconcile(ctx, plan)
-	require.ErrorContains(t, err, "no conversion workflow or published mapping")
-	require.Empty(t, workflows.puts)
+	require.NoError(t, err)
+	require.Equal(t, []string{nsxworkflow.DesiredStatePlan}, workflows.puts)
 }
 
 func TestPreparerVerifiesPublishedMappingBeforeConversion(t *testing.T) {
@@ -335,4 +336,39 @@ func TestPreparerVerifiesPublishedMappingBeforeConversion(t *testing.T) {
 		require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(staging), staging))
 		require.Contains(t, subnetShares(t, staging), map[string]any{"path": targetPath})
 	})
+}
+
+func TestConverterUsesRecordedWorkflowID(t *testing.T) {
+	request := conversionRequest()
+	request.Workflow.Id = ptr.To("recorded-workflow")
+	workflows := &conversionWorkflows{}
+	converter := &Converter{Workflows: workflows, PortSettings: &conversionSettings{}}
+	result, err := converter.Reconcile(context.Background(), request)
+	require.NoError(t, err)
+	require.Equal(t, "recorded-workflow", result.WorkflowID)
+	require.Equal(t, "recorded-workflow", *workflows.current.Id)
+	_, err = converter.Reconcile(context.Background(), request)
+	require.NoError(t, err)
+	require.Len(t, workflows.puts, 1)
+}
+
+func TestDefaultedWorkflowRequiresMatchingPlanPayload(t *testing.T) {
+	request := conversionRequest()
+	request.DVCID = "dvc-1"
+	request.Workflow.Id = ptr.To("recorded")
+	request.Workflow.DvpgSpec[0].SubnetConfig = nil
+	request.Workflow.DvpgSpec[0].DistributedVlanConnectionConfig = nil
+	resource := func(kind, path string) *data.StructValue {
+		return data.NewStructValue(kind, map[string]data.DataValue{"resource_type": data.NewStringValue(kind), "path": data.NewStringValue(path)})
+	}
+	subnet := resource("VpcSubnet", request.SubnetPath)
+	dvc := resource("DistributedVlanConnection", "/infra/distributed-vlan-connections/dvc-1")
+	root := &model.OrgRoot{Children: []*data.StructValue{subnet, dvc}}
+	require.NoError(t, request.checkReviewedPlan(root))
+	require.Error(t, request.checkReviewedPlan(&model.OrgRoot{Children: []*data.StructValue{subnet}}))
+	require.Error(t, request.checkReviewedPlan(&model.OrgRoot{Children: []*data.StructValue{subnet, dvc, dvc}}))
+	workflow := &conversionWorkflows{}
+	_, err := (&Converter{Workflows: workflow, PortSettings: &conversionSettings{}}).Reconcile(context.Background(), request)
+	require.ErrorContains(t, err, "reviewed PLAN workflow recorded is missing")
+	require.Empty(t, workflow.puts)
 }

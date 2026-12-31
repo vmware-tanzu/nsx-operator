@@ -189,7 +189,8 @@ func (client *Client) WaitForCompletion(ctx context.Context, workflowID, expecte
 	if err := ctx.Err(); err != nil {
 		return model.DvpgToSubnetWorkflow{}, err
 	}
-	if !validPolicyPath(expectedVPCPath) {
+	sourceOnlyValidation := expectedState == DesiredStateValidation && expectedVPCPath == ""
+	if !sourceOnlyValidation && !validPolicyPath(expectedVPCPath) {
 		return model.DvpgToSubnetWorkflow{}, fmt.Errorf("expected target VPC path %q is invalid", expectedVPCPath)
 	}
 	switch expectedState {
@@ -208,8 +209,14 @@ func (client *Client) WaitForCompletion(ctx context.Context, workflowID, expecte
 		if err != nil {
 			return workflowStatus, err
 		}
-		if err := ValidateTargetScope(workflowStatus, expectedVPCPath); err != nil {
-			return workflowStatus, err
+		var scopeErr error
+		if sourceOnlyValidation {
+			scopeErr = ValidateSourceOnlyScope(workflowStatus)
+		} else {
+			scopeErr = ValidateTargetScope(workflowStatus, expectedVPCPath)
+		}
+		if scopeErr != nil {
+			return workflowStatus, scopeErr
 		}
 		complete, err := PhaseComplete(workflowStatus, expectedState)
 		if err != nil || complete {
@@ -221,6 +228,23 @@ func (client *Client) WaitForCompletion(ctx context.Context, workflowID, expecte
 		case <-ticker.C:
 		}
 	}
+}
+
+// ValidateSourceOnlyScope rejects an NSX response that binds validation to a
+// target VPC or reports objects created during conversion. The VALIDATION
+// request intentionally omits vpc_path because Evaluate does not prepare target
+// resources.
+func ValidateSourceOnlyScope(workflowStatus model.DvpgToSubnetWorkflow) error {
+	if vpcPath := ptr.Deref(workflowStatus.VpcPath, ""); vpcPath != "" {
+		return fmt.Errorf("NSX source-only validation workflow %q unexpectedly targets VPC %q", ptr.Deref(workflowStatus.Id, ""), vpcPath)
+	}
+	if workflowStatus.WorkflowState != nil && workflowStatus.WorkflowState.MigrationStatus != nil {
+		for _, resource := range workflowStatus.WorkflowState.MigrationStatus.NsxObject {
+			return fmt.Errorf("NSX source-only validation workflow %q unexpectedly reports converted %s object at %q",
+				ptr.Deref(workflowStatus.Id, ""), ptr.Deref(resource.ResourceType, "unknown"), ptr.Deref(resource.PolicyPath, ""))
+		}
+	}
+	return nil
 }
 
 // PhaseComplete checks one observation so a reconciler can requeue while NSX

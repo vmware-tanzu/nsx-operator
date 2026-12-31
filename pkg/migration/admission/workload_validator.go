@@ -42,7 +42,8 @@ const (
 // system namespaces with unresolved infrastructure Execute. Reads use the
 // direct API reader so protection is not based on a stale manager cache.
 type WorkloadCutoverValidator struct {
-	Reader client.Reader
+	Reader          client.Reader
+	ControllerUsers []string
 	// ExpectedVMUpdate resolves the VM state authorized by trusted migration
 	// state. Implementations receive object identity only, never the incoming
 	// object, so they cannot use the requested values as their own expectation.
@@ -111,7 +112,29 @@ func (v WorkloadCutoverValidator) Handle(ctx context.Context, req admission.Requ
 			return admission.Allowed("checkpoint-authorized controller workload update")
 		}
 	}
+	if protection.controllerMayChange && v.isConfiguredController(req.UserInfo.Username) &&
+		(req.Operation == admissionv1.Create || req.Operation == admissionv1.Delete) {
+		recoveryNamespace, err := isControlPlaneSystemNamespace(ctx, v.Reader, req.Namespace)
+		if err != nil {
+			return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("checking controller recovery namespace: %w", err))
+		}
+		if recoveryNamespace {
+			return admission.Allowed("configured controller may recover workloads in a system namespace")
+		}
+	}
 	return admission.Denied(fmt.Sprintf("%s mutation in namespace %q is blocked by unresolved migration transition %s", resource, req.Namespace, protection.name))
+}
+
+func (v WorkloadCutoverValidator) isConfiguredController(username string) bool {
+	if username == "" {
+		return false
+	}
+	for _, user := range v.ControllerUsers {
+		if user != "" && username == user {
+			return true
+		}
+	}
+	return false
 }
 
 // allowNetworkInterfaceUpdate authorizes a Net Operator update for the
@@ -316,7 +339,7 @@ func controlPlaneTransitionProtectsWorkloads(transition *api.ControlPlaneNetwork
 }
 
 func isControlPlaneSystemNamespace(ctx context.Context, reader client.Reader, namespace string) (bool, error) {
-	if namespace == "kube-system" {
+	if namespace == "kube-system" || namespace == "vmware-system-nsx" {
 		return true, nil
 	}
 	object := &corev1.Namespace{}

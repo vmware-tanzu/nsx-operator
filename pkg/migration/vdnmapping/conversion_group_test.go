@@ -215,3 +215,15 @@ func TestBatchPreparerRejectsConflictingDVPGTargetsBeforeSubmitting(t *testing.T
 	require.ErrorContains(t, err, "conflicting plans or published PortSettings")
 	require.Empty(t, workflows.puts)
 }
+
+func TestConversionGroupsPreserveRecordedWorkflowIDs(t *testing.T) {
+	a := batchRequest("dvportgroup-1", "dvs-1", "target", "a")
+	b := batchRequest("dvportgroup-2", "dvs-1", "target", "b")
+	a.Workflow.Id = ptr.To("recorded-a")
+	b.Workflow.Id = ptr.To("recorded-b")
+	members := map[string]batchDVPG{"a": {conversion: a}, "b": {conversion: b}}
+	require.Len(t, conversionGroups(members), 2)
+	b.Workflow.Id = ptr.To("recorded-a")
+	members["b"] = batchDVPG{conversion: b}
+	require.Len(t, conversionGroups(members), 1)
+}

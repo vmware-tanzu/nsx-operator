@@ -9,8 +9,12 @@ import (
 	"reflect"
 	"slices"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 )
 
 // StagedReservation identifies a reservation already correlated to its source
@@ -46,12 +50,14 @@ func CheckNamespaces(ctx context.Context, reader client.Reader, namespaces []str
 	}
 	blockers := slices.Clone(source.Issues)
 	inventory := Inventory{VIPAllocations: staging.VIPAllocations}
+	stagedSources := make(map[api.NamespacedName]struct{})
 	addWorkload := func(kind string, ref types.NamespacedName, uid types.UID, network SourceNetwork, portGroupID string, ips []string) {
 		staged, found := staging.Workloads[uid]
 		if !found {
 			blockers = append(blockers, Blocker{ref, "ReservationMissing"})
 			return
 		}
+		stagedSources[api.NamespacedName{Namespace: staged.Resource.Namespace, Name: staged.Resource.Name}] = struct{}{}
 		inventory.Workloads = append(inventory.Workloads, Workload{Reservation: staged.Resource, UID: staged.UID, Source: network, IPs: ips, PortGroupID: portGroupID,
 			owner: stagingSource{Kind: kind, Namespace: ref.Namespace, Name: ref.Name, UID: uid}})
 	}
@@ -67,6 +73,7 @@ func CheckNamespaces(ctx context.Context, reader client.Reader, namespaces []str
 			blockers = append(blockers, Blocker{vip.Service, "VIPAllocationMissing"})
 			continue
 		}
+		stagedSources[api.NamespacedName{Namespace: staged.Resource.Namespace, Name: staged.Resource.Name}] = struct{}{}
 		inventory.VIPs = append(inventory.VIPs, VIP{Allocation: staged.Resource, UID: staged.UID, Frontend: staged.Frontend, IP: vip.IP,
 			owner: stagingSource{Kind: "Service", Namespace: vip.Service.Namespace, Name: vip.Service.Name, UID: vip.UID, VIP: vip.IP}})
 	}
@@ -103,5 +110,52 @@ func CheckNamespaces(ctx context.Context, reader client.Reader, namespaces []str
 	if !reflect.DeepEqual(source, current) {
 		return []Blocker{{Reason: "SourceInventoryChanged"}}, nil
 	}
+	// A child transfer that already references one of this batch's staged
+	// sources is unresolved at the provider barrier. Namespace/name references
+	// alone do not prove that it belongs to the current Execute generation.
+	transitions := &unstructured.UnstructuredList{}
+	transitions.SetGroupVersionKind(api.GroupVersion.WithKind("NetworkResourceTransitionList"))
+	if err := reader.List(ctx, transitions); err != nil {
+		return nil, fmt.Errorf("listing NetworkResourceTransitions for the protected inventory barrier: %w", err)
+	}
+	for i := range transitions.Items {
+		item := &transitions.Items[i]
+		if !item.GetDeletionTimestamp().IsZero() {
+			continue
+		}
+		var child api.NetworkResourceTransition
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(item.Object, &child); err != nil {
+			return nil, fmt.Errorf("decoding NetworkResourceTransition %s/%s for the protected inventory barrier: %w", item.GetNamespace(), item.GetName(), err)
+		}
+		if transitionReferencesStagedSource(&child, stagedSources) {
+			return []Blocker{{Resource: types.NamespacedName{Namespace: item.GetNamespace(), Name: item.GetName()}, Reason: "NetworkResourceTransitionOverlapsProtectedInventory"}}, nil
+		}
+	}
 	return nil, nil
+}
+
+func transitionReferencesStagedSource(child *api.NetworkResourceTransition, sources map[api.NamespacedName]struct{}) bool {
+	if child == nil {
+		return false
+	}
+	contains := func(ref api.NamespacedName) bool {
+		_, found := sources[ref]
+		return found
+	}
+	for _, operation := range child.Spec.SubnetPortCutovers {
+		if contains(operation.SubnetIPReservation) {
+			return true
+		}
+	}
+	for _, operation := range child.Spec.SubnetPortReverts {
+		if contains(operation.SubnetIPReservation) {
+			return true
+		}
+	}
+	for _, operation := range child.Spec.IPAddressAllocationMoves {
+		if contains(operation.Source) || contains(operation.Target) {
+			return true
+		}
+	}
+	return false
 }

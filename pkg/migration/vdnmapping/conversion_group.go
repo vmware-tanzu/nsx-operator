@@ -44,7 +44,10 @@ func (c *Converter) reconcileGroup(ctx context.Context, scope types.UID, group [
 	for _, member := range group {
 		fmt.Fprintf(hash, "%q", *member.tag.Tag)
 	}
-	id := fmt.Sprintf("migration-dvpg-group-%x", hash.Sum(nil))
+	id := ptr.Deref(group[0].conversion.Workflow.Id, "")
+	if id == "" {
+		id = fmt.Sprintf("migration-dvpg-group-%x", hash.Sum(nil))
+	}
 	workflow, found, err := c.getWorkflow(ctx, id)
 	if err != nil {
 		return err
@@ -95,6 +98,11 @@ func (c *Converter) reconcileGroup(ctx context.Context, scope types.UID, group [
 		results[*member.tag.Tag] = ConversionResult{WorkflowID: id}
 	}
 	if !found {
+		for _, member := range selected {
+			if member.conversion.DVCID != "" {
+				return fmt.Errorf("reviewed PLAN workflow %s is missing", id)
+			}
+		}
 		return c.putPlan(ctx, request)
 	}
 

@@ -103,7 +103,15 @@ func (o StagingObserver) Observe(ctx context.Context, namespaces []string) (Stag
 		if previous, exists := refs.VIPs[key]; exists {
 			return StagingReferences{}, fmt.Errorf("allocations %s and %s both identify Service %s VIP %s", previous.Resource, staged.Resource, key.Service, key.IP)
 		}
-		refs.VIPs[key] = StagedVIP{StagedReservation: staged, Frontend: o.Frontend}
+		frontend := o.Frontend
+		// Net Operator's staging allocation records the selected frontend block.
+		// The caller supplies the independently checkpointed shared LB VPC; the
+		// readiness check then verifies that NSX realized this exact block/IP in
+		// that VPC.
+		if frontend.IPBlock == "" {
+			frontend.IPBlock = obj.Spec.IPBlockName
+		}
+		refs.VIPs[key] = StagedVIP{StagedReservation: staged, Frontend: frontend}
 	}
 	return refs, nil
 }

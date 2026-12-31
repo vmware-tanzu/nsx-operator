@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/inspection"
 )
@@ -80,7 +81,7 @@ func (p Preparer) ReconcileBatch(ctx context.Context, transitionUID types.UID, p
 		}
 		linkedSettings := mappedPortSettings(existing)
 		for _, conversion := range plan.DVPGs {
-			dvc := *conversion.Workflow.DvpgSpec[0].DistributedVlanConnectionConfig.DistributedVlanConnectionId
+			dvc := conversion.dvcID()
 			if previous, ok := dvcBySubnet[conversion.SubnetPath]; ok && previous != dvc {
 				return nil, fmt.Errorf("target Subnet %s requires one DVC across the batch", conversion.SubnetPath)
 			}
@@ -173,7 +174,7 @@ func planMapping(plan VDNPlan) (Mapping, error) {
 		if err := conversion.validate(); err != nil {
 			return Mapping{}, err
 		}
-		id := *conversion.Workflow.DvpgSpec[0].DistributedVlanConnectionConfig.DistributedVlanConnectionId
+		id := conversion.dvcID()
 		if dvcID != "" && id != dvcID {
 			return Mapping{}, fmt.Errorf("VDN %s requires one DVC for the shared target Subnet", plan.SourceName)
 		}
@@ -184,13 +185,13 @@ func planMapping(plan VDNPlan) (Mapping, error) {
 }
 
 func sameConversion(a, b DVPGConversion) bool {
-	return a.SubnetPath == b.SubnetPath && *a.Workflow.VdsRef == *b.Workflow.VdsRef &&
+	return a.SubnetPath == b.SubnetPath && a.dvcID() == b.dvcID() && ptr.Deref(a.Workflow.Id, "") == ptr.Deref(b.Workflow.Id, "") && *a.Workflow.VdsRef == *b.Workflow.VdsRef &&
 		reflect.DeepEqual(a.Workflow.DvpgSpec[0], b.Workflow.DvpgSpec[0])
 }
 
 func conversionGroups(members map[string]batchDVPG) [][]batchDVPG {
 	type scope struct {
-		vcenter, vds, vpc string
+		vcenter, vds, vpc, workflowID string
 	}
 	countBySubnet := make(map[string]int)
 	for _, member := range members {
@@ -207,7 +208,7 @@ func conversionGroups(members map[string]batchDVPG) [][]batchDVPG {
 			groups = append(groups, []batchDVPG{member})
 			continue
 		}
-		key := scope{conversion.VCenterUUID, *conversion.Workflow.VdsRef, *conversion.Workflow.VpcPath}
+		key := scope{conversion.VCenterUUID, *conversion.Workflow.VdsRef, *conversion.Workflow.VpcPath, ptr.Deref(conversion.Workflow.Id, "")}
 		index, found := groupIndex[key]
 		if !found {
 			index = len(groups)

@@ -150,13 +150,25 @@ func TestNamespaceExecuteWaitsForReservationCoverageBeforeHandoff(t *testing.T) 
 	require.NoError(t, err)
 	require.Equal(t, 1, handoffs)
 	require.True(t, meta.IsStatusConditionTrue(batch.Status.Conditions, api.ConditionNetworkProviderTransitioned))
+	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(batch), batch))
+	coordinatorStage1 := prepareStageRequest().Stage1Transition
+	coordinatorStage1.Status.LoadBalancerVPCPath = state.Frontend.VPCPath
+	coordinatorStage1.Status.TargetNSXProjectPath = "/orgs/default/projects/default"
+	coordinatorStage1.Status.PrimaryVPCPath = testTenantVPC
+	coordinatorReq := Request{Stage: Namespaces, Object: batch, Action: api.ActionExecute, Generation: batch.Generation, Status: &batch.Status.TransitionStatus, Stage1Transition: coordinatorStage1}
+	ready, switched, err := (NamespaceProviderCoordinator{Handler: handler}).EnsureAndCheckProviders(ctx, coordinatorReq, batch)
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.Equal(t, batch.Spec.Namespaces, switched)
+	require.Equal(t, 1, handoffs, "the provider gate must not dispatch cutover")
 
 	state.Targets[tenant.ns.Name] = NamespaceVPCTarget{
 		VPC:           testTenantVPC,
 		SharedSubnets: []NamespaceSharedSubnet{{Name: "different", Path: testTenantVPC + "/subnets/different"}},
 	}
 	_, err = reconcile()
-	require.ErrorContains(t, err, "differs from the approved target")
+	require.NoError(t, err)
+	require.Equal(t, api.ActionStateFailed, batch.Status.ActionState)
 	require.True(t, meta.IsStatusConditionFalse(batch.Status.Conditions, api.ConditionNetworkProviderTransitioned))
 	require.Len(t, written, 2)
 	require.Equal(t, 1, handoffs)
@@ -261,8 +273,7 @@ func TestNamespaceExecuteReadErrors(t *testing.T) {
 			require.NotNil(t, condition)
 			require.Equal(t, tc.wantReason, condition.Reason)
 			if apierrors.IsForbidden(tc.staging) {
-				require.ErrorContains(t, err, "build/yaml/migration/rbac-staging")
-				require.True(t, apierrors.IsForbidden(err))
+				require.NoError(t, err)
 				require.Equal(t, api.ActionStateFailed, status.ActionState)
 				return
 			}

@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
+	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -48,7 +50,9 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 	var status *api.TransitionStatus
 	var currentUID types.UID
 	isNamespace := false
+	hasCurrentEvaluationPreview := false
 	hasAcceptedSNATAllocation := false
+	hasWorkflowCleanupFinalizer := false
 	rollbackComplete := false
 	var namespaceNames []string
 	switch req.Resource.Resource {
@@ -70,14 +74,22 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 		}
 		oldAction, newAction, oldGeneration, currentUID = oldObj.Spec.Action, newObj.Spec.Action, oldObj.Generation, oldObj.UID
 		namespaceNames = newObj.Spec.Namespaces
+		hasWorkflowCleanupFinalizer = slices.Contains(oldObj.Finalizers, api.NamespaceWorkflowCleanupFinalizer)
 		if oldObj.Status != nil {
 			status = &oldObj.Status.TransitionStatus
 			rollbackComplete = oldObj.Status.RollbackComplete
+			hasCurrentEvaluationPreview = oldObj.Status.EvaluationPreview != nil &&
+				oldObj.Status.EvaluationPreview.Generation == oldGeneration &&
+				oldObj.Status.EvaluationPreview.ReviewRevision > 0 &&
+				!oldObj.Status.EvaluationPreview.ReviewRequired
 		}
 	default:
 		return admission.Errored(http.StatusBadRequest, fmt.Errorf("unexpected migration resource %q", req.Resource.Resource))
 	}
 	if req.Operation == admissionv1.Delete {
+		if isNamespace && status != nil && len(status.NSXWorkflows) != 0 && !hasWorkflowCleanupFinalizer {
+			return admission.Denied("Namespace transition cleanup finalizer is not installed yet; retry deletion after the controller reconciles")
+		}
 		if status == nil || status.LastAction == "" {
 			if oldAction == api.ActionExecute || oldAction == api.ActionRollback || oldAction == api.ActionCommit || oldAction == api.ActionFinalize {
 				return admission.Denied("Resolve the requested migration action before deleting the transition")
@@ -126,6 +138,13 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 			if v.Reader == nil {
 				return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("namespace lifecycle reader is not configured"))
 			}
+			if err := validateNamespaceTransitionNamespaces(ctx, v.Reader, namespaceNames); err != nil {
+				var forbidden *systemNamespaceInBatchError
+				if errors.As(err, &forbidden) {
+					return admission.Denied(err.Error())
+				}
+				return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("validating NamespaceNetworkTransition namespaces: %w", err))
+			}
 			if response := validateNamespaceMembers(ctx, v.Reader, namespaceNames); response != nil {
 				return *response
 			}
@@ -154,6 +173,9 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 		if !currentSuccessfulCheckpoint(status, oldGeneration, api.ActionEvaluate) || status.ObservedGeneration != oldGeneration || len(status.RequiredInputs) != 0 {
 			return admission.Denied("Complete Evaluate successfully for the current inputs before requesting Execute")
 		}
+		if isNamespace && !hasCurrentEvaluationPreview {
+			return admission.Denied("Complete a current Evaluate that publishes status.evaluationPreview before requesting Execute")
+		}
 		if v.Reader == nil {
 			return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("migration Execute exclusivity reader is not configured"))
 		}
@@ -162,6 +184,13 @@ func (v TransitionValidator) Handle(ctx context.Context, req admission.Request) 
 		}
 		if isNamespace {
 			if len(namespaceNames) != 0 {
+				if err := validateNamespaceTransitionNamespaces(ctx, v.Reader, namespaceNames); err != nil {
+					var forbidden *systemNamespaceInBatchError
+					if errors.As(err, &forbidden) {
+						return admission.Denied(err.Error())
+					}
+					return admission.Errored(http.StatusServiceUnavailable, fmt.Errorf("validating NamespaceNetworkTransition namespaces: %w", err))
+				}
 				if response := validateNamespaceMembers(ctx, v.Reader, namespaceNames); response != nil {
 					return *response
 				}
@@ -249,6 +278,35 @@ func stageOneComplete(ctx context.Context, reader client.Reader) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+type systemNamespaceInBatchError struct{ namespace string }
+
+func (e *systemNamespaceInBatchError) Error() string {
+	return fmt.Sprintf("system namespace %q cannot be included in NamespaceNetworkTransition.spec.namespaces", e.namespace)
+}
+
+func validateNamespaceTransitionNamespaces(ctx context.Context, reader client.Reader, namespaceNames []string) error {
+	if reader == nil {
+		return fmt.Errorf("namespace reader is not configured")
+	}
+	for _, namespace := range namespaceNames {
+		isSystem, err := isSystemNamespaceInTransitionBatch(ctx, reader, namespace)
+		if err != nil {
+			return fmt.Errorf("checking namespace %q: %w", namespace, err)
+		}
+		if isSystem {
+			return &systemNamespaceInBatchError{namespace: namespace}
+		}
+	}
+	return nil
+}
+
+func isSystemNamespaceInTransitionBatch(ctx context.Context, reader client.Reader, namespace string) (bool, error) {
+	if strings.HasPrefix(namespace, "vmware-system-") {
+		return true, nil
+	}
+	return isControlPlaneSystemNamespace(ctx, reader, namespace)
 }
 
 func findConflictingExecute(ctx context.Context, reader client.Reader, currentUID types.UID) (string, error) {

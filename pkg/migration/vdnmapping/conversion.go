@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	vapierrors "github.com/vmware/vsphere-automation-sdk-go/lib/vapi/std/errors"
+	"github.com/vmware/vsphere-automation-sdk-go/runtime/data"
 	"github.com/vmware/vsphere-automation-sdk-go/services/nsxt/model"
 	"k8s.io/utils/ptr"
 
@@ -37,7 +38,9 @@ type DVPGConversion struct {
 	VCenterUUID string
 	PortGroupID string
 	SubnetPath  string
-	Workflow    model.DvpgToSubnetWorkflow
+	// DVCID is the reviewed target identity when NSX PLAN used default configuration.
+	DVCID    string
+	Workflow model.DvpgToSubnetWorkflow
 }
 
 type ConversionResult struct {
@@ -88,7 +91,10 @@ func (c *Converter) reconcileSingle(ctx context.Context, conversion DVPGConversi
 	if err != nil {
 		return ConversionResult{}, err
 	}
-	id := fmt.Sprintf("migration-dvpg-%x", sha256.Sum256([]byte(*tag.Tag)))
+	id := ptr.Deref(conversion.Workflow.Id, "")
+	if id == "" {
+		id = fmt.Sprintf("migration-dvpg-%x", sha256.Sum256([]byte(*tag.Tag)))
+	}
 	workflow, found, err := c.getWorkflow(ctx, id)
 	if err != nil {
 		return ConversionResult{}, err
@@ -99,21 +105,29 @@ func (c *Converter) reconcileSingle(ctx context.Context, conversion DVPGConversi
 		if err := conversion.checkWorkflow(workflow); err != nil {
 			return result, err
 		}
+	} else if taggedPath != "" {
+		// The exact physical DVPG tag and live Subnet/DVC checks allow a new
+		// transition to adopt an existing setting without its old workflow.
+		return c.confirmSetting(ctx, conversion, tag, result, taggedPath, false)
 	} else if linkedPath != "" {
 		// A committed conversion can outlive its workflow. A published link
 		// gives us the exact path to verify even when the search index lags.
 		return c.confirmSetting(ctx, conversion, tag, result, linkedPath, false)
-	} else if taggedPath != "" {
-		return result, fmt.Errorf("tagged PortSetting %q for DVPG %s has no conversion workflow or published mapping", taggedPath, conversion.PortGroupID)
 	} else if !create {
 		return result, errUnconvertedDVPG
 	}
 
+	if found && taggedPath != "" && ptr.Deref(workflow.DesiredState, "") == nsxworkflow.DesiredStatePlan {
+		return c.confirmSetting(ctx, conversion, tag, result, taggedPath, false)
+	}
 	result.WorkflowID = id
 	request := conversion.Workflow
 	request.Id = &id
 	request.AutoCommit = ptr.To(false)
 	if !found {
+		if conversion.DVCID != "" {
+			return result, fmt.Errorf("reviewed PLAN workflow %s is missing", id)
+		}
 		return result, c.putPlan(ctx, request)
 	}
 	objects, err := c.advanceWorkflow(ctx, request, workflow, linkedPath != "" || taggedPath != "")
@@ -220,11 +234,20 @@ func (conversion DVPGConversion) validate() error {
 	managerID, switchID, hasManager := strings.Cut(ptr.Deref(conversion.Workflow.VdsRef, ""), ":")
 	if ptr.Deref(conversion.Workflow.VpcPath, "") != vpcPath || !hasManager || !dvpgIDPattern.MatchString(managerID) ||
 		!dvpgIDPattern.MatchString(switchID) || ptr.Deref(dvpg.DvpgRef, "") != managerID+":"+conversion.PortGroupID ||
-		dvpg.SubnetConfig == nil || ptr.Deref(dvpg.SubnetConfig.SubnetId, "") != subnetID ||
-		dvpg.DistributedVlanConnectionConfig == nil || ptr.Deref(dvpg.DistributedVlanConnectionConfig.DistributedVlanConnectionId, "") == "" {
+		(dvpg.SubnetConfig != nil && ptr.Deref(dvpg.SubnetConfig.SubnetId, "") != subnetID) ||
+		(dvpg.SubnetConfig == nil && conversion.DVCID == "") || conversion.dvcID() == "" ||
+		(conversion.DVCID != "" && conversion.DVCID != conversion.dvcID()) {
 		return fmt.Errorf("DVPG conversion requires compatible DVPG, VDS, Subnet, and DVC identities")
 	}
 	return nil
+}
+
+func (conversion DVPGConversion) dvcID() string {
+	config := conversion.Workflow.DvpgSpec[0].DistributedVlanConnectionConfig
+	if config == nil {
+		return conversion.DVCID
+	}
+	return ptr.Deref(config.DistributedVlanConnectionId, "")
 }
 
 func (conversion DVPGConversion) checkWorkflow(workflow model.DvpgToSubnetWorkflow) error {
@@ -245,6 +268,11 @@ func (conversion DVPGConversion) checkWorkflowMember(workflow model.DvpgToSubnet
 		ptr.Deref(spec.DvpgRef, "") != *conversion.Workflow.DvpgSpec[0].DvpgRef {
 		return fmt.Errorf("existing workflow targets a different physical DVPG")
 	}
+	if conversion.DVCID != "" && (spec.SubnetConfig == nil || spec.DistributedVlanConnectionConfig == nil) {
+		if err := conversion.checkReviewedPlan(workflow.ConversionPayload); err != nil {
+			return err
+		}
+	}
 	workflow.DvpgSpec = []model.DvpgToSubnetDvpgSpec{spec}
 	actual := conversion
 	actual.Workflow = workflow
@@ -254,13 +282,69 @@ func (conversion DVPGConversion) checkWorkflowMember(workflow model.DvpgToSubnet
 	got, want := workflow.DvpgSpec[0], conversion.Workflow.DvpgSpec[0]
 	gotDVC, wantDVC := got.DistributedVlanConnectionConfig, want.DistributedVlanConnectionConfig
 	gotSubnet, wantSubnet := got.SubnetConfig, want.SubnetConfig
-	if *gotDVC.DistributedVlanConnectionId != *wantDVC.DistributedVlanConnectionId ||
-		!matchesRequested(wantDVC.SubnetExtensionConnection, gotDVC.SubnetExtensionConnection) ||
-		!matchesRequested(wantSubnet.AccessMode, gotSubnet.AccessMode) ||
-		!matchesRequested(wantSubnet.ConnectivityState, gotSubnet.ConnectivityState) ||
-		(len(wantDVC.GatewayAddresses) != 0 && !slices.Equal(wantDVC.GatewayAddresses, gotDVC.GatewayAddresses)) ||
-		(len(wantSubnet.AssociatedIpBlockPaths) != 0 && !slices.Equal(wantSubnet.AssociatedIpBlockPaths, gotSubnet.AssociatedIpBlockPaths)) {
+	if (wantDVC == nil) != (gotDVC == nil) || (wantSubnet == nil) != (gotSubnet == nil) ||
+		(wantDVC != nil && (*gotDVC.DistributedVlanConnectionId != *wantDVC.DistributedVlanConnectionId ||
+			!matchesRequested(wantDVC.SubnetExtensionConnection, gotDVC.SubnetExtensionConnection) ||
+			(len(wantDVC.GatewayAddresses) != 0 && !slices.Equal(wantDVC.GatewayAddresses, gotDVC.GatewayAddresses)))) ||
+		(wantSubnet != nil && (!matchesRequested(wantSubnet.AccessMode, gotSubnet.AccessMode) ||
+			!matchesRequested(wantSubnet.ConnectivityState, gotSubnet.ConnectivityState) ||
+			(len(wantSubnet.AssociatedIpBlockPaths) != 0 && !slices.Equal(wantSubnet.AssociatedIpBlockPaths, gotSubnet.AssociatedIpBlockPaths)))) {
 		return fmt.Errorf("existing workflow has a different target subnet or DVC configuration")
+	}
+	return nil
+}
+
+// checkReviewedPlan ties defaulted NSX parameters to the approved payload.
+func (conversion DVPGConversion) checkReviewedPlan(root *model.OrgRoot) error {
+	if root == nil {
+		return fmt.Errorf("reviewed workflow has no PLAN payload")
+	}
+	expected := map[string]string{"VpcSubnet": conversion.SubnetPath, "DistributedVlanConnection": "/infra/distributed-vlan-connections/" + conversion.DVCID}
+	counts := map[string]int{}
+	var walk func(data.DataValue) error
+	walk = func(value data.DataValue) error {
+		switch v := value.(type) {
+		case *data.StructValue:
+			fields := v.Fields()
+			typ, _ := fields["resource_type"].(*data.StringValue)
+			kind := v.Name()
+			if typ != nil && typ.Value() != "" {
+				kind = typ.Value()
+			}
+			if path, ok := expected[kind]; ok {
+				actual, _ := fields["path"].(*data.StringValue)
+				if actual == nil || actual.Value() != path {
+					return fmt.Errorf("workflow PLAN contains an unexpected %s path", kind)
+				}
+				counts[kind]++
+			}
+			for _, child := range fields {
+				if err := walk(child); err != nil {
+					return err
+				}
+			}
+		case *data.ListValue:
+			for _, child := range v.List() {
+				if err := walk(child); err != nil {
+					return err
+				}
+			}
+		case *data.OptionalValue:
+			if v.IsSet() {
+				return walk(v.Value())
+			}
+		}
+		return nil
+	}
+	for _, child := range root.Children {
+		if err := walk(child); err != nil {
+			return err
+		}
+	}
+	for kind := range expected {
+		if counts[kind] != 1 {
+			return fmt.Errorf("workflow PLAN does not uniquely identify reviewed %s", kind)
+		}
 	}
 	return nil
 }
@@ -296,7 +380,7 @@ func isPortSettingChild(path, subnet string) bool {
 }
 
 func (c *Converter) confirmSetting(ctx context.Context, conversion DVPGConversion, tag model.Tag, result ConversionResult, path string, write bool) (ConversionResult, error) {
-	dvc := *conversion.Workflow.DvpgSpec[0].DistributedVlanConnectionConfig.DistributedVlanConnectionId
+	dvc := conversion.dvcID()
 	confirmed, err := c.PortSettings.EnsureTag(ctx, path, dvc, tag, write)
 	if err == nil && confirmed {
 		result.PortSettingPath = path

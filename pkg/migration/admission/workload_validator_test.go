@@ -81,6 +81,44 @@ func TestWorkloadCutoverProtection(t *testing.T) {
 	})
 }
 
+func TestConfiguredControllerSystemWorkloadRecovery(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, api.AddToScheme(scheme))
+	identity := NetOperatorControllerUser
+	for _, namespace := range []string{"kube-system", "vmware-system-nsx"} {
+		var transition client.Object
+		if namespace == "kube-system" {
+			transition = &api.NamespaceNetworkTransition{
+				ObjectMeta: metav1.ObjectMeta{Name: "batch", Generation: 2},
+				Spec:       api.NamespaceNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}, Namespaces: []string{namespace}},
+				Status:     &api.NamespaceNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ObservedGeneration: 2, ActionGeneration: 2}},
+			}
+		} else {
+			transition = &api.ControlPlaneNetworkTransition{
+				ObjectMeta: metav1.ObjectMeta{Name: api.ControlPlaneNetworkTransitionName, Generation: 2},
+				Spec:       api.ControlPlaneNetworkTransitionSpec{TransitionSpec: api.TransitionSpec{Action: api.ActionExecute}},
+				Status:     &api.ControlPlaneNetworkTransitionStatus{TransitionStatus: api.TransitionStatus{LastAction: api.ActionExecute, ActionState: api.ActionStateRunning, ObservedGeneration: 2, ActionGeneration: 2}},
+			}
+		}
+		validator := WorkloadCutoverValidator{
+			Reader:          fake.NewClientBuilder().WithScheme(scheme).WithObjects(transition).Build(),
+			ControllerUsers: []string{identity},
+		}
+		for _, operation := range []admissionv1.Operation{admissionv1.Create, admissionv1.Delete} {
+			request := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+				Namespace: namespace, Operation: operation,
+				Resource:  metav1.GroupVersionResource{Group: "vmoperator.vmware.com", Version: "v1", Resource: "virtualmachines"},
+				OldObject: runtime.RawExtension{Raw: []byte(`{"metadata":{"uid":"vm-uid"}}`)},
+				Object:    runtime.RawExtension{Raw: []byte(`{"metadata":{"name":"replacement"}}`)},
+			}}
+			request.UserInfo.Username = identity
+			require.True(t, validator.Handle(context.Background(), request).Allowed, "%s %s", namespace, operation)
+			request.UserInfo.Username = "ordinary-user"
+			require.False(t, validator.Handle(context.Background(), request).Allowed, "%s %s", namespace, operation)
+		}
+	}
+}
+
 func TestControlPlaneWorkloadProtection(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, api.AddToScheme(scheme))
@@ -109,13 +147,11 @@ func TestControlPlaneWorkloadProtection(t *testing.T) {
 
 	t.Run("protects VDS and VPC system namespaces from user writes", func(t *testing.T) {
 		validator := makeValidator(transition, systemNamespace, sharedVPCNamespace)
-		for _, namespace := range []string{"system", "system-vpc", "kube-system"} {
+		for _, namespace := range []string{"system", "system-vpc", "kube-system", "vmware-system-nsx"} {
 			require.False(t, validator.Handle(context.Background(), makeRequest(namespace, admissionv1.Update, "user", oldVM, updatedVM)).Allowed, namespace)
 			require.False(t, validator.Handle(context.Background(), makeRequest(namespace, admissionv1.Update, NetOperatorControllerUser, oldVM, updatedVM)).Allowed, namespace)
 			require.False(t, validator.Handle(context.Background(), makeRequest(namespace, admissionv1.Delete, NetOperatorControllerUser, oldVM, "")).Allowed, namespace)
 		}
-		require.True(t, validator.Handle(context.Background(), makeRequest("vmware-system-nsx", admissionv1.Update, "user", oldVM, updatedVM)).Allowed,
-			"the NSX operator namespace is not a control-plane system namespace by name alone")
 		require.True(t, validator.Handle(context.Background(), makeRequest("tenant", admissionv1.Update, "user", oldVM, updatedVM)).Allowed)
 	})
 
@@ -446,7 +482,7 @@ func TestWorkloadProtectionErrorAndNonSystemPaths(t *testing.T) {
 	reader := fake.NewClientBuilder().WithScheme(scheme).Build()
 	isControlPlaneNamespace, err := isControlPlaneSystemNamespace(ctx, reader, "vmware-system-nsx")
 	require.NoError(t, err)
-	require.False(t, isControlPlaneNamespace, "the NSX operator namespace is not a control-plane namespace by name alone")
+	require.True(t, isControlPlaneNamespace, "the NSX operator namespace is a protected control-plane system namespace")
 
 	t.Run("overlapping transition kinds fail closed", func(t *testing.T) {
 		namespaceTransition := &api.NamespaceNetworkTransition{

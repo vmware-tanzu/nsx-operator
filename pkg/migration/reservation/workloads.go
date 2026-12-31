@@ -48,6 +48,10 @@ func checkWorkloadCoverage(ctx context.Context, reader client.Reader, namespace 
 		if pod.Spec.HostNetwork || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 			continue
 		}
+		if !pod.DeletionTimestamp.IsZero() {
+			issue(&pod)
+			continue
+		}
 		ips := workloadIPs(owned[pod.UID])
 		covered := hasObservedIPv4(ips, pod.Status.PodIP)
 		for _, address := range pod.Status.PodIPs {
@@ -62,6 +66,10 @@ func checkWorkloadCoverage(ctx context.Context, reader client.Reader, namespace 
 		return fmt.Errorf("listing VirtualMachines in %s: %w", namespace, err)
 	}
 	for _, vm := range vms.Items {
+		if !vm.DeletionTimestamp.IsZero() || vm.Annotations["migration.vmoperator.vmware.com/in-transition"] == "true" {
+			issue(&vm)
+			continue
+		}
 		nics := owned[vm.UID]
 		if !vmInterfacesCovered(&vm, nics) {
 			issue(&vm)

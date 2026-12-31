@@ -38,10 +38,10 @@ type Preparer interface {
 	PrepareIPBlock(context.Context, FabricPreparationRequest) (bool, error)
 }
 
-// CoordinatorCheckpointStore persists the selected TGW, profile and VPC IDs
-// before the first fabric write. PreparationCheckpointStore satisfies this
-// interface. A transition-status-backed implementation is still needed to
-// connect this contract to the production reconciler.
+// CoordinatorCheckpointStore optionally persists selected identities and
+// resource provenance. Production may omit it when target IDs come from the
+// persisted migration plan or stable generated identities and NSX created-for
+// tags provide resource provenance. A supplied store must enforce CAS.
 type CoordinatorCheckpointStore interface {
 	Load(context.Context, CheckpointKey) (PreparationCheckpoint, string, bool, error)
 	Save(context.Context, PreparationCheckpoint, string) (string, error)
@@ -64,6 +64,7 @@ type PreparationCoordinator struct {
 type PreparationOptions struct {
 	TransitionUID    string
 	ActionGeneration int64
+	ComputeManagerID string
 	ProjectPath      string
 	NamespaceUID     string
 	VPCPurpose       VPCPurpose
@@ -110,7 +111,8 @@ func (coordinator PreparationCoordinator) InspectAndPrepareNamespaces(
 }
 
 // PrepareInspected shares IP block plans among VDNs that consume the same
-// source DVPG, while reusing checkpointed fabric identities per target span.
+// source DVPG. It reuses exact target-plan identities when available and
+// otherwise resolves deterministic names against complete live NSX inventory.
 // Callers must not construct network facts from source inventory.
 func (coordinator PreparationCoordinator) PrepareInspected(ctx context.Context, inspected inspection.Result, options PreparationOptions) (InspectedPreparation, error) {
 	result := InspectedPreparation{Inspection: inspected}
@@ -120,8 +122,8 @@ func (coordinator PreparationCoordinator) PrepareInspected(ctx context.Context, 
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	if coordinator.Resolver == nil || coordinator.Preparer == nil || coordinator.Checkpoints == nil {
-		return result, fmt.Errorf("fabric resolver, preparer and checkpoint store are required")
+	if coordinator.Resolver == nil || coordinator.Preparer == nil {
+		return result, fmt.Errorf("fabric resolver and preparer are required")
 	}
 	if options.TransitionUID == "" || options.ActionGeneration < 1 || options.ProjectPath == "" {
 		return result, fmt.Errorf("transition UID, action generation and NSX project path are required")
@@ -186,6 +188,7 @@ func (coordinator PreparationCoordinator) PrepareInspected(ctx context.Context, 
 		groupRequest := FabricPreparationRequest{
 			ProjectPath:       options.ProjectPath,
 			Identity:          groupIdentity,
+			CreatedFor:        options.TransitionUID,
 			NamespaceUID:      options.NamespaceUID,
 			VPCPurpose:        options.VPCPurpose,
 			Zones:             sourceZones(first),
@@ -194,28 +197,32 @@ func (coordinator PreparationCoordinator) PrepareInspected(ctx context.Context, 
 			VPCID:             vpcID,
 			ProfileIPBlockIDs: groupBlockIDs,
 		}
+		groupRequest.SourceVDSKey, err = sourceVDSKey(options, groupNetworks)
+		if err != nil {
+			return result, err
+		}
 		// Groups that explicitly target the same VPC must derive the same
 		// fallback profile before either group has written to NSX.
 		if vpcID != "" {
 			groupRequest.Identity = stableIdentity("vpc-fabric", options.ProjectPath, vpcID)
 		}
 		checkpointKey := CheckpointKey{TransitionUID: options.TransitionUID, ActionGeneration: options.ActionGeneration, Identity: groupIdentity}
-		checkpoint, revision, found, err := coordinator.Checkpoints.Load(ctx, checkpointKey)
-		if err != nil {
-			return result, fmt.Errorf("load fabric identity checkpoint for topology %s: %w", groupIdentity, err)
-		}
 		var identities FrozenIdentities
+		found := false
+		var checkpoint PreparationCheckpoint
+		var revision string
+		if coordinator.Checkpoints != nil {
+			checkpoint, revision, found, err = coordinator.Checkpoints.Load(ctx, checkpointKey)
+			if err != nil {
+				return result, fmt.Errorf("load fabric identity checkpoint for topology %s: %w", groupIdentity, err)
+			}
+		}
 		if found {
 			if checkpoint.Key != checkpointKey || checkpoint.PlanDigest != planDigest || checkpoint.Identities == nil || checkpoint.Identities.TGWID == "" || checkpoint.Identities.ProfileID == "" || checkpoint.Identities.VPCID == "" {
 				return result, fmt.Errorf("fabric identity checkpoint for topology %s is incomplete or inconsistent", groupIdentity)
 			}
 			identities = *checkpoint.Identities
 		} else {
-			for _, network := range groupNetworks {
-				if network.Target.Pending {
-					return result, nil
-				}
-			}
 			identities, err = coordinator.Resolver.ResolveIdentities(ctx, groupRequest)
 			if err != nil {
 				return result, fmt.Errorf("resolve fabric identities for topology %s: %w", groupIdentity, err)
@@ -227,7 +234,7 @@ func (coordinator PreparationCoordinator) PrepareInspected(ctx context.Context, 
 		if previous, ok := sharedVPCIdentities[identities.VPCID]; ok && previous != identities {
 			return result, fmt.Errorf("VPC %s has conflicting checkpointed fabric identities", identities.VPCID)
 		}
-		if !found {
+		if !found && coordinator.Checkpoints != nil {
 			checkpoint = PreparationCheckpoint{Key: checkpointKey, PlanDigest: planDigest, Identities: &identities}
 			if _, err := coordinator.Checkpoints.Save(ctx, checkpoint, revision); err != nil {
 				return result, fmt.Errorf("persist fabric identity checkpoint for topology %s: %w", groupIdentity, err)
@@ -341,13 +348,15 @@ func (coordinator PreparationCoordinator) PrepareInspected(ctx context.Context, 
 	}
 
 	for _, plan := range plans {
-		ctx := context.WithValue(ctx, checkpointContextKey{}, checkpointContext{store: coordinator.Checkpoints, key: plan.checkpointKey})
+		if coordinator.Checkpoints != nil {
+			ctx = context.WithValue(ctx, checkpointContextKey{}, checkpointContext{store: coordinator.Checkpoints, key: plan.checkpointKey})
+		}
 		groupNetworks := plan.networks
 		identities := plan.identity
 		groupBlockIDs := plan.blockIDs
 		for _, block := range plan.blocks {
 			request := block.request
-			request.ProjectPath, request.NamespaceUID, request.VPCPurpose = options.ProjectPath, options.NamespaceUID, options.VPCPurpose
+			request.ProjectPath, request.CreatedFor, request.NamespaceUID, request.VPCPurpose = options.ProjectPath, options.TransitionUID, options.NamespaceUID, options.VPCPurpose
 			request.Identity = stableIdentity("dvpg-block", options.TransitionUID, fmt.Sprint(options.ActionGeneration), block.key)
 			request.Frozen = &identities
 			request.TGWID, request.VPCID = identities.TGWID, identities.VPCID
@@ -357,6 +366,10 @@ func (coordinator PreparationCoordinator) PrepareInspected(ctx context.Context, 
 				return result, fmt.Errorf("prepare shared IP block %s: %w", block.id, err)
 			}
 			if !blockReady {
+				if coordinator.Checkpoints == nil {
+					result.Networks = append(result.Networks, NetworkPreparation{VDNName: block.consumers[0], Request: request, Result: Result{State: PreparationPending, Pending: &ResourceRef{Kind: IPBlock, Path: "/infra/ip-blocks/" + block.id}}})
+					return result, nil
+				}
 				cp, _, _, loadErr := coordinator.Checkpoints.Load(ctx, plan.checkpointKey)
 				if loadErr != nil {
 					return result, fmt.Errorf("load fabric resource provenance: %w", loadErr)
@@ -381,6 +394,7 @@ func (coordinator PreparationCoordinator) PrepareInspected(ctx context.Context, 
 			request.IPBlockAllowedIPs = append([]IPRange(nil), block.request.IPBlockAllowedIPs...)
 			request.IPBlockExcludedIPs = append([]IPRange(nil), block.request.IPBlockExcludedIPs...)
 			request.IPBlockReservationsComplete = options.ReservationsComplete
+			request.CreatedFor = options.TransitionUID
 			request.VDS = sortedUnique(sharedVDS[identities.TGWID])
 			requests = append(requests, request)
 		}
@@ -391,12 +405,14 @@ func (coordinator PreparationCoordinator) PrepareInspected(ctx context.Context, 
 			if err != nil {
 				return result, fmt.Errorf("prepare fabric for VDN %s: %w", network.Source.VDNName, err)
 			}
-			cp, _, found, loadErr := coordinator.Checkpoints.Load(ctx, plan.checkpointKey)
-			if loadErr != nil {
-				return result, fmt.Errorf("load fabric resource provenance: %w", loadErr)
-			}
-			if found {
-				prepared.Resources = append([]ResourceCheckpoint(nil), cp.Resources...)
+			if coordinator.Checkpoints != nil {
+				cp, _, found, loadErr := coordinator.Checkpoints.Load(ctx, plan.checkpointKey)
+				if loadErr != nil {
+					return result, fmt.Errorf("load fabric resource provenance: %w", loadErr)
+				}
+				if found {
+					prepared.Resources = append([]ResourceCheckpoint(nil), cp.Resources...)
+				}
 			}
 			result.Networks = append(result.Networks, NetworkPreparation{VDNName: network.Source.VDNName, Request: request, Result: prepared})
 			if !prepared.Ready {
@@ -423,6 +439,8 @@ func buildNetworkRequest(network inspection.Network, options PreparationOptions,
 	return FabricPreparationRequest{
 		ProjectPath:  options.ProjectPath,
 		Identity:     networkIdentity,
+		CreatedFor:   options.TransitionUID,
+		SourceVDSKey: sourceVDSKeyForNetwork(options, network),
 		NamespaceUID: options.NamespaceUID,
 		VPCPurpose:   options.VPCPurpose,
 		Frozen:       &identities,
@@ -439,6 +457,42 @@ func buildNetworkRequest(network inspection.Network, options PreparationOptions,
 		IPBlockReservationsComplete: options.ReservationsComplete,
 		IPBlockSubnetExclusive:      options.SubnetExclusive,
 	}, nil
+}
+
+func sourceVDSKey(options PreparationOptions, networks []inspection.Network) (string, error) {
+	if options.ComputeManagerID == "" || len(networks) == 0 {
+		return "", fmt.Errorf("compute manager and source VDS topology are required")
+	}
+	var key string
+	for _, network := range networks {
+		candidate := sourceVDSKeyForNetwork(options, network)
+		if candidate == "" {
+			return "", fmt.Errorf("VDN %s has no stable source VDS identity", network.Source.VDNName)
+		}
+		if key != "" && candidate != key {
+			return "", fmt.Errorf("VDNs sharing a target VPC have different source VDS identities")
+		}
+		key = candidate
+	}
+	return key, nil
+}
+
+func sourceVDSKeyForNetwork(options PreparationOptions, network inspection.Network) string {
+	if options.ComputeManagerID == "" || len(network.Source.Topologies) == 0 {
+		return ""
+	}
+	switchID := network.Source.Topologies[0].SwitchID
+	if switchID == "" {
+		return ""
+	}
+	for _, topology := range network.Source.Topologies[1:] {
+		if topology.SwitchID != switchID {
+			return ""
+		}
+	}
+	vdsRef := options.ComputeManagerID + ":" + switchID
+	digest := sha256.Sum256([]byte(options.ProjectPath + "\x00" + vdsRef))
+	return hex.EncodeToString(digest[:])
 }
 
 func validateGroupTargetIdentity(networks []inspection.Network) (string, string, error) {
