@@ -15,6 +15,11 @@ import (
 	api "github.com/vmware-tanzu/nsx-operator/pkg/apis/migration/v1alpha1"
 )
 
+// WorkflowDeleter removes a workflow by its persisted identity.
+type WorkflowDeleter interface {
+	DeleteWorkflow(context.Context, string) error
+}
+
 // WorkflowCleanup checks and removes NSX conversion workflows by their persisted identity.
 type WorkflowCleanup interface {
 	// CheckWorkflowForCommit returns false without error only when the workflow is absent.

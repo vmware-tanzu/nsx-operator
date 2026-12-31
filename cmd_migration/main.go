@@ -33,6 +33,7 @@ import (
 	migrationadmission "github.com/vmware-tanzu/nsx-operator/pkg/migration/admission"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/identity"
 	"github.com/vmware-tanzu/nsx-operator/pkg/migration/infrastructure"
+	migrationservice "github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/migration"
 	pkgutil "github.com/vmware-tanzu/nsx-operator/pkg/util"
 )
 
@@ -90,6 +91,7 @@ func run() error {
 	ctx := ctrl.SetupSignalHandler()
 	var clientsMu sync.Mutex
 	var migrationClients *identity.AuthenticatedClients
+	sharedNSX := migrationservice.NewService()
 	defer func() {
 		clientsMu.Lock()
 		defer clientsMu.Unlock()
@@ -118,7 +120,11 @@ func run() error {
 		}
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		migrationClients, err = identity.NewAuthenticatedClients(ctx, operatorConfig)
+		nsxClient, err := sharedNSX.Client()
+		if err != nil {
+			return nil, err
+		}
+		migrationClients, err = identity.NewAuthenticatedClientsWithNSX(ctx, operatorConfig, nsxClient)
 		return migrationClients, err
 	}
 	setupControllers := func(mgr ctrl.Manager) error {
@@ -130,7 +136,8 @@ func run() error {
 			KubernetesReader:     mgr.GetAPIReader(),
 			NetOperatorNamespace: opts.netOperatorNS,
 		}
-		return migration.SetupWithEvaluateHandler(mgr, evaluateHandler)
+		discoverer := migration.RuntimeTopologyDiscoverer{Reader: mgr.GetAPIReader(), Client: mgr.GetClient(), LoadClients: loadClients, SupervisorID: opts.supervisorID, OperatorNamespace: opts.operatorNamespace}
+		return migration.SetupWithSharedNSX(mgr, evaluateHandler, discoverer, sharedNSX)
 	}
 	return startManager(ctx, opts, managerDependencies{
 		loadConfig:       ctrl.GetConfig,
@@ -216,7 +223,13 @@ func startManager(ctx context.Context, opts *options, deps managerDependencies) 
 			ControllerUser: fmt.Sprintf("system:serviceaccount:%s:%s", opts.operatorNamespace, migrationadmission.MigrationControllerServiceAccount),
 		}})
 		server.Register(migrationadmission.WorkloadValidationPath, &webhookadmission.Webhook{Handler: migrationadmission.WorkloadCutoverValidator{
-			Reader:           mgr.GetAPIReader(),
+			Reader: mgr.GetAPIReader(),
+			ControllerUsers: []string{
+				migrationadmission.NCPControllerUser,
+				migrationadmission.NetOperatorControllerUser,
+				migrationadmission.VMOperatorControllerUser,
+				migrationadmission.AKOControllerUser,
+			},
 			ExpectedVMUpdate: resolveExpectedVMUpdate,
 		}})
 		if err := mgr.AddReadyzCheck("migration-admission", server.StartedChecker()); err != nil {
