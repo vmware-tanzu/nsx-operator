@@ -82,14 +82,17 @@ type NSXServiceAccountStatus struct {
 	// +optional
 	// +listType=map
 	// +listMapKey=type
-	Conditions       []metav1.Condition `json:"conditions,omitempty"`
-	VPCPath          string             `json:"vpcPath,omitempty"`
-	NSXManagers      []string           `json:"nsxManagers,omitempty"`
-	ProxyEndpoints   NSXProxyEndpoint   `json:"proxyEndpoints,omitempty"`
-	ClusterID        string             `json:"clusterID,omitempty"`
-	ClusterName      string             `json:"clusterName,omitempty"`
-	Secrets          []NSXSecret        `json:"secrets,omitempty"`
-	NSXRestoreStatus *NSXRestoreStatus  `json:"nsxRestoreStatus,omitempty"`
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+	VPCPath    string             `json:"vpcPath,omitempty"`
+	// MultiTenancy indicates that the account has been realized with a tenant-scoped VPC.
+	// +optional
+	MultiTenancy     bool              `json:"multiTenancy,omitzero"`
+	NSXManagers      []string          `json:"nsxManagers,omitempty"`
+	ProxyEndpoints   NSXProxyEndpoint  `json:"proxyEndpoints,omitempty"`
+	ClusterID        string            `json:"clusterID,omitempty"`
+	ClusterName      string            `json:"clusterName,omitempty"`
+	Secrets          []NSXSecret       `json:"secrets,omitempty"`
+	NSXRestoreStatus *NSXRestoreStatus `json:"nsxRestoreStatus,omitempty"`
 }
 
 // +genclient

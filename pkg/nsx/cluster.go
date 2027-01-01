@@ -629,7 +629,7 @@ func (nsxVersion *NsxVersion) featureSupported(feature int) bool {
 	case SubnetPortSetting, VpcIngressEgressSeparation:
 		minVersion = nsx920Version
 		validFeature = true
-	case DNSRecord, DNSAutoRecord:
+	case DNSRecord, DNSAutoRecord, ServiceAccountMultiTenancy:
 		minVersion = nsx920Version
 		validFeature = true
 	}

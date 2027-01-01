@@ -24,8 +24,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	nsxvmwarecomv1alpha1 "github.com/vmware-tanzu/nsx-operator/pkg/apis/legacy/v1alpha1"
@@ -198,6 +200,10 @@ func (r *NSXServiceAccountReconciler) reconcile(ctx context.Context, req ctrl.Re
 		}
 
 		if nsxsasvc.IsNSXServiceAccountRealized(&obj.Status) {
+			if err := r.Service.MigrateRealizedNSXServiceAccount(ctx, obj); err != nil {
+				log.Error(err, "failed to migrate realized NSXServiceAccount", "nsxserviceaccount", req.NamespacedName)
+				return ResultNormal, err
+			}
 			var restoreDeferred error
 			var restoreResult ctrl.Result
 			if r.Service.NSXClient.NSXCheckVersion(nsx.ServiceAccountRestore) {
@@ -265,7 +271,14 @@ func (r *NSXServiceAccountReconciler) reconcile(ctx context.Context, req ctrl.Re
 
 // setupWithManager sets up the controller with the Manager.
 func (r *NSXServiceAccountReconciler) setupWithManager(mgr ctrl.Manager) error {
+	versionEvents := make(chan event.GenericEvent)
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		return r.watchNSXVersion(ctx, versionEvents)
+	})); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
+		WatchesRawSource(source.Channel(versionEvents, &handler.EnqueueRequestForObject{})).
 		For(&nsxvmwarecomv1alpha1.NSXServiceAccount{}).
 		WithEventFilter(predicate.Funcs{
 			DeleteFunc: func(e event.DeleteEvent) bool {
@@ -283,6 +296,43 @@ func (r *NSXServiceAccountReconciler) setupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(proxyServicePred),
 		).
 		Complete(r)
+}
+
+// watchNSXVersion refreshes the version and enqueues all accounts after a change.
+// A failed list leaves the prior version in place so the next refresh retries it.
+func (r *NSXServiceAccountReconciler) watchNSXVersion(ctx context.Context, events chan<- event.GenericEvent) error {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	lastVersion := ""
+	for {
+		version, err := r.Service.NSXClient.Cluster.GetVersion()
+		if err != nil {
+			log.Error(err, "failed to refresh NSX version")
+		} else if version != nil && version.ProductVersion != "" {
+			if lastVersion == "" {
+				lastVersion = version.ProductVersion
+			} else if lastVersion != version.ProductVersion {
+				accounts := &nsxvmwarecomv1alpha1.NSXServiceAccountList{}
+				if err := r.Client.List(ctx, accounts); err != nil {
+					log.Error(err, "failed to list NSXServiceAccounts after NSX version change")
+				} else {
+					for i := range accounts.Items {
+						select {
+						case events <- event.GenericEvent{Object: &accounts.Items[i]}:
+						case <-ctx.Done():
+							return nil
+						}
+					}
+					lastVersion = version.ProductVersion
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
 }
 
 func (r *NSXServiceAccountReconciler) serviceMapFunc(ctx context.Context, _ client.Object) []reconcile.Request {

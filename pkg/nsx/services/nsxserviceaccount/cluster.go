@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/vmware-tanzu/nsx-operator/pkg/apis/legacy/v1alpha1"
+	"github.com/vmware-tanzu/nsx-operator/pkg/config"
 	"github.com/vmware-tanzu/nsx-operator/pkg/logger"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx"
 	"github.com/vmware-tanzu/nsx-operator/pkg/nsx/services/common"
@@ -58,6 +59,7 @@ var (
 
 	isProtectedTrue = true
 	vpcRole         = "ccp_internal_operator"
+	tenantVPCRole   = "ccp_internal_tenant"
 	readerPath      = "/"
 	readerRole      = "cluster_info_reader"
 
@@ -68,10 +70,16 @@ var (
 	proxyLabels = map[string]string{"mgmt-proxy.antrea-nsx.vmware.com": ""}
 )
 
+type NamespaceVPCResolver interface {
+	GetNamespaceVPCPath(ctx context.Context, namespace string) (string, error)
+}
+
 type NSXServiceAccountService struct {
 	common.Service
+	VPCResolver              NamespaceVPCResolver
 	PrincipalIdentityStore   *PrincipalIdentityStore
 	ClusterControlPlaneStore *ClusterControlPlaneStore
+	accountLocks             [64]sync.Mutex
 }
 
 // InitializeNSXServiceAccount sync NSX resources
@@ -314,6 +322,37 @@ func (s *NSXServiceAccountService) CreateOrUpdateNSXServiceAccount(ctx context.C
 	// The PI role binding and CCP registration use the same path, and restore
 	// reuses it from status.vpcPath.
 	vpcPath := fmt.Sprintf("/orgs/default/projects/%s/vpcs/%s", util.NormalizeId(project), vpcName)
+	multiTenancy := false
+	ccpObj := s.ClusterControlPlaneStore.GetByKey(normalizedClusterName)
+	if ccpObj != nil {
+		ccp := ccpObj.(*model.ClusterControlPlane)
+		if ccp.ScopePath != nil && *ccp.ScopePath != "" {
+			vpcPath, multiTenancy = *ccp.ScopePath, true
+		}
+	} else if obj.Status.MultiTenancy {
+		if obj.Status.VPCPath == "" {
+			return fmt.Errorf("tenant-scoped NSXServiceAccount %s/%s has no VPC path in status", obj.Namespace, obj.Name)
+		}
+		vpcPath, multiTenancy = obj.Status.VPCPath, true
+	} else if obj.Status.ClusterID == "" && s.NSXClient.NSXCheckVersion(nsx.ServiceAccountMultiTenancy) {
+		namespace := &v1.Namespace{}
+		if err := s.Client.Get(ctx, types.NamespacedName{Name: obj.Namespace}, namespace); err != nil {
+			return fmt.Errorf("get namespace %s: %w", obj.Namespace, err)
+		}
+		if config.IsVPCNamespace(namespace) {
+			if s.VPCResolver == nil {
+				return fmt.Errorf("VPC resolver is not available for namespace %s", obj.Namespace)
+			}
+			var err error
+			vpcPath, err = s.VPCResolver.GetNamespaceVPCPath(ctx, obj.Namespace)
+			if err != nil {
+				return err
+			}
+			multiTenancy = true
+		} else if !config.IsT1Namespace(namespace) {
+			return fmt.Errorf("network provider is not available for namespace %s", obj.Namespace)
+		}
+	}
 
 	// get proxy
 	proxyEndpoints, err := s.getProxyEndpoints(ctx, obj)
@@ -335,7 +374,7 @@ func (s *NSXServiceAccountService) CreateOrUpdateNSXServiceAccount(ctx context.C
 	if obj.Status.ClusterID != "" {
 		existingClusterId = &obj.Status.ClusterID
 	}
-	clusterId, err := s.createPIAndCCP(normalizedClusterName, vpcPath, string(secret.Data[SecretCertName]), existingClusterId, obj)
+	clusterId, err := s.createPIAndCCP(normalizedClusterName, vpcPath, string(secret.Data[SecretCertName]), existingClusterId, obj, multiTenancy)
 	if err != nil {
 		return err
 	}
@@ -356,6 +395,7 @@ func (s *NSXServiceAccountService) CreateOrUpdateNSXServiceAccount(ctx context.C
 		latestObj.Status.ClusterName = normalizedClusterName
 		latestObj.Status.Secrets = []v1alpha1.NSXSecret{{Name: secret.Name, Namespace: secret.Namespace}}
 		latestObj.Status.VPCPath = vpcPath
+		latestObj.Status.MultiTenancy = multiTenancy
 		latestObj.Status.ProxyEndpoints = proxyEndpoints
 		if err := s.Client.Status().Update(ctx, latestObj); err != nil {
 			return err
@@ -452,14 +492,17 @@ func (s *NSXServiceAccountService) RestoreRealizedNSXServiceAccount(ctx context.
 	log.Info("Start to restore realized resource", "nsxserviceaccount", types.NamespacedName{Name: obj.Name, Namespace: obj.Namespace})
 
 	vpcPath := obj.Status.VPCPath
+	if obj.Status.MultiTenancy && vpcPath == "" {
+		return fmt.Errorf("tenant-scoped NSXServiceAccount %s/%s has no VPC path in status", obj.Namespace, obj.Name)
+	}
 	existingClusterId := obj.Status.ClusterID
 
 	// restore PI and CCP
-	_, err = s.createPIAndCCP(normalizedClusterName, vpcPath, string(cert), &existingClusterId, obj)
+	_, err = s.createPIAndCCP(normalizedClusterName, vpcPath, string(cert), &existingClusterId, obj, obj.Status.MultiTenancy)
 	return err
 }
 
-func (s *NSXServiceAccountService) createPIAndCCP(normalizedClusterName string, vpcPath string, cert string, existingClusterId *string, obj *v1alpha1.NSXServiceAccount) (string, error) {
+func (s *NSXServiceAccountService) createPIAndCCP(normalizedClusterName string, vpcPath string, cert string, existingClusterId *string, obj *v1alpha1.NSXServiceAccount, tenantScoped bool) (string, error) {
 	account := client.ObjectKeyFromObject(obj)
 	hasCCP := len(s.ClusterControlPlaneStore.GetByIndex(common.TagScopeNSXServiceAccountCRUID, string(obj.UID))) > 0
 	ccpObj := s.ClusterControlPlaneStore.GetByKey(normalizedClusterName)
@@ -479,6 +522,10 @@ func (s *NSXServiceAccountService) createPIAndCCP(normalizedClusterName string, 
 			return "", err
 		}
 	}
+	role := vpcRole
+	if tenantScoped {
+		role = tenantVPCRole
+	}
 	// create PI
 	hasPI := len(s.PrincipalIdentityStore.GetByIndex(common.TagScopeNSXServiceAccountCRUID, string(obj.UID))) > 0
 	if piObj := s.PrincipalIdentityStore.GetByKey(normalizedClusterName); !hasPI && piObj == nil {
@@ -497,7 +544,7 @@ func (s *NSXServiceAccountService) createPIAndCCP(normalizedClusterName string, 
 			}, {
 				Path: &vpcPath,
 				Roles: []mpmodel.Role{{
-					Role: &vpcRole,
+					Role: &role,
 				}},
 			}},
 			CertificatePem: &cert,
@@ -536,6 +583,21 @@ func (s *NSXServiceAccountService) createPIAndCCP(normalizedClusterName string, 
 		if !principalOwnedByAccount(pi, obj.UID) {
 			return "", fmt.Errorf("principal identity %q is not owned by NSXServiceAccount %s (UID %s)", normalizedClusterName, account, obj.UID)
 		}
+		if tenantScoped {
+			matchesScope := false
+			for _, binding := range pi.RolesForPaths {
+				if binding.Path != nil && *binding.Path == vpcPath {
+					for _, role := range binding.Roles {
+						if role.Role != nil && *role.Role == tenantVPCRole {
+							matchesScope = true
+						}
+					}
+				}
+			}
+			if !matchesScope {
+				return "", fmt.Errorf("principal identity %s is not bound to VPC %s", normalizedClusterName, vpcPath)
+			}
+		}
 		// The cert is reused from the Secret across reconciles, so the PI may already
 		// hold it (e.g. a duplicate reconcile right after a successful one). NSX rejects
 		// importing the same certificate again with MP2038, so only update on a change.
@@ -564,6 +626,9 @@ func (s *NSXServiceAccountService) createPIAndCCP(normalizedClusterName string, 
 	} else if err := checkCCPCapacityBackoff(); err != nil {
 		// Another worker may have discovered full capacity during the PI call.
 		return "", err
+	}
+	if ccpObj == nil && tenantScoped {
+		ccp.ScopePath = &vpcPath
 	}
 	updated := ccp
 	if ccp.Certificate != nil && samePEMCertificate(*ccp.Certificate, cert) {
@@ -682,7 +747,7 @@ func (s *NSXServiceAccountService) findOwnedPrincipalIdentity(name string, obj *
 		match = &pi
 	}
 	if match == nil {
-		return nil, fmt.Errorf("principal identity %s was not found", name)
+		return nil, fmt.Errorf("principal identity %s was not found: %w", name, errPrincipalIdentityNotFound)
 	}
 	return match, nil
 }
@@ -875,6 +940,8 @@ func (s *NSXServiceAccountService) DeleteNSXServiceAccount(ctx context.Context, 
 // It also updates NSXServiceAccount.Status.NSXRestoreStatus
 func (s *NSXServiceAccountService) ValidateAndUpdateRealizedNSXServiceAccount(ctx context.Context, obj *v1alpha1.NSXServiceAccount, ca []byte,
 	nsxRestoreStatus *v1alpha1.NSXRestoreStatus) error {
+	unlock := s.lockAccount(obj.UID)
+	defer unlock()
 
 	clusterName := s.getClusterName(string(obj.UID), obj.Namespace, obj.Name)
 	normalizedClusterName := util.NormalizeId(clusterName)
@@ -1016,6 +1083,9 @@ func (s *NSXServiceAccountService) updateClusterControlPlane(name string, ccp mo
 	}
 	if updated.NodeId == nil {
 		updated.NodeId = ccp.NodeId
+	}
+	if updated.ScopePath == nil {
+		updated.ScopePath = ccp.ScopePath
 	}
 	if err := s.ClusterControlPlaneStore.Add(&updated); err != nil {
 		return model.ClusterControlPlane{}, err

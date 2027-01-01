@@ -151,7 +151,7 @@ func TestRecoverDuplicatePrincipalIdentity(t *testing.T) {
 				request.Id, request.NodeId = &name, &nodeID
 				return request, nil
 			})
-			_, err := s.createPIAndCCP(name, "/vpc", "persisted-cert", nil, obj)
+			_, err := s.createPIAndCCP(name, "/vpc", "persisted-cert", nil, obj, false)
 			if !owned {
 				require.ErrorContains(t, err, "not owned")
 				assert.False(t, updated)
@@ -161,7 +161,7 @@ func TestRecoverDuplicatePrincipalIdentity(t *testing.T) {
 			require.ErrorContains(t, err, "attachment failed")
 			require.Equal(t, []string{newCert}, deleted)
 			require.NotNil(t, s.PrincipalIdentityStore.GetByKey(name))
-			clusterID, err := s.createPIAndCCP(name, "/vpc", "persisted-cert", nil, obj)
+			clusterID, err := s.createPIAndCCP(name, "/vpc", "persisted-cert", nil, obj, false)
 			require.NoError(t, err)
 			require.Equal(t, 1, creates)
 			assert.True(t, updated)
@@ -178,7 +178,7 @@ func TestCreatePIRejectsCachedIdentityOwnedByAnotherAccount(t *testing.T) {
 	name, otherName, scope, uid, otherUID := "cluster", "another-pi", common.TagScopeNSXServiceAccountCRUID, "uid1", "uid2"
 	require.NoError(t, s.PrincipalIdentityStore.Add(&mpmodel.PrincipalIdentity{Name: &name, Tags: []mpmodel.Tag{{Scope: &scope, Tag: &otherUID}}}))
 	require.NoError(t, s.PrincipalIdentityStore.Add(&mpmodel.PrincipalIdentity{Name: &otherName, Tags: []mpmodel.Tag{{Scope: &scope, Tag: &uid}}}))
-	_, err := s.createPIAndCCP(name, "/vpc", "cert", nil, obj)
+	_, err := s.createPIAndCCP(name, "/vpc", "cert", nil, obj, false)
 	require.ErrorContains(t, err, "not owned")
 }
 
@@ -189,7 +189,7 @@ func TestCreatePIRejectsCachedCCPOwnedByAnotherAccount(t *testing.T) {
 	name, otherName, scope, uid, otherUID := "cluster", "another-ccp", common.TagScopeNSXServiceAccountCRUID, "uid1", "uid2"
 	require.NoError(t, s.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{Id: &name, Tags: []model.Tag{{Scope: &scope, Tag: &otherUID}}}))
 	require.NoError(t, s.ClusterControlPlaneStore.Add(&model.ClusterControlPlane{Id: &otherName, Tags: []model.Tag{{Scope: &scope, Tag: &uid}}}))
-	_, err := s.createPIAndCCP(name, "/vpc", "cert", nil, obj)
+	_, err := s.createPIAndCCP(name, "/vpc", "cert", nil, obj, false)
 	require.ErrorContains(t, err, "not owned")
 }
 
@@ -225,7 +225,7 @@ func TestCreatePIAndCCPPreservesPartialCCPResponse(t *testing.T) {
 		return model.ClusterControlPlane{NodeId: &nodeID}, nil
 	})
 	defer patches.Reset()
-	got, err := s.createPIAndCCP(name, "/vpc", "cert", nil, obj)
+	got, err := s.createPIAndCCP(name, "/vpc", "cert", nil, obj, false)
 	require.NoError(t, err)
 	assert.Equal(t, nodeID, got)
 	ccp := s.ClusterControlPlaneStore.GetByKey(name).(*model.ClusterControlPlane)
@@ -627,10 +627,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					Values: gomonkey.Params{"", "", fmt.Errorf("mock error")},
 					Times:  1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -759,10 +756,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					Values: gomonkey.Params{pi2, nil},
 					Times:  1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -876,10 +870,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					}, nil},
 					Times: 1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -993,10 +984,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					}, nil},
 					Times: 1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -1131,10 +1119,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					}, nil},
 					Times: 1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  2,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -1252,10 +1237,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					}, nil},
 					Times: 1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -1338,10 +1320,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					}, nil},
 					Times: 1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -1446,10 +1425,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					}, nil},
 					Times: 1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -1535,10 +1511,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 						ccp.Id = &id
 						return ccp, nil
 					})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -1630,10 +1603,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 					}, nil},
 					Times: 1,
 				}})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -1702,10 +1672,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 						ccp.NodeId = nil
 						return ccp, nil
 					})
-				patches.ApplyMethodSeq(s.NSXClient, "NSXCheckVersion", []gomonkey.OutputCell{{
-					Values: gomonkey.Params{true},
-					Times:  1,
-				}})
+				patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 				return patches
 			},
 			args: args{
@@ -1761,6 +1728,10 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount(t *testing.T) 
 			commonService := newFakeCommonService()
 			s := &NSXServiceAccountService{Service: commonService}
 			s.SetUpStore()
+			require.NoError(t, s.Client.Create(ctx, &v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tt.args.obj.Namespace}}))
+			providerPatches := gomonkey.ApplyFunc(config.IsVPCNamespace, func(*v1.Namespace) bool { return false })
+			providerPatches.ApplyFunc(config.IsT1Namespace, func(*v1.Namespace) bool { return true })
+			defer providerPatches.Reset()
 			patches := tt.prepareFunc(t, s, ctx, tt.args.obj)
 			if patches != nil {
 				defer patches.Reset()
@@ -1866,7 +1837,7 @@ func mockServiceAccountNSX(t *testing.T, s *NSXServiceAccountService, obj *v1alp
 		require.NoError(t, s.ClusterControlPlaneStore.Add(&ccp))
 	}
 	captured := &serviceAccountCertificates{}
-	patches := gomonkey.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, _ int) bool { return true })
+	patches := gomonkey.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 	t.Cleanup(patches.Reset)
 	patches.ApplyMethod(s.NSXClient.WithCertificateClient, "Create", func(_ *fakeWithCertificateClient, request mpmodel.PrincipalIdentityWithCertificate) (mpmodel.PrincipalIdentity, error) {
 		captured.pi = *request.CertificatePem
@@ -4643,7 +4614,7 @@ func TestCCPCapacityBackoffBlocksCreation(t *testing.T) {
 	defer patches.Reset()
 
 	MarkCCPConnectionCapacityFull()
-	_, err := s.createPIAndCCP("pending", "/vpc", "cert", nil, obj)
+	_, err := s.createPIAndCCP("pending", "/vpc", "cert", nil, obj, false)
 	_, deferred := IsCCPBackoffError(err)
 	require.True(t, deferred)
 	assert.Zero(t, calls)
@@ -4651,7 +4622,7 @@ func TestCCPCapacityBackoffBlocksCreation(t *testing.T) {
 	// After expiry, a pending account can probe NSX again without restarting.
 	_, skip := CCPConnectionCapacityFullBackoffRequeue(time.Now().Add(6 * time.Minute))
 	require.False(t, skip)
-	_, err = s.createPIAndCCP("pending", "/vpc", "cert", nil, obj)
+	_, err = s.createPIAndCCP("pending", "/vpc", "cert", nil, obj, false)
 	require.ErrorContains(t, err, "probe reached NSX")
 	assert.Equal(t, 1, calls)
 }
@@ -4700,7 +4671,7 @@ func TestCCPCreationDefersWhenCapacityFillsDuringPICreation(t *testing.T) {
 		t.Fatal("new CCP creation must wait after another worker detects full capacity")
 		return model.ClusterControlPlane{}, nil
 	})
-	_, err := s.createPIAndCCP("account", "/vpc", "cert", nil, obj)
+	_, err := s.createPIAndCCP("account", "/vpc", "cert", nil, obj, false)
 	_, deferred := IsCCPBackoffError(err)
 	require.True(t, deferred)
 }
@@ -4726,7 +4697,7 @@ func TestCCPWritesPreserveNewCapacityError(t *testing.T) {
 			if operation == "rotate" {
 				require.NoError(t, s.updatePIAndCCPCert(name, string(obj.UID), "cert"))
 			} else {
-				_, err := s.createPIAndCCP(name, "/vpc", "cert", nil, obj)
+				_, err := s.createPIAndCCP(name, "/vpc", "cert", nil, obj, false)
 				require.NoError(t, err)
 			}
 			_, skip := CCPConnectionCapacityFullBackoffRequeue(time.Now())
@@ -5102,7 +5073,7 @@ func TestNSXServiceAccountService_CreateOrUpdateNSXServiceAccount_RepeatedReconc
 	// attached is the certificate NSX holds for the PI, as NSX would return it.
 	var attached string
 	imports := 0
-	patches := gomonkey.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, _ int) bool { return true })
+	patches := gomonkey.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, feature int) bool { return feature != nsx.ServiceAccountMultiTenancy })
 	defer patches.Reset()
 	patches.ApplyMethod(s.NSXClient.WithCertificateClient, "Create", func(_ *fakeWithCertificateClient, request mpmodel.PrincipalIdentityWithCertificate) (mpmodel.PrincipalIdentity, error) {
 		attached = *request.CertificatePem
@@ -5693,7 +5664,7 @@ func TestNSXServiceAccountService_createPIAndCCP_StaleCachedPI(t *testing.T) {
 		return mpmodel.PrincipalIdentity{}, nil
 	})
 
-	gotNodeID, err := s.createPIAndCCP(name, "/vpc", cert, &nodeID, obj)
+	gotNodeID, err := s.createPIAndCCP(name, "/vpc", cert, &nodeID, obj, false)
 	require.NoError(t, err)
 	assert.Equal(t, nodeID, gotNodeID)
 	assert.Equal(t, newID, *s.PrincipalIdentityStore.GetByKey(name).(*mpmodel.PrincipalIdentity).CertificateId, "the cache must be refreshed from NSX")
@@ -5736,7 +5707,7 @@ func TestNSXServiceAccountService_createPIAndCCP_PICertificateLookup(t *testing.
 			})
 			defer patches.Reset()
 
-			_, err := s.createPIAndCCP(name, "/vpc", "cert", nil, obj)
+			_, err := s.createPIAndCCP(name, "/vpc", "cert", nil, obj, false)
 			if tt.wantErr != "" {
 				require.EqualError(t, err, tt.wantErr)
 				assert.Empty(t, captured.pi, "a failed lookup must not turn into a blind import")
@@ -5798,7 +5769,7 @@ func TestNSXServiceAccountService_createPIAndCCP_CCPCertificate(t *testing.T) {
 				return request, nil
 			})
 
-			gotNodeID, err := s.createPIAndCCP(name, "/vpc", cert, nil, obj)
+			gotNodeID, err := s.createPIAndCCP(name, "/vpc", cert, nil, obj, false)
 			require.NoError(t, err)
 			assert.Equal(t, nodeID, gotNodeID)
 			assert.Equal(t, tt.wantUpdate, updates == 1)
@@ -5808,7 +5779,7 @@ func TestNSXServiceAccountService_createPIAndCCP_CCPCertificate(t *testing.T) {
 			stored := s.ClusterControlPlaneStore.GetByKey(name).(*model.ClusterControlPlane)
 			require.NotNil(t, stored.Certificate)
 			assert.True(t, samePEMCertificate(*stored.Certificate, cert))
-			_, err = s.createPIAndCCP(name, "/vpc", cert, nil, obj)
+			_, err = s.createPIAndCCP(name, "/vpc", cert, nil, obj, false)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantUpdate, updates == 1, "a repeated call must not update the CCP again")
 		})
@@ -5835,4 +5806,105 @@ func TestNSXServiceAccountService_updateClusterControlPlane_CachesCertificate(t 
 	require.True(t, ok)
 	require.NotNil(t, stored.Certificate)
 	assert.Equal(t, cert, *stored.Certificate)
+}
+
+func TestCreatePIAndCCPSelectsRoleAndScope(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		tenant bool
+		role   string
+	}{
+		{name: "legacy", role: "ccp_internal_operator"},
+		{name: "tenant", tenant: true, role: "ccp_internal_tenant"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearCCPConnectionCapacityFull()
+			t.Cleanup(clearCCPConnectionCapacityFull)
+			s := &NSXServiceAccountService{Service: newFakeCommonService()}
+			s.SetUpStore()
+			obj := newTestServiceAccount()
+			var piRequest mpmodel.PrincipalIdentityWithCertificate
+			var ccpRequest model.ClusterControlPlane
+			patches := gomonkey.ApplyMethod(s.NSXClient.WithCertificateClient, "Create", func(_ *fakeWithCertificateClient, req mpmodel.PrincipalIdentityWithCertificate) (mpmodel.PrincipalIdentity, error) {
+				piRequest = req
+				return mpmodel.PrincipalIdentity{Name: req.Name, Tags: req.Tags}, nil
+			})
+			defer patches.Reset()
+			patches.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Update", func(_ *fakeClusterControlPlanesClient, _, _, _ string, req model.ClusterControlPlane) (model.ClusterControlPlane, error) {
+				ccpRequest = req
+				id, name := "cluster-id", "account"
+				req.NodeId, req.Id = &id, &name
+				return req, nil
+			})
+			_, err := s.createPIAndCCP("account", "/orgs/o/projects/p/vpcs/v", "cert", nil, obj, tc.tenant)
+			require.NoError(t, err)
+			require.Len(t, piRequest.RolesForPaths, 2)
+			require.Len(t, piRequest.RolesForPaths[1].Roles, 1)
+			assert.Equal(t, tc.role, *piRequest.RolesForPaths[1].Roles[0].Role)
+			if tc.tenant {
+				require.NotNil(t, ccpRequest.ScopePath)
+				assert.Equal(t, "/orgs/o/projects/p/vpcs/v", *ccpRequest.ScopePath)
+			} else {
+				assert.Nil(t, ccpRequest.ScopePath)
+			}
+		})
+	}
+}
+
+type testNamespaceVPCResolver struct{ path string }
+
+func (r testNamespaceVPCResolver) GetNamespaceVPCPath(_ context.Context, _ string) (string, error) {
+	return r.path, nil
+}
+
+func TestCreateOrUpdateSelectsNamespaceNetwork(t *testing.T) {
+	const tenantPath = "/orgs/o/projects/p/vpcs/v"
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		tenant      bool
+		role        string
+	}{
+		{name: "VPC", annotations: map[string]string{config.VPCNetworkConfigAnnotation: "default"}, tenant: true, role: "ccp_internal_tenant"},
+		{name: "T1", annotations: map[string]string{config.T1DefaultConfigAnnotation: "true"}, role: "ccp_internal_operator"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearCCPConnectionCapacityFull()
+			t.Cleanup(clearCCPConnectionCapacityFull)
+			ctx := context.Background()
+			s := &NSXServiceAccountService{Service: newFakeCommonService(), VPCResolver: testNamespaceVPCResolver{path: tenantPath}}
+			s.SetUpStore()
+			obj := newTestServiceAccount()
+			require.NoError(t, s.Client.Create(ctx, obj))
+			require.NoError(t, s.Client.Create(ctx, &v1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: obj.Namespace, Annotations: tc.annotations}}))
+			var pi mpmodel.PrincipalIdentityWithCertificate
+			var ccp model.ClusterControlPlane
+			patches := gomonkey.ApplyFunc(config.IsPerNamespaceProvidersSupported, func() bool { return true })
+			defer patches.Reset()
+			patches.ApplyMethod(s.NSXClient, "NSXCheckVersion", func(_ *nsx.Client, _ int) bool { return true })
+			patches.ApplyMethod(s.NSXClient.WithCertificateClient, "Create", func(_ *fakeWithCertificateClient, request mpmodel.PrincipalIdentityWithCertificate) (mpmodel.PrincipalIdentity, error) {
+				pi = request
+				return mpmodel.PrincipalIdentity{Name: request.Name, Tags: request.Tags}, nil
+			})
+			patches.ApplyMethod(s.NSXClient.ClusterControlPlanesClient, "Update", func(_ *fakeClusterControlPlanesClient, _, _, name string, request model.ClusterControlPlane) (model.ClusterControlPlane, error) {
+				ccp = request
+				id := "node-id"
+				request.NodeId, request.Id = &id, &name
+				return request, nil
+			})
+			require.NoError(t, s.CreateOrUpdateNSXServiceAccount(ctx, obj))
+			require.Len(t, pi.RolesForPaths, 2)
+			require.Len(t, pi.RolesForPaths[1].Roles, 1)
+			require.NotNil(t, pi.RolesForPaths[1].Roles[0].Role)
+			assert.Equal(t, tc.role, *pi.RolesForPaths[1].Roles[0].Role)
+			assert.Equal(t, tc.tenant, obj.Status.MultiTenancy)
+			if tc.tenant {
+				require.NotNil(t, ccp.ScopePath)
+				assert.Equal(t, tenantPath, *ccp.ScopePath)
+				assert.Equal(t, tenantPath, obj.Status.VPCPath)
+			} else {
+				assert.Nil(t, ccp.ScopePath)
+			}
+		})
+	}
 }
